@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "bash -c \"(lsof -i :8765 >/dev/null 2>&1 || (cd .. && bridge/.venv/bin/uvicorn bridge.server:app --host 127.0.0.1 --port 8765 &)) && vite\"",
+    "dev": "vite",
     "build": "tsc && vite build"
   },
   "dependencies": {

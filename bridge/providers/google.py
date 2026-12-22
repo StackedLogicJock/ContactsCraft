@@ -1,12 +1,19 @@
 import base64
+import datetime
 import os
 from pathlib import Path
+import re
 import uuid
 from typing import Any, Dict, List, Optional, Set
 
 import httpx
 
-from bridge.avatars import read_contact_avatar, save_contact_avatar
+from bridge.avatars import (
+    get_contact_avatar_metrics,
+    get_image_dimensions,
+    read_contact_original_avatar,
+    save_contact_avatar_with_meta,
+)
 
 try:
     from googleapiclient.discovery import build
@@ -134,18 +141,34 @@ def start_browser_oauth(
     resolved_token_path = Path(token_path) if token_path else DEFAULT_GOOGLE_TOKEN_PATH
     resolved_token_path.parent.mkdir(parents=True, exist_ok=True)
     resolved_token_path.write_text(creds.to_json(), encoding="utf-8")
+    try:
+        os.chmod(str(resolved_token_path), 0o600)
+    except OSError:
+        pass
 
     access_token = str(creds.token or "")
     email = _fetch_google_profile_email(access_token)
     expiry_dt = getattr(creds, "expiry", None)
+    expires_at: Optional[float] = None
+    expiry_iso: Optional[str] = None
+    if expiry_dt is not None:
+        exp_utc = (
+            expiry_dt.replace(tzinfo=datetime.timezone.utc)
+            if expiry_dt.tzinfo is None
+            else expiry_dt.astimezone(datetime.timezone.utc)
+        )
+        expires_at = exp_utc.timestamp()
+        expiry_iso = exp_utc.isoformat()
     return {
         "access_token": access_token,
         "refresh_token": getattr(creds, "refresh_token", None),
-        "token_uri": getattr(creds, "token_uri", None),
+        "token_uri": getattr(creds, "token_uri", None) or "https://oauth2.googleapis.com/token",
         "client_id": getattr(creds, "client_id", resolved_client_id),
+        "client_secret": getattr(creds, "client_secret", resolved_client_secret),
         "scopes": list(getattr(creds, "scopes", None) or effective_scopes),
         "token_path": str(resolved_token_path),
-        "expiry": expiry_dt.isoformat() if expiry_dt is not None else None,
+        "expiry": expiry_iso,
+        "expires_at": expires_at,
         "email": email,
     }
 
@@ -406,6 +429,57 @@ def build_google_memberships_for_contact(
     return memberships
 
 
+_GOOGLE_PHOTO_SIZE_RE = re.compile(
+    r"=(?:s\d+|w\d+-h\d+)(?:-[A-Za-z0-9]+)*(?=$|[?#&])"
+)
+_GOOGLE_PHOTO_SZ_QUERY_RE = re.compile(r"([?&]sz=)\d+(?=$|[&#])")
+_GOOGLE_PHOTO_PATH_SIZE_RE = re.compile(r"/s\d+(?:-[A-Za-z0-9]+)*/")
+
+
+def upgrade_google_photo_url(photo_url: str, target_size: int = 800) -> str:
+    """Rewrite Google People thumbnail size suffixes (e.g. =s100, =s96-c) to =s800."""
+    cleaned = (photo_url or "").strip()
+    if not cleaned:
+        return cleaned
+    if _GOOGLE_PHOTO_SIZE_RE.search(cleaned):
+        return _GOOGLE_PHOTO_SIZE_RE.sub(f"=s{target_size}", cleaned)
+    if _GOOGLE_PHOTO_SZ_QUERY_RE.search(cleaned):
+        return _GOOGLE_PHOTO_SZ_QUERY_RE.sub(rf"\g<1>{target_size}", cleaned)
+    if _GOOGLE_PHOTO_PATH_SIZE_RE.search(cleaned):
+        return _GOOGLE_PHOTO_PATH_SIZE_RE.sub(f"/s{target_size}/", cleaned)
+    return cleaned
+
+
+async def fetch_google_photo_bytes(
+    photo_url: str,
+    client: Optional[httpx.AsyncClient] = None,
+    target_size: int = 800,
+) -> Optional[bytes]:
+    """Download a Google People photo requesting =s800 first, falling back to the original URL."""
+    cleaned = (photo_url or "").strip()
+    if not cleaned:
+        return None
+    upgraded = upgrade_google_photo_url(cleaned, target_size=target_size)
+    candidates = [upgraded] if upgraded == cleaned else [upgraded, cleaned]
+
+    async def _try_with_client(active_client: httpx.AsyncClient) -> Optional[bytes]:
+        for candidate_url in candidates:
+            try:
+                resp = await active_client.get(candidate_url)
+                if resp.status_code == 200 and resp.content:
+                    w, h = get_image_dimensions(resp.content)
+                    if w > 0 and h > 0:
+                        return resp.content
+            except Exception:
+                continue
+        return None
+
+    if client is not None:
+        return await _try_with_client(client)
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as own_client:
+        return await _try_with_client(own_client)
+
+
 class GooglePeopleClient:
     def __init__(
         self,
@@ -483,24 +557,31 @@ class GooglePeopleClient:
         person: Dict[str, Any],
         contact: Optional[CanonicalContact] = None,
     ) -> Optional[bytes]:
-        """Download a non-default Google People photo URL and optionally cache it locally."""
+        """Download a high-res non-default Google People photo (=s800 fallback) and cache non-destructively."""
         photo_url = self.extract_photo_url(person)
         if not photo_url:
             return None
-        try:
-            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-                resp = await client.get(photo_url)
-                if resp.status_code != 200 or not resp.content:
-                    return None
-                raw_bytes = resp.content
-        except Exception:
+        raw_bytes = await fetch_google_photo_bytes(photo_url)
+        if not raw_bytes:
             return None
 
         if contact is not None:
             try:
-                avatar_url, avatar_hash, _ = save_contact_avatar(contact.id, raw_bytes)
-                contact.avatar_url = avatar_url
-                contact.avatar_hash = avatar_hash
+                if contact.avatar_source == "manual" and contact.avatar_hash:
+                    return raw_bytes
+                inc_w, inc_h = get_image_dimensions(raw_bytes)
+                local_w, local_h, local_size = get_contact_avatar_metrics(contact.id)
+                local_w = local_w or (contact.avatar_width or 0)
+                local_h = local_h or (contact.avatar_height or 0)
+                has_local = bool(contact.avatar_hash or local_w * local_h > 0 or local_size > 0)
+                if has_local and (inc_w * inc_h) <= (local_w * local_h):
+                    return raw_bytes
+                saved = save_contact_avatar_with_meta(contact.id, raw_bytes)
+                contact.avatar_url = saved["avatar_url"]
+                contact.avatar_hash = saved["avatar_hash"]
+                contact.avatar_width = saved["width"]
+                contact.avatar_height = saved["height"]
+                contact.avatar_source = "google"
             except Exception:
                 return raw_bytes
         return raw_bytes
@@ -512,7 +593,7 @@ class GooglePeopleClient:
         photo_bytes: Optional[bytes] = None,
         force: bool = False,
     ) -> bool:
-        """Upload a contact's avatar via Google People updateContactPhoto when avatar_hash changes."""
+        """Upload a contact's high-res avatar via Google People updateContactPhoto when avatar_hash changes."""
         if not resource_name:
             return False
         link = contact.links.get("google")
@@ -522,7 +603,7 @@ class GooglePeopleClient:
             if link and link.last_synced_avatar_hash == contact.avatar_hash:
                 return False
 
-        raw = photo_bytes if photo_bytes is not None else read_contact_avatar(contact.id)
+        raw = photo_bytes if photo_bytes is not None else read_contact_original_avatar(contact.id)
         if not raw:
             return False
 

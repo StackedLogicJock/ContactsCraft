@@ -1,37 +1,51 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Check, Copy, Filter, Link2, Mail, MapPin, Pencil, Phone, Pin, PinOff, Plus, X,
+  Check, Copy, Filter, Mail, MapPin, Pencil, Phone, Pin, PinOff, Plus, X,
 } from 'lucide-react';
 import { CanonicalContact, ProviderId } from '../types';
+import { ProviderIcon } from './ProviderIcon';
 
 export const PROVIDER_BADGE_STYLES: Record<ProviderId, { label: string; className: string; dot: string }> = {
-  macos: {
-    label: 'macOS',
-    className: 'bg-blue-50/80 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 ring-1 ring-inset ring-blue-200/80 dark:ring-blue-500/30',
-    dot: 'bg-blue-500',
-  },
-  icloud: {
-    label: 'iCloud',
-    className: 'bg-sky-50/80 dark:bg-sky-500/15 text-sky-700 dark:text-sky-300 ring-1 ring-inset ring-sky-200/80 dark:ring-sky-500/30',
-    dot: 'bg-sky-500',
-  },
   google: {
     label: 'Google',
-    className: 'bg-emerald-50/80 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 ring-1 ring-inset ring-emerald-200/80 dark:ring-emerald-500/30',
+    className: 'bg-emerald-50/90 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 ring-1 ring-inset ring-emerald-200/90 dark:ring-emerald-500/35',
     dot: 'bg-emerald-500',
   },
   m365: {
     label: 'M365',
-    className: 'bg-indigo-50/80 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 ring-1 ring-inset ring-indigo-200/80 dark:ring-indigo-500/30',
-    dot: 'bg-indigo-500',
+    className: 'bg-violet-50/90 dark:bg-violet-500/15 text-violet-700 dark:text-violet-300 ring-1 ring-inset ring-violet-200/90 dark:ring-violet-500/35',
+    dot: 'bg-violet-500',
+  },
+  icloud: {
+    label: 'iCloud',
+    className: 'bg-sky-50/90 dark:bg-sky-500/15 text-sky-700 dark:text-sky-300 ring-1 ring-inset ring-sky-200/90 dark:ring-sky-500/35',
+    dot: 'bg-sky-500',
+  },
+  macos: {
+    label: 'macOS',
+    className: 'bg-slate-100/90 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 ring-1 ring-inset ring-slate-200/90 dark:ring-slate-700/80',
+    dot: 'bg-slate-500',
   },
 };
 
-export function getLinkedProviders(contact: CanonicalContact): { provider: ProviderId; detail?: string }[] {
+const PROVIDER_DISPLAY_ORDER: ProviderId[] = ['google', 'm365', 'icloud', 'macos'];
+
+export interface DisplayProviderBadge {
+  provider: ProviderId;
+  label: string;
+  detail?: string;
+  bridgedViaMacOS?: boolean;
+}
+
+export function getLinkedProviders(
+  contact: CanonicalContact,
+  directICloudEnabled = false,
+): DisplayProviderBadge[] {
   const seen = new Map<ProviderId, string | undefined>();
-  for (const link of Object.values(contact.links ?? {})) {
-    if (link.provider in PROVIDER_BADGE_STYLES) {
-      seen.set(link.provider, link.remote_id ? `ID: ${link.remote_id}` : undefined);
+  for (const [key, link] of Object.entries(contact.links ?? {})) {
+    const provider = (link?.provider ?? key).toLowerCase() as ProviderId;
+    if (provider in PROVIDER_BADGE_STYLES) {
+      seen.set(provider, link?.remote_id ? `ID: ${link.remote_id}` : undefined);
     }
   }
   for (const [src, remoteId] of Object.entries(contact.source_accounts ?? {})) {
@@ -40,13 +54,39 @@ export function getLinkedProviders(contact: CanonicalContact): { provider: Provi
       seen.set(key, remoteId ? `ID: ${remoteId}` : undefined);
     }
   }
-  return Array.from(seen.entries()).map(([provider, detail]) => ({ provider, detail }));
+
+  const collapseICloudMacOS = !directICloudEnabled && seen.has('icloud') && seen.has('macos');
+  const badges: DisplayProviderBadge[] = [];
+  for (const provider of PROVIDER_DISPLAY_ORDER) {
+    if (!seen.has(provider)) continue;
+    if (collapseICloudMacOS && provider === 'macos') continue;
+    if (collapseICloudMacOS && provider === 'icloud') {
+      const detail = [seen.get('icloud'), seen.get('macos')].filter(Boolean).join(' · ') || undefined;
+      badges.push({
+        provider: 'icloud',
+        label: 'iCloud · macOS',
+        detail,
+        bridgedViaMacOS: true,
+      });
+      continue;
+    }
+    badges.push({
+      provider,
+      label: PROVIDER_BADGE_STYLES[provider].label,
+      detail: seen.get(provider),
+    });
+  }
+  return badges;
 }
 
-export const ProviderBadges: React.FC<{ contact: CanonicalContact; compact?: boolean }> = ({
-  contact, compact = false,
+export const ProviderBadges: React.FC<{
+  contact: CanonicalContact;
+  compact?: boolean;
+  directICloudEnabled?: boolean;
+}> = ({
+  contact, compact = false, directICloudEnabled = false,
 }) => {
-  const providers = getLinkedProviders(contact);
+  const providers = getLinkedProviders(contact, directICloudEnabled);
   if (providers.length === 0) {
     return compact ? (
       <span className="inline-flex items-center px-1.5 py-0.5 rounded-[5px] text-[10px] font-medium bg-slate-100/80 dark:bg-slate-800/80 text-slate-500 dark:text-slate-400 ring-1 ring-inset ring-slate-200/80 dark:ring-slate-700/80 leading-none">
@@ -60,20 +100,23 @@ export const ProviderBadges: React.FC<{ contact: CanonicalContact; compact?: boo
   }
   return (
     <div className="flex flex-wrap items-center gap-1">
-      {providers.map(({ provider, detail }) => {
+      {providers.map(({ provider, label, detail, bridgedViaMacOS }) => {
         const style = PROVIDER_BADGE_STYLES[provider];
+        const tooltip = bridgedViaMacOS
+          ? detail
+            ? `iCloud bridged via macOS Contacts (${detail})`
+            : 'iCloud bridged via macOS Contacts'
+          : detail
+            ? `${label} (${detail})`
+            : `Synced with ${label}`;
         return (
           <span
             key={provider}
-            title={detail ? `${style.label} (${detail})` : `Synced with ${style.label}`}
-            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] text-[10px] font-medium leading-none ${style.className}`}
+            title={tooltip}
+            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] text-[10px] font-medium leading-none whitespace-nowrap ${style.className}`}
           >
-            {compact ? (
-              <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${style.dot}`} />
-            ) : (
-              <Link2 className="w-2.5 h-2.5 shrink-0" />
-            )}
-            {style.label}
+            <ProviderIcon provider={provider} className={compact ? 'w-3 h-3 shrink-0' : 'w-3.5 h-3.5 shrink-0'} />
+            {label}
           </span>
         );
       })}

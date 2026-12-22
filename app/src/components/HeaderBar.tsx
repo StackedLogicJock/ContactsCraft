@@ -21,6 +21,7 @@ interface HeaderBarProps {
   onChangeTheme: (next: ThemeMode) => void;
   onToggleTheme: () => void;
   onSyncNow: () => void;
+  onOpenBridgeSettings?: () => void;
   onOpenAccounts?: () => void;
   onOpenDuplicates: () => void;
   onOpenSmartFilter: () => void;
@@ -54,7 +55,7 @@ const secondaryBtnCls =
 export const HeaderBar: React.FC<HeaderBarProps> = ({
   searchQuery, onSearchChange, searchInputRef, mode, syncing, duplicateCount, visibleCount = 0,
   viewPrefs, onChangeViewPrefs, theme, isDark, onChangeTheme, onToggleTheme,
-  onSyncNow, onOpenDuplicates, onOpenSmartFilter, onOpenCommandPalette,
+  onSyncNow, onOpenBridgeSettings, onOpenDuplicates, onOpenSmartFilter, onOpenCommandPalette,
   onExportCsv, onExportVcf, onOpenHelp, onNewContact,
 }) => {
   const [openMenu, setOpenMenu] = useState<'prefs' | 'export' | null>(null);
@@ -87,7 +88,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             type="text"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Search name, company, email, phone, or tag..."
+            placeholder="Search name, company, email, phone, or group..."
             className="w-full h-8 pl-8 pr-20 text-xs text-slate-900 placeholder:text-slate-400 bg-slate-50/90 border border-slate-200/80 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500/60 focus:bg-white dark:text-slate-100 dark:placeholder:text-slate-500 dark:bg-slate-900/90 dark:border-slate-700/80 dark:focus:bg-slate-900 dark:focus:border-blue-500/70 transition-colors"
           />
           <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
@@ -123,13 +124,15 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
       </div>
 
       <div className="flex items-center gap-1.5 shrink-0">
-        <span
-          title={isLive ? 'Connected to local bridge' : 'Bridge unreachable; showing Demo Mode sample data'}
-          className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-xs font-medium bg-slate-50/90 text-slate-600 border border-slate-200/80 dark:bg-slate-900 dark:text-slate-300 dark:border-slate-700/80 select-none shrink-0"
+        <button
+          type="button"
+          onClick={onOpenBridgeSettings}
+          title={isLive ? 'Connected to local ContactsCraft Bridge — click to configure' : 'Running on Local Workspace storage — click to connect local bridge'}
+          className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-xs font-medium bg-slate-50/90 text-slate-700 border border-slate-200/80 hover:bg-slate-100 hover:border-slate-300 dark:bg-slate-900 dark:text-slate-200 dark:border-slate-700/80 dark:hover:bg-slate-800 dark:hover:border-slate-600 transition-colors shrink-0"
         >
-          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${isLive ? 'bg-emerald-500' : 'bg-amber-500'}`} />
-          <span>{isLive ? 'Live Bridge' : 'Demo Mode'}</span>
-        </span>
+          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${isLive ? 'bg-emerald-500' : 'bg-blue-500'}`} />
+          <span>{isLive ? 'Live Bridge' : 'Local Workspace'}</span>
+        </button>
 
         {duplicateCount > 0 && (
           <button

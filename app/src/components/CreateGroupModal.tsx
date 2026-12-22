@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { FolderPlus, Search, Users, X } from 'lucide-react';
 import { createGroup, updateGroup } from '../api';
-import { CanonicalContact, ContactGroup, GroupProvider } from '../types';
+import { CanonicalContact, ContactGroup } from '../types';
 
 interface CreateGroupModalProps {
   open: boolean;
@@ -12,13 +12,6 @@ interface CreateGroupModalProps {
   onSaved: (group: ContactGroup, isEdit: boolean) => void | Promise<void>;
 }
 
-const SYNC_SOURCES: { value: GroupProvider; label: string; hint: string }[] = [
-  { value: 'local', label: 'Local / All', hint: 'Stored locally across all contacts' },
-  { value: 'icloud', label: 'iCloud', hint: 'Sync as CardDAV group' },
-  { value: 'google', label: 'Google', hint: 'Sync as Google Contact label' },
-  { value: 'm365', label: 'Microsoft 365', hint: 'Sync as Outlook category / folder' },
-];
-
 const displayName = (c: CanonicalContact) =>
   `${c.first_name ?? ''} ${c.last_name ?? ''}`.trim() || c.company || c.emails[0]?.email || 'Unnamed';
 
@@ -26,7 +19,6 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
   open, initialGroup, initialMemberIds, contacts, onClose, onSaved,
 }) => {
   const [name, setName] = useState('');
-  const [provider, setProvider] = useState<GroupProvider>('local');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [memberSearch, setMemberSearch] = useState('');
   const [saving, setSaving] = useState(false);
@@ -36,13 +28,11 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
     if (!open) return;
     if (initialGroup) {
       setName(initialGroup.name);
-      setProvider(initialGroup.provider ?? 'local');
       const existingIds = new Set<string>(initialGroup.members ?? []);
       contacts.forEach((c) => { if (c.groups.includes(initialGroup.id)) existingIds.add(c.id); });
       setSelectedIds(existingIds);
     } else {
       setName('');
-      setProvider('local');
       setSelectedIds(new Set(initialMemberIds ?? []));
     }
     setMemberSearch('');
@@ -77,8 +67,8 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
     try {
       const member_ids = Array.from(selectedIds);
       const saved = initialGroup
-        ? await updateGroup(initialGroup.id, { name: trimmed, provider, member_ids })
-        : await createGroup({ name: trimmed, provider, member_ids });
+        ? await updateGroup(initialGroup.id, { name: trimmed, provider: 'all', member_ids })
+        : await createGroup({ name: trimmed, provider: 'all', member_ids });
       await onSaved(saved, Boolean(initialGroup));
       onClose();
     } catch (err) {
@@ -95,8 +85,8 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400 flex items-center justify-center"><FolderPlus className="w-4 h-4" /></div>
             <div>
-              <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">{initialGroup ? 'Edit Group / List' : 'New Group / List'}</h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">Organize contacts and optionally target a sync source.</p>
+              <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">{initialGroup ? 'Edit Group' : 'New Group'}</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">Organize contacts across all connected sources.</p>
             </div>
           </div>
           <button type="button" onClick={onClose} className="p-1.5 rounded-lg text-slate-400 dark:text-slate-500 hover:text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800"><X className="w-4 h-4" /></button>
@@ -110,23 +100,9 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
               placeholder="e.g. Board Advisors, Austin Team..."
               className="w-full px-3 py-2 text-sm border border-slate-200 dark:border-slate-700/80 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
             />
-          </div>
-
-          <div>
-            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">Target Sync Source</label>
-            <div className="grid grid-cols-2 gap-2">
-              {SYNC_SOURCES.map((src) => (
-                <button key={src.value} type="button" onClick={() => setProvider(src.value)}
-                  className={`text-left px-3 py-2 rounded-xl border transition ${
-                    provider === src.value
-                      ? 'bg-blue-50 dark:bg-blue-500/15 border-blue-500 text-blue-800 dark:text-blue-300'
-                      : 'bg-white dark:bg-[#111827] border-slate-200 dark:border-slate-700/80 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/70'
-                  }`}>
-                  <div className="text-xs font-semibold">{src.label}</div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{src.hint}</div>
-                </button>
-              ))}
-            </div>
+            <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+              Syncs automatically across all connected sources (Apple/macOS, Google, Microsoft 365) for linked contacts.
+            </p>
           </div>
 
           <div>

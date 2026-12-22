@@ -16,6 +16,7 @@ interface SmartFilterModalProps {
   open: boolean;
   initialFilter?: SmartFilter | null;
   initialRules?: SmartFilterRule[];
+  initialMatchMode?: 'all' | 'any';
   contacts: CanonicalContact[];
   groups: ContactGroup[];
   onClose: () => void;
@@ -28,7 +29,7 @@ const defaultValueForField = (field: SmartFilterField): string =>
   field === 'provider' ? 'icloud' : field === 'pinned' ? 'true' : '';
 
 export const SmartFilterModal: React.FC<SmartFilterModalProps> = ({
-  open, initialFilter, initialRules, contacts, groups, onClose, onSaved,
+  open, initialFilter, initialRules, initialMatchMode, contacts, groups, onClose, onSaved,
 }) => {
   const [name, setName] = useState('');
   const [matchMode, setMatchMode] = useState<'all' | 'any'>('all');
@@ -39,18 +40,23 @@ export const SmartFilterModal: React.FC<SmartFilterModalProps> = ({
 
   useEffect(() => {
     if (!open) return;
+    const normalizeRules = (list: SmartFilterRule[]): SmartFilterRule[] =>
+      list.map((r) => ({
+        ...r,
+        field: ((r.field as string) === 'tag' ? 'group' : r.field) as SmartFilterField,
+      }));
     if (initialFilter) {
       setName(initialFilter.name);
       setMatchMode(initialFilter.match_mode);
-      setRules(initialFilter.rules.length ? initialFilter.rules.map((r) => ({ ...r })) : [{ ...DEFAULT_RULE }]);
+      setRules(initialFilter.rules.length ? normalizeRules(initialFilter.rules) : [{ ...DEFAULT_RULE }]);
     } else {
       setName('');
-      setMatchMode('all');
-      setRules(initialRules?.length ? initialRules.map((r) => ({ ...r })) : [{ ...DEFAULT_RULE }]);
+      setMatchMode(initialMatchMode ?? 'all');
+      setRules(initialRules?.length ? normalizeRules(initialRules) : [{ ...DEFAULT_RULE }]);
     }
     setActiveIdx(0);
     setError(null);
-  }, [open, initialFilter, initialRules]);
+  }, [open, initialFilter, initialRules, initialMatchMode]);
 
   const suggestions = useMemo(() => buildSuggestions(contacts, groups), [contacts, groups]);
   const defaultName = useMemo(() => buildDefaultFilterName(rules, matchMode), [rules, matchMode]);

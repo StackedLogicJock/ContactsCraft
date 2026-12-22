@@ -3,6 +3,7 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, EmailStr, Field
 
 ProviderType = Literal["macos", "icloud", "google", "m365", "local"]
+GroupProviderType = Literal["all", "macos", "icloud", "google", "m365", "local"]
 BackupProvider = Union[ProviderType, Literal["unified"]]
 BackupReason = Literal["pre_sync", "pre_merge", "pre_import", "manual"]
 SyncDirection = Literal["two_way", "pull_only", "push_only"]
@@ -41,26 +42,28 @@ class EmailEntry(BaseModel):
 class ContactGroup(BaseModel):
     id: UUID = Field(default_factory=uuid4)
     name: str
-    provider: ProviderType = "local"
+    provider: GroupProviderType = "all"
     remote_id: Optional[str] = None
+    remote_ids: Dict[str, str] = Field(default_factory=dict)
     members: List[UUID] = Field(default_factory=list)
 
 
 class CreateGroupRequest(BaseModel):
     name: str
-    provider: ProviderType = "local"
+    provider: GroupProviderType = "all"
     member_ids: List[str] = Field(default_factory=list)
 
 
 class UpdateGroupRequest(BaseModel):
     name: Optional[str] = None
-    provider: Optional[ProviderType] = None
+    provider: Optional[GroupProviderType] = None
     member_ids: Optional[List[str]] = None
 
 
 class SmartFilterRule(BaseModel):
     field: Literal[
         "provider",
+        "group",
         "tag",
         "phone",
         "email",
@@ -97,7 +100,10 @@ class CanonicalContact(BaseModel):
     phones: List[PhoneEntry] = Field(default_factory=list)
     addresses: List[AddressEntry] = Field(default_factory=list)
     groups: List[UUID] = Field(default_factory=list)
-    tags: List[str] = Field(default_factory=list)
+    tags: List[str] = Field(
+        default_factory=list,
+        description="Deprecated; use unified groups instead.",
+    )
     notes: Optional[str] = None
     raw_vcard: Optional[str] = None
     etag: Optional[str] = None
@@ -106,6 +112,9 @@ class CanonicalContact(BaseModel):
     pinned: bool = False
     avatar_url: Optional[str] = None
     avatar_hash: Optional[str] = None
+    avatar_source: Optional[str] = None
+    avatar_width: Optional[int] = None
+    avatar_height: Optional[int] = None
     links: Dict[str, ProviderLink] = Field(default_factory=dict)
 
 
@@ -150,6 +159,18 @@ class SyncStatus(BaseModel):
     status: str = "idle"
 
 
+class BridgedContainer(BaseModel):
+    identifier: str
+    name: str
+    raw_name: Optional[str] = None
+    type: Literal["local", "carddav", "exchange", "unassigned"] = "unassigned"
+    contact_count: int = 0
+    provider_hint: Optional[str] = None
+    display_label: Optional[str] = None
+    is_default: bool = False
+    is_empty: bool = False
+
+
 class AccountConfig(BaseModel):
     id: str  # e.g., "google", "icloud", "m365"
     name: str
@@ -158,7 +179,12 @@ class AccountConfig(BaseModel):
     enabled: bool = True
     sync_direction: Literal["two_way", "pull_only", "push_only"] = "two_way"
     auto_sync_minutes: int = 15
+    push_icloud_contacts: bool = False
     last_error: Optional[str] = None
+    status: Optional[Literal["healthy", "paused", "error"]] = None
+    credentials_present: Optional[bool] = None
+    credentials_expired: Optional[bool] = None
     stats: Dict[str, int] = Field(
         default_factory=lambda: {"pulled": 0, "pushed": 0, "conflicts": 0}
     )
+    bridged_containers: List[BridgedContainer] = Field(default_factory=list)

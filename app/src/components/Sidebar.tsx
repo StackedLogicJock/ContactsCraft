@@ -1,24 +1,64 @@
 import React from 'react';
 import {
-  Archive, Bookmark, Building2, Cloud, Folder, GitMerge, HelpCircle, LayoutDashboard,
-  MailWarning, Pencil, PhoneOff, Pin, Plus, Trash2, Users,
+  Activity, Archive, Bookmark, Building2, Cloud, Folder, GitMerge, HelpCircle, LayoutDashboard,
+  MailWarning, Pencil, PhoneOff, Pin, Plus, Trash2, Unlink2, Users,
 } from 'lucide-react';
-import { ContactGroup, GroupProvider, SmartFilter } from '../types';
+import { ContactGroup, SmartFilter } from '../types';
+import { SourceFilterCounts, SourceFilterId } from '../smartFilterUtils';
 import { SmartFilterId } from './DashboardView';
+import { ProviderIcon } from './ProviderIcon';
 
-export type WorkspaceView = 'dashboard' | 'contacts' | 'sync_sources' | 'backups';
+export type WorkspaceView = 'dashboard' | 'contacts' | 'sync_sources' | 'activity' | 'backups';
 
-const GROUP_SCOPE_META: Record<GroupProvider, { label: string; title: string; cls: string }> = {
-  local: { label: 'Local', title: 'Local list (not synced to cloud)', cls: 'bg-slate-100/80 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 ring-slate-200/90 dark:ring-slate-700/80' },
-  macos: { label: 'macOS', title: 'Synced with macOS Contacts', cls: 'bg-blue-50/80 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 ring-blue-200/80 dark:ring-blue-500/30' },
-  icloud: { label: 'iCloud', title: 'Synced with iCloud', cls: 'bg-sky-50/80 dark:bg-sky-500/15 text-sky-700 dark:text-sky-300 ring-sky-200/80 dark:ring-sky-500/30' },
-  google: { label: 'Google', title: 'Synced with Google', cls: 'bg-emerald-50/80 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 ring-emerald-200/80 dark:ring-emerald-500/30' },
-  m365: { label: 'M365', title: 'Synced with Microsoft 365', cls: 'bg-indigo-50/80 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 ring-indigo-200/80 dark:ring-indigo-500/30' },
-};
+const SOURCE_NAV_ITEMS: {
+  id: Exclude<SourceFilterId, ''>;
+  label: string;
+  title: string;
+  activeRowCls: string;
+  activeCountCls: string;
+}[] = [
+  {
+    id: 'google',
+    label: 'Google',
+    title: 'Filter contacts linked to Google',
+    activeRowCls: 'bg-emerald-50/90 dark:bg-emerald-500/15 text-emerald-900 dark:text-emerald-200 font-semibold ring-1 ring-inset ring-emerald-200/90 dark:ring-emerald-500/40',
+    activeCountCls: 'bg-emerald-100/90 dark:bg-emerald-500/25 text-emerald-800 dark:text-emerald-200',
+  },
+  {
+    id: 'm365',
+    label: 'Microsoft 365',
+    title: 'Filter contacts linked to Microsoft 365',
+    activeRowCls: 'bg-violet-50/90 dark:bg-violet-500/15 text-violet-900 dark:text-violet-200 font-semibold ring-1 ring-inset ring-violet-200/90 dark:ring-violet-500/40',
+    activeCountCls: 'bg-violet-100/90 dark:bg-violet-500/25 text-violet-800 dark:text-violet-200',
+  },
+  {
+    id: 'icloud',
+    label: 'iCloud',
+    title: 'Filter contacts linked to iCloud',
+    activeRowCls: 'bg-sky-50/90 dark:bg-sky-500/15 text-sky-900 dark:text-sky-200 font-semibold ring-1 ring-inset ring-sky-200/90 dark:ring-sky-500/40',
+    activeCountCls: 'bg-sky-100/90 dark:bg-sky-500/25 text-sky-800 dark:text-sky-200',
+  },
+  {
+    id: 'macos',
+    label: 'macOS',
+    title: 'Filter contacts linked to macOS Contacts',
+    activeRowCls: 'bg-white dark:bg-[#111827] text-slate-900 dark:text-slate-100 font-semibold ring-1 ring-inset ring-slate-200/90 dark:ring-slate-700/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)]',
+    activeCountCls: 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300',
+  },
+  {
+    id: 'single_source',
+    label: 'Single-Source Only',
+    title: 'Contacts present in only 1 provider (spot cross-account mismatches)',
+    activeRowCls: 'bg-amber-50/90 dark:bg-amber-500/15 text-amber-900 dark:text-amber-200 font-semibold ring-1 ring-inset ring-amber-200/90 dark:ring-amber-500/40',
+    activeCountCls: 'bg-amber-100/90 dark:bg-amber-500/25 text-amber-800 dark:text-amber-200',
+  },
+];
 
 interface SidebarProps {
   activeView: WorkspaceView;
   smartFilter: SmartFilterId;
+  activeSourceFilter: SourceFilterId;
+  sourceCounts: SourceFilterCounts;
   activeGroupId: string | null;
   activeCustomFilterId: string | null;
   customFilters: SmartFilter[];
@@ -35,6 +75,7 @@ interface SidebarProps {
   groups: ContactGroup[];
   onSelectView: (view: WorkspaceView) => void;
   onSelectSmartFilter: (filter: SmartFilterId) => void;
+  onSelectSourceFilter: (source: SourceFilterId) => void;
   onSelectCustomFilter: (filter: SmartFilter) => void;
   onCreateSmartFilter: () => void;
   onEditSmartFilter: (filter: SmartFilter) => void;
@@ -70,13 +111,13 @@ const actionBtnCls = (danger = false) =>
   }`;
 
 export const Sidebar: React.FC<SidebarProps> = ({
-  activeView, smartFilter, activeGroupId, activeCustomFilterId, customFilters, customFilterCounts,
+  activeView, smartFilter, activeSourceFilter, sourceCounts, activeGroupId, activeCustomFilterId, customFilters, customFilterCounts,
   groupMemberCounts, totalContacts, pinnedCount, duplicateCount, missingPhoneCount, missingEmailCount,
   noCompanyCount, hasConnectedProviders, backupCount, groups, onSelectView, onSelectSmartFilter,
-  onSelectCustomFilter, onCreateSmartFilter, onEditSmartFilter, onDeleteSmartFilter,
+  onSelectSourceFilter, onSelectCustomFilter, onCreateSmartFilter, onEditSmartFilter, onDeleteSmartFilter,
   onSelectGroup, onCreateGroup, onEditGroup, onDeleteGroup, onOpenDuplicates, onOpenHelp,
 }) => {
-  const isAllContactsActive = activeView === 'contacts' && smartFilter === 'all' && !activeGroupId && !activeCustomFilterId;
+  const isAllContactsActive = activeView === 'contacts' && smartFilter === 'all' && !activeSourceFilter && !activeGroupId && !activeCustomFilterId;
   const isDashboardActive = activeView === 'dashboard';
   const isContactScoped = activeView === 'contacts';
 
@@ -101,6 +142,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {hasConnectedProviders && (
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 ring-2 ring-emerald-500/20 shrink-0" title="Providers connected" />
             )}
+          </button>
+          <button type="button" onClick={() => onSelectView('activity')} className={navCls(activeView === 'activity')}>
+            <span className="flex items-center gap-2"><Activity className={iconCls(activeView === 'activity')} /> Activity</span>
           </button>
           <button type="button" onClick={() => onSelectView('backups')} className={navCls(activeView === 'backups')}>
             <span className="flex items-center gap-2"><Archive className={iconCls(activeView === 'backups')} /> Backups</span>
@@ -202,12 +246,62 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         <div className="space-y-0.5">
           <div className="px-2.5 pb-1.5 flex items-center justify-between">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">Groups / Lists</span>
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">Sources</span>
+            {activeSourceFilter && (
+              <button
+                type="button"
+                onClick={() => onSelectSourceFilter('')}
+                title="Reset source filter to all contacts"
+                className="text-[10px] font-medium px-1.5 py-0.5 rounded-md text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-500/15 transition-colors leading-none"
+              >
+                All
+              </button>
+            )}
+          </div>
+          {SOURCE_NAV_ITEMS.map((item) => {
+            const active = activeSourceFilter === item.id && isContactScoped;
+            const count = sourceCounts[item.id] ?? 0;
+            const isSingle = item.id === 'single_source';
+            return (
+              <button
+                key={item.id}
+                type="button"
+                title={item.title}
+                onClick={() => onSelectSourceFilter(active ? '' : item.id)}
+                className={`w-full flex items-center justify-between px-2.5 h-8 rounded-lg text-xs transition-colors ${
+                  active
+                    ? item.activeRowCls
+                    : 'text-slate-600 dark:text-slate-400 font-medium hover:bg-slate-200/50 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  {isSingle ? (
+                    <Unlink2 className={`w-3.5 h-3.5 shrink-0 ${active ? 'text-amber-600 dark:text-amber-400' : 'text-amber-500/80 dark:text-amber-400/70'}`} />
+                  ) : (
+                    <ProviderIcon provider={item.id} className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span className="truncate">{item.label}</span>
+                </span>
+                <span
+                  className={`text-[10px] font-medium px-1.5 py-0.5 rounded-md shrink-0 tabular-nums leading-none ${
+                    active ? item.activeCountCls : 'text-slate-400 dark:text-slate-500'
+                  }`}
+                >
+                  {count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="space-y-0.5">
+          <div className="px-2.5 pb-1.5 flex items-center justify-between">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">Groups &amp; Lists</span>
             <button
               type="button"
               onClick={onCreateGroup}
-              title="Create Group / List"
-              aria-label="Create Group / List"
+              title="Create Group or List"
+              aria-label="Create Group or List"
               className="p-0.5 rounded text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700/70 transition-colors"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -225,7 +319,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
             groups.map((grp) => {
               const active = activeGroupId === grp.id && isContactScoped;
               const count = groupMemberCounts[grp.id] ?? grp.members.length;
-              const scope = GROUP_SCOPE_META[grp.provider ?? 'local'] ?? GROUP_SCOPE_META.local;
               return (
                 <div
                   key={grp.id}
@@ -251,15 +344,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       <Trash2 className="w-3 h-3" />
                     </button>
                   </div>
-                  <div className="group-hover:hidden flex items-center gap-1 shrink-0">
-                    <span
-                      title={scope.title}
-                      className={`text-[9px] font-medium leading-none px-1.5 py-0.5 rounded-[5px] ring-1 ring-inset ${scope.cls}`}
-                    >
-                      {scope.label}
-                    </span>
-                    <span className={pillCls(active)}>{count}</span>
-                  </div>
+                  <span className={`group-hover:hidden ${pillCls(active)}`}>{count}</span>
                 </div>
               );
             })

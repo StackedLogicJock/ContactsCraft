@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import {
-  AlertCircle, ArrowLeft, Building2, CheckCircle2, ChevronDown, ChevronRight,
-  Cloud, ExternalLink, Globe, Laptop, Loader2, PlugZap, ShieldCheck, Sparkles, X,
+  AlertCircle, ArrowLeft, CheckCircle2, ChevronDown, ChevronRight,
+  ExternalLink, Info, Loader2, PlugZap, ShieldCheck, Sparkles, X,
 } from 'lucide-react';
 import { connectAccount, oauthConnectAccount, testAccount } from '../api';
 import { AccountConfig, ProviderId, SyncDirection } from '../types';
 import { isMacOSPlatform, PROVIDERS } from './AccountSetupHelpers';
+import { BridgedContainerPills, getProviderExclusivityMessage, ProviderIcon } from './ProviderIcon';
 
 interface AddSourceModalProps {
   open: boolean;
@@ -17,12 +18,12 @@ interface AddSourceModalProps {
 
 const PROVIDER_CARDS: {
   id: ProviderId; name: string; subtitle: string; badge: string;
-  Icon: React.FC<{ className?: string }>; accent: string; featured?: boolean;
+  accent: string; featured?: boolean;
 }[] = [
-  { id: 'macos', name: 'Connect macOS Contacts (iCloud / Exchange / Google)', subtitle: 'Zero-credential native sync for iCloud, Google, Exchange, On My Mac & CNGroup lists.', badge: 'Recommended · 1-Click', Icon: Laptop, accent: 'bg-blue-600 text-white border-blue-600', featured: true },
-  { id: 'google', name: 'Google Contacts', subtitle: 'Sign in with Google via standard OAuth 2.0 loopback (http://127.0.0.1).', badge: 'Browser OAuth', Icon: Globe, accent: 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-500/30' },
-  { id: 'm365', name: 'Microsoft 365 / Exchange', subtitle: 'Sign in with Microsoft via MSAL interactive browser OAuth 2.0.', badge: 'Browser OAuth', Icon: Building2, accent: 'bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-500/30' },
-  { id: 'icloud', name: 'Apple iCloud CardDAV', subtitle: 'Streamlined Apple ID + App-Specific Password with automatic CardDAV discovery.', badge: 'Auto CardDAV', Icon: Cloud, accent: 'bg-sky-50 dark:bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-500/30' },
+  { id: 'macos', name: 'Connect macOS Contacts (iCloud / Exchange / Google)', subtitle: 'Zero-credential native sync for iCloud, Google, Exchange, On My Mac & CNGroup lists.', badge: 'Recommended · 1-Click', accent: 'bg-white dark:bg-slate-900 border-blue-200 dark:border-blue-500/40', featured: true },
+  { id: 'google', name: 'Google Contacts', subtitle: 'Sign in with Google via standard OAuth 2.0 loopback (http://127.0.0.1).', badge: 'Browser OAuth', accent: 'bg-emerald-50 dark:bg-emerald-500/15 border-emerald-200 dark:border-emerald-500/30' },
+  { id: 'm365', name: 'Microsoft 365 / Exchange', subtitle: 'Sign in with Microsoft via MSAL interactive browser OAuth 2.0.', badge: 'Browser OAuth', accent: 'bg-indigo-50 dark:bg-indigo-500/15 border-indigo-200 dark:border-indigo-500/30' },
+  { id: 'icloud', name: 'Apple iCloud CardDAV', subtitle: 'Streamlined Apple ID + App-Specific Password with automatic CardDAV discovery.', badge: 'Auto CardDAV', accent: 'bg-sky-50 dark:bg-sky-500/15 border-sky-200 dark:border-sky-500/30' },
 ];
 
 const SYNC_MODES: { value: SyncDirection; label: string; hint: string }[] = [
@@ -74,8 +75,12 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
   const isOAuth = provider === 'google' || provider === 'm365';
   const isICloud = provider === 'icloud';
   const oauthButtonLabel = provider === 'google' ? 'Sign in with Google' : 'Sign in with Microsoft';
+  const exclusivityMsg = getProviderExclusivityMessage(provider, existingAccounts);
+  const macAccount = existingAccounts.find((a) => a.type === 'macos');
 
   const handleChooseProvider = async (pid: ProviderId) => {
+    const blockMsg = getProviderExclusivityMessage(pid, existingAccounts);
+    if (blockMsg) return;
     if (pid === 'macos') {
       setSaving(true); setStatus(null);
       try {
@@ -93,6 +98,7 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
 
   const handleBrowserOAuth = async () => {
     if (provider !== 'google' && provider !== 'm365') return;
+    if (exclusivityMsg) { setStatus({ ok: false, message: exclusivityMsg }); return; }
     setOauthLoading(true); setStatus(null);
     try {
       await oauthConnectAccount(provider, {
@@ -122,7 +128,9 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
   };
 
   const handleConnect = async (e: React.FormEvent) => {
-    e.preventDefault(); setSaving(true); setStatus(null);
+    e.preventDefault();
+    if (exclusivityMsg) { setStatus({ ok: false, message: exclusivityMsg }); return; }
+    setSaving(true); setStatus(null);
     try {
       const extra = provider === 'google' ? { sync_labels: syncLabels, include_other_contacts: includeOther } : {};
       const credentials = provider === 'macos'
@@ -149,6 +157,11 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
                 <ArrowLeft className="w-4 h-4" />
               </button>
             )}
+            {step === 2 && (
+              <div className="w-8 h-8 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 flex items-center justify-center shrink-0">
+                <ProviderIcon provider={provider} className="w-4 h-4" />
+              </div>
+            )}
             <div>
               <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">{step === 1 ? 'Connect a Sync Source' : `Connect ${meta.title}`}</h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -163,25 +176,46 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
 
         {step === 1 ? (
           <div className="p-6 space-y-3 overflow-y-auto">
-            {PROVIDER_CARDS.map(({ id, name, subtitle, badge, Icon, accent, featured }) => {
+            {PROVIDER_CARDS.map(({ id, name, subtitle, badge, accent, featured }) => {
               const linked = existingAccounts.some((a) => a.type === id && a.enabled);
+              const blockMsg = getProviderExclusivityMessage(id, existingAccounts);
+              const disabled = saving || Boolean(blockMsg);
+              const isDisconnected = !linked;
               return (
-                <button key={id} type="button" disabled={saving} onClick={() => handleChooseProvider(id)}
+                <button key={id} type="button" disabled={disabled} onClick={() => handleChooseProvider(id)}
                   className={`w-full text-left p-4 rounded-2xl border transition flex items-start gap-4 group ${
-                    featured
-                      ? 'border-2 border-blue-300 dark:border-blue-500/50 bg-blue-50/40 dark:bg-blue-950/25 hover:border-blue-500'
-                      : 'border-slate-200 dark:border-slate-700/80 hover:border-blue-400 hover:bg-blue-50/30 dark:hover:bg-blue-500/10'
+                    blockMsg
+                      ? 'border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-900/45 opacity-70 cursor-not-allowed'
+                      : linked
+                        ? 'border-emerald-200 dark:border-emerald-500/35 bg-emerald-50/25 dark:bg-emerald-500/5 hover:border-emerald-400'
+                        : featured
+                          ? 'border-2 border-blue-300 dark:border-blue-500/50 bg-blue-50/40 dark:bg-blue-950/25 hover:border-blue-500'
+                          : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/35 hover:border-blue-400 hover:bg-blue-50/30 dark:hover:bg-blue-500/10'
                   }`}>
-                  <div className={`w-11 h-11 rounded-xl border flex items-center justify-center shrink-0 ${accent}`}><Icon className="w-5 h-5" /></div>
+                  <div className={`w-11 h-11 rounded-xl border flex items-center justify-center shrink-0 ${blockMsg ? 'bg-slate-200/60 dark:bg-slate-800 border-slate-200 dark:border-slate-700' : accent}`}>
+                    <ProviderIcon provider={id} className={`w-5 h-5 ${blockMsg ? 'grayscale opacity-55' : isDisconnected && !featured ? 'grayscale opacity-75 group-hover:grayscale-0 group-hover:opacity-100 transition' : ''}`} />
+                  </div>
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-sm font-bold text-slate-900 dark:text-slate-100 group-hover:text-blue-700">{name}</span>
-                      <span className={`inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full ${featured ? 'bg-blue-100 dark:bg-blue-500/20 text-blue-700 dark:text-blue-300' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'}`}>
-                        {featured && <Sparkles className="w-2.5 h-2.5" />} {badge}
+                      <span className={`text-sm font-bold ${blockMsg ? 'text-slate-600 dark:text-slate-400' : 'text-slate-900 dark:text-slate-100 group-hover:text-blue-700'}`}>{name}</span>
+                      <span className={`inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full ${featured && !blockMsg ? 'bg-blue-100 dark:bg-blue-500/20 text-blue-700 dark:text-blue-300' : 'bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-400'}`}>
+                        {featured && !blockMsg && <Sparkles className="w-2.5 h-2.5" />} {badge}
                       </span>
-                      {linked && <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30">Connected</span>}
+                      {linked ? (
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30">Connected · Pulling</span>
+                      ) : blockMsg ? (
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-300/60 dark:border-slate-700">Via macOS · Disconnected</span>
+                      ) : (
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-300/60 dark:border-slate-700">Disconnected</span>
+                      )}
                     </div>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">{subtitle}</p>
+                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">{subtitle}</p>
+                    {id === 'macos' && <BridgedContainerPills containers={macAccount?.bridged_containers} />}
+                    {blockMsg && (
+                      <p className="text-[11px] text-amber-800 dark:text-amber-300 mt-1.5 flex items-start gap-1.5">
+                        <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" /> <span>{blockMsg}</span>
+                      </p>
+                    )}
                   </div>
                 </button>
               );
@@ -192,6 +226,13 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
           </div>
         ) : (
           <form onSubmit={handleConnect} className="p-6 space-y-4 overflow-y-auto custom-scrollbar">
+            {exclusivityMsg && (
+              <div className="flex items-start gap-2 text-xs p-3 rounded-xl border bg-amber-50 dark:bg-amber-500/15 border-amber-200 dark:border-amber-500/30 text-amber-900 dark:text-amber-200">
+                <Info className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                <span>{exclusivityMsg}</span>
+              </div>
+            )}
+
             {isOAuth && (
               <div className="rounded-xl bg-blue-50/60 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/30 p-4 flex flex-wrap items-center justify-between gap-3">
                 <div className="text-xs text-slate-700 dark:text-slate-300 flex-1">
@@ -200,7 +241,7 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
                     ? 'Opens Google sign-in on http://127.0.0.1 and saves token.json automatically.'
                     : 'Opens Microsoft interactive browser sign-in (Contacts.ReadWrite) and persists the MSAL token cache.'}
                 </div>
-                <button type="button" onClick={handleBrowserOAuth} disabled={oauthLoading}
+                <button type="button" onClick={handleBrowserOAuth} disabled={oauthLoading || Boolean(exclusivityMsg)}
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 shadow-sm shrink-0">
                   {oauthLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ExternalLink className="w-4 h-4" />}
                   {oauthLoading ? 'Waiting for browser…' : oauthButtonLabel}
@@ -209,7 +250,7 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
             )}
 
             {isICloud && (
-              <div className="rounded-xl bg-sky-50/50 dark:bg-sky-500/10 border border-sky-200/80 dark:border-sky-500/30 p-4 space-y-3">
+              <div className={`rounded-xl bg-sky-50/50 dark:bg-sky-500/10 border border-sky-200/80 dark:border-sky-500/30 p-4 space-y-3 ${exclusivityMsg ? 'opacity-60' : ''}`}>
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="text-slate-700 dark:text-slate-300">
                     Automatic CardDAV discovery via <code className="font-mono text-[11px]">contacts.icloud.com</code>.
@@ -223,9 +264,9 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
                   {meta.fields.map((field) => (
                     <label key={field.key} className="block">
                       <span className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">{field.label}</span>
-                      <input type={field.secret ? 'password' : 'text'} value={creds[field.key] ?? ''} placeholder={field.placeholder}
+                      <input type={field.secret ? 'password' : 'text'} disabled={Boolean(exclusivityMsg)} value={creds[field.key] ?? ''} placeholder={field.placeholder}
                         onChange={(e) => setCreds((prev) => ({ ...prev, [field.key]: e.target.value }))}
-                        className="w-full px-3 py-2 text-sm bg-white dark:bg-[#0B0F1A] border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/30" />
+                        className="w-full px-3 py-2 text-sm bg-white dark:bg-[#0B0F1A] border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/30 disabled:cursor-not-allowed" />
                     </label>
                   ))}
                 </div>
@@ -259,7 +300,7 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
                 <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 dark:text-emerald-300">Google Contacts Options</div>
                 <label className="flex items-center gap-2 cursor-pointer">
                   <input type="checkbox" checked={syncLabels} onChange={(e) => setSyncLabels(e.target.checked)} className="rounded border-slate-300 text-blue-600" />
-                  <span className="font-medium">Sync Personal Labels as Tags</span>
+                  <span className="font-medium">Sync Personal Labels as Groups</span>
                 </label>
                 <label className="flex items-center gap-2 cursor-pointer">
                   <input type="checkbox" checked={includeOther} onChange={(e) => setIncludeOther(e.target.checked)} className="rounded border-slate-300 text-blue-600" />
@@ -290,7 +331,7 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/70 disabled:opacity-50">
                 {testing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <PlugZap className="w-3.5 h-3.5" />} Test Connection
               </button>
-              <button type="submit" disabled={saving}
+              <button type="submit" disabled={saving || Boolean(exclusivityMsg)}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 shadow-sm">
                 {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />} Connect Source
               </button>

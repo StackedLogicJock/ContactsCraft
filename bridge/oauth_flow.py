@@ -1,9 +1,11 @@
 import base64
+import datetime
 import hashlib
 import html
 import os
 import secrets
 import threading
+import time
 import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -42,6 +44,7 @@ def _resolve_oauth_config(provider: str, payload: Dict[str, Any], saved: Dict[st
     client_id = (
         payload.get("client_id")
         or saved.get("client_id")
+        or os.environ.get("MICROSOFT_CLIENT_ID")
         or os.environ.get("M365_OAUTH_CLIENT_ID")
         or os.environ.get("M365_CLIENT_ID")
         or os.environ.get("AZURE_CLIENT_ID")
@@ -50,6 +53,7 @@ def _resolve_oauth_config(provider: str, payload: Dict[str, Any], saved: Dict[st
     client_secret = (
         payload.get("client_secret")
         or saved.get("client_secret")
+        or os.environ.get("MICROSOFT_CLIENT_SECRET")
         or os.environ.get("M365_CLIENT_SECRET")
         or os.environ.get("AZURE_CLIENT_SECRET")
         or ""
@@ -57,6 +61,7 @@ def _resolve_oauth_config(provider: str, payload: Dict[str, Any], saved: Dict[st
     tenant_id = (
         payload.get("tenant_id")
         or saved.get("tenant_id")
+        or os.environ.get("MICROSOFT_TENANT_ID")
         or os.environ.get("M365_TENANT_ID")
         or os.environ.get("AZURE_TENANT_ID")
         or "common"
@@ -152,15 +157,31 @@ def start_loopback_oauth(
                 resp.raise_for_status()
                 tok = resp.json()
                 creds: Dict[str, Any] = {
+                    "auth_method": "oauth_browser",
                     "client_id": cfg["client_id"],
                     "access_token": tok.get("access_token", ""),
                 }
                 if cfg["client_secret"]:
                     creds["client_secret"] = cfg["client_secret"]
-                if tok.get("refresh_token"):
-                    creds["refresh_token"] = tok["refresh_token"]
-                if provider == "m365":
+                refresh_tok = tok.get("refresh_token") or saved_creds.get("refresh_token")
+                if refresh_tok:
+                    creds["refresh_token"] = refresh_tok
+                expires_in = tok.get("expires_in")
+                if expires_in is not None:
+                    try:
+                        expires_at = time.time() + float(expires_in)
+                        creds["expires_at"] = expires_at
+                        creds["expiry"] = datetime.datetime.fromtimestamp(
+                            expires_at, tz=datetime.timezone.utc
+                        ).isoformat()
+                    except (TypeError, ValueError):
+                        pass
+                if provider == "google":
+                    creds["token_uri"] = token_url
+                    creds["scopes"] = ["https://www.googleapis.com/auth/contacts"]
+                elif provider == "m365":
                     creds["tenant_id"] = cfg["tenant_id"]
+                    creds["scopes"] = ["offline_access", "User.Read", "Contacts.ReadWrite"]
                 on_tokens(creds)
                 with _OAUTH_LOCK:
                     _OAUTH_STATES[provider] = {"status": "connected", "detail": "Browser sign-in completed."}
@@ -182,7 +203,7 @@ def start_loopback_oauth(
 
     server = HTTPServer(("127.0.0.1", 0), _CallbackHandler)
     port = server.server_address[1]
-    redirect_uri = f"http://127.0.0.1:{port}/callback"
+    redirect_uri = f"http://localhost:{port}/callback"
 
     if provider == "google":
         params = {

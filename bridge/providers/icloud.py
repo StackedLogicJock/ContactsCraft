@@ -10,8 +10,10 @@ import vobject
 from bridge.avatars import (
     embed_vcard_photo,
     extract_vcard_photo,
-    read_contact_avatar,
-    save_contact_avatar,
+    get_contact_avatar_metrics,
+    get_image_dimensions,
+    read_contact_original_avatar,
+    save_contact_avatar_with_meta,
 )
 from bridge.models import (
     AddressEntry,
@@ -555,14 +557,26 @@ class iCloudCardDAVClient:
         vcard_text: str,
         base_url: Optional[str] = None,
     ) -> bool:
-        """Pull and locally cache a contact's vCard PHOTO onto contact.avatar_url/avatar_hash."""
+        """Pull and locally cache a contact's vCard PHOTO non-destructively (resolution-wins)."""
         raw_bytes = await self.extract_contact_photo(vcard_text, base_url=base_url)
         if not raw_bytes:
             return False
         try:
-            avatar_url, avatar_hash, _ = save_contact_avatar(contact.id, raw_bytes)
-            contact.avatar_url = avatar_url
-            contact.avatar_hash = avatar_hash
+            if contact.avatar_source == "manual" and contact.avatar_hash:
+                return False
+            inc_w, inc_h = get_image_dimensions(raw_bytes)
+            local_w, local_h, local_size = get_contact_avatar_metrics(contact.id)
+            local_w = local_w or (contact.avatar_width or 0)
+            local_h = local_h or (contact.avatar_height or 0)
+            has_local = bool(contact.avatar_hash or local_w * local_h > 0 or local_size > 0)
+            if has_local and (inc_w * inc_h) <= (local_w * local_h):
+                return False
+            saved = save_contact_avatar_with_meta(contact.id, raw_bytes)
+            contact.avatar_url = saved["avatar_url"]
+            contact.avatar_hash = saved["avatar_hash"]
+            contact.avatar_width = saved["width"]
+            contact.avatar_height = saved["height"]
+            contact.avatar_source = "icloud"
             return True
         except Exception:
             return False
@@ -573,10 +587,10 @@ class iCloudCardDAVClient:
         contact_id: Optional[Union[str, uuid.UUID]] = None,
         photo_bytes: Optional[bytes] = None,
     ) -> str:
-        """Embed PHOTO;ENCODING=b;TYPE=JPEG into a vCard string for CardDAV push."""
+        """Embed high-res PHOTO;ENCODING=b;TYPE=JPEG into a vCard string for CardDAV push."""
         data = photo_bytes
         if data is None and contact_id is not None:
-            data = read_contact_avatar(contact_id)
+            data = read_contact_original_avatar(contact_id)
         if not data:
             return vcard_content
         return embed_vcard_photo(vcard_content, data)

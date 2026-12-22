@@ -1,12 +1,20 @@
+import datetime
+import json
 import os
 from pathlib import Path
+import time
 import uuid
 from typing import Any, Dict, List, Optional, Set
 
 import httpx
 import msal
 
-from bridge.avatars import read_contact_avatar, save_contact_avatar
+from bridge.avatars import (
+    get_contact_avatar_metrics,
+    get_image_dimensions,
+    read_contact_original_avatar,
+    save_contact_avatar_with_meta,
+)
 from bridge.models import (
     AccountConfig,
     AddressEntry,
@@ -109,6 +117,41 @@ def start_browser_oauth(
 
     if token_cache.has_state_changed or not resolved_cache_path.is_file():
         resolved_cache_path.write_text(token_cache.serialize(), encoding="utf-8")
+        try:
+            os.chmod(str(resolved_cache_path), 0o600)
+        except OSError:
+            pass
+
+    refresh_token: Optional[str] = result.get("refresh_token")
+    if not refresh_token:
+        try:
+            serialized_cache = json.loads(token_cache.serialize())
+            rt_map = serialized_cache.get("RefreshToken") or {}
+            if isinstance(rt_map, dict):
+                for rt_entry in rt_map.values():
+                    if isinstance(rt_entry, dict) and rt_entry.get("secret"):
+                        if not resolved_client_id or rt_entry.get("client_id") == resolved_client_id:
+                            refresh_token = str(rt_entry["secret"])
+                            break
+                if not refresh_token:
+                    for rt_entry in rt_map.values():
+                        if isinstance(rt_entry, dict) and rt_entry.get("secret"):
+                            refresh_token = str(rt_entry["secret"])
+                            break
+        except Exception:
+            pass
+
+    expires_at: Optional[float] = None
+    expiry_iso: Optional[str] = None
+    expires_in = result.get("expires_in")
+    if expires_in is not None:
+        try:
+            expires_at = time.time() + float(expires_in)
+            expiry_iso = datetime.datetime.fromtimestamp(
+                expires_at, tz=datetime.timezone.utc
+            ).isoformat()
+        except (TypeError, ValueError):
+            pass
 
     raw_claims = result.get("id_token_claims")
     claims: Dict[str, Any] = raw_claims if isinstance(raw_claims, dict) else {}
@@ -124,8 +167,11 @@ def start_browser_oauth(
 
     return {
         "access_token": str(result["access_token"]),
+        "refresh_token": refresh_token,
         "token_type": str(result.get("token_type") or "Bearer"),
         "expires_in": result.get("expires_in"),
+        "expires_at": expires_at,
+        "expiry": expiry_iso,
         "scopes": effective_scopes,
         "client_id": resolved_client_id,
         "tenant_id": resolved_tenant_id,
@@ -160,11 +206,37 @@ def extract_graph_categories(raw_contact: Dict[str, Any]) -> List[str]:
     return _dedupe_preserve_order([str(cat) for cat in raw_categories if cat is not None])
 
 
+def canonical_groups_to_graph_categories(
+    contact: CanonicalContact,
+    groups: Optional[List[ContactGroup]] = None,
+    excluded_names: Optional[Set[str]] = None,
+) -> List[str]:
+    """Map a contact's unified `groups` (provider='m365') to Microsoft Graph `categories: List[str]`."""
+    excluded_lower = {
+        name.strip().lower() for name in (excluded_names or set()) if name and name.strip()
+    }
+    contact_group_ids = set(contact.groups or [])
+    names: List[str] = []
+    for grp in groups or []:
+        if grp.provider not in ("m365", "all", "local", "", None):
+            continue
+        if grp.id in contact_group_ids or contact.id in (grp.members or []):
+            cleaned = (grp.name or "").strip()
+            if cleaned and cleaned.lower() not in excluded_lower:
+                names.append(cleaned)
+    return _dedupe_preserve_order(names)
+
+
 def canonical_tags_to_graph_categories(
     contact: CanonicalContact,
     excluded_tags: Optional[Set[str]] = None,
+    groups: Optional[List[ContactGroup]] = None,
 ) -> List[str]:
-    """Map `CanonicalContact.tags` directly to Microsoft Graph `categories: List[str]`."""
+    """Map contact groups (or legacy deprecated tags) to Microsoft Graph `categories: List[str]`."""
+    if groups is not None:
+        return canonical_groups_to_graph_categories(
+            contact, groups=groups, excluded_names=excluded_tags
+        )
     excluded_lower = {
         t.strip().lower() for t in (excluded_tags or set()) if t and t.strip()
     }
@@ -179,26 +251,40 @@ def canonical_tags_to_graph_categories(
 def apply_graph_categories_to_contact(
     contact: CanonicalContact,
     categories: List[str],
+    existing_groups: Optional[List[ContactGroup]] = None,
     preserve_local_tags: Optional[Set[str]] = None,
-) -> List[str]:
-    """Apply Microsoft Graph `categories: List[str]` directly to `CanonicalContact.tags`."""
+) -> List[uuid.UUID]:
+    """Map Microsoft Graph `categories: List[str]` into `CanonicalContact.groups` (provider='m365')."""
+    del preserve_local_tags  # Legacy arg kept for call-site compatibility.
     normalized_categories = _dedupe_preserve_order(categories)
-    if preserve_local_tags:
-        local_keep = [
-            tag for tag in contact.tags if tag in preserve_local_tags
-        ]
-        contact.tags = _dedupe_preserve_order(local_keep + normalized_categories)
-    else:
-        contact.tags = normalized_categories
-    return contact.tags
+    m365_group_ids: Set[uuid.UUID] = set()
+    existing_by_name: Dict[str, ContactGroup] = {}
+    for grp in existing_groups or []:
+        if grp.provider == "m365":
+            m365_group_ids.add(grp.id)
+            existing_by_name[grp.name.strip().lower()] = grp
+            if grp.remote_id:
+                existing_by_name.setdefault(grp.remote_id.strip().lower(), grp)
+
+    non_m365_groups = [gid for gid in (contact.groups or []) if gid not in m365_group_ids]
+    new_m365_ids: List[uuid.UUID] = []
+    for cat in normalized_categories:
+        existing_grp = existing_by_name.get(cat.strip().lower())
+        grp_id = existing_grp.id if existing_grp is not None else _stable_m365_group_uuid(cat)
+        if grp_id not in new_m365_ids and grp_id not in non_m365_groups:
+            new_m365_ids.append(grp_id)
+
+    contact.groups = non_m365_groups + new_m365_ids
+    return contact.groups
 
 
 def graph_contact_to_canonical(
     raw_contact: Dict[str, Any],
     existing: Optional[CanonicalContact] = None,
+    existing_groups: Optional[List[ContactGroup]] = None,
     preserve_local_tags: Optional[Set[str]] = None,
 ) -> CanonicalContact:
-    """Convert a Microsoft Graph contact JSON payload into a `CanonicalContact`, mapping `categories` to `tags`."""
+    """Convert a Microsoft Graph contact JSON payload into a `CanonicalContact`, mapping `categories` to `groups`."""
     remote_id = str(raw_contact.get("id") or "").strip()
     etag = raw_contact.get("changeKey") or raw_contact.get("@odata.etag")
     first_name = str(raw_contact.get("givenName") or "").strip()
@@ -266,6 +352,7 @@ def graph_contact_to_canonical(
         apply_graph_categories_to_contact(
             contact,
             categories=categories,
+            existing_groups=existing_groups,
             preserve_local_tags=preserve_local_tags,
         )
     else:
@@ -276,9 +363,13 @@ def graph_contact_to_canonical(
             emails=emails,
             phones=phones,
             addresses=addresses,
-            tags=categories,
             notes=notes,
             etag=str(etag) if etag else None,
+        )
+        apply_graph_categories_to_contact(
+            contact,
+            categories=categories,
+            existing_groups=existing_groups,
         )
 
     if remote_id:
@@ -293,9 +384,10 @@ def graph_contact_to_canonical(
 
 def canonical_to_graph_payload(
     contact: CanonicalContact,
+    groups: Optional[List[ContactGroup]] = None,
     excluded_tags: Optional[Set[str]] = None,
 ) -> Dict[str, Any]:
-    """Serialize a `CanonicalContact` to a Microsoft Graph contact payload, mapping `tags` to `categories`."""
+    """Serialize a `CanonicalContact` to a Microsoft Graph contact payload, mapping `groups` to `categories`."""
     display_name = f"{contact.first_name} {contact.last_name}".strip() or "Unnamed Contact"
     email_addresses = [
         {"name": display_name, "address": str(e.email)}
@@ -320,8 +412,8 @@ def canonical_to_graph_payload(
         "emailAddresses": email_addresses,
         "businessPhones": business_phones,
         "homePhones": home_phones,
-        "categories": canonical_tags_to_graph_categories(
-            contact, excluded_tags=excluded_tags
+        "categories": canonical_groups_to_graph_categories(
+            contact, groups=groups, excluded_names=excluded_tags
         ),
     }
     if contact.nick_name is not None:
@@ -351,12 +443,15 @@ def canonical_to_graph_payload(
 def build_contact_groups_from_m365_categories(
     contacts: List[CanonicalContact],
     existing_groups: Optional[List[ContactGroup]] = None,
+    categories_by_contact: Optional[Dict[uuid.UUID, List[str]]] = None,
 ) -> List[ContactGroup]:
-    """Derive `ContactGroup` objects (`provider="m365"`) from M365 contacts' category tags."""
+    """Derive unified `ContactGroup` objects (`provider="m365"`) from M365 contacts' Outlook categories."""
     existing_by_name: Dict[str, ContactGroup] = {}
+    existing_by_id: Dict[uuid.UUID, ContactGroup] = {}
     for grp in existing_groups or []:
         if grp.provider == "m365":
             existing_by_name[grp.name.strip().lower()] = grp
+            existing_by_id[grp.id] = grp
 
     members_by_category: Dict[str, List[uuid.UUID]] = {}
     canonical_case: Dict[str, str] = {}
@@ -364,8 +459,16 @@ def build_contact_groups_from_m365_categories(
     for contact in contacts:
         if "m365" not in contact.links and "m365" not in contact.source_accounts:
             continue
-        for tag in contact.tags:
-            cleaned = (tag or "").strip()
+        category_names: List[str] = []
+        if categories_by_contact is not None and contact.id in categories_by_contact:
+            category_names = list(categories_by_contact[contact.id])
+        else:
+            for gid in contact.groups or []:
+                grp = existing_by_id.get(gid)
+                if grp is not None and grp.name.strip():
+                    category_names.append(grp.name.strip())
+        for cat_name in _dedupe_preserve_order(category_names):
+            cleaned = (cat_name or "").strip()
             if not cleaned:
                 continue
             key = cleaned.lower()
@@ -375,10 +478,15 @@ def build_contact_groups_from_m365_categories(
                 members.append(contact.id)
 
     groups: List[ContactGroup] = []
+    contact_by_id = {c.id: c for c in contacts}
     for key, member_ids in members_by_category.items():
         name = canonical_case[key]
         existing = existing_by_name.get(key)
         grp_id = existing.id if existing is not None else _stable_m365_group_uuid(name)
+        for mid in member_ids:
+            member = contact_by_id.get(mid)
+            if member is not None and grp_id not in member.groups:
+                member.groups.append(grp_id)
         groups.append(
             ContactGroup(
                 id=grp_id,
@@ -531,7 +639,7 @@ class M365GraphClient:
             if link and link.last_synced_avatar_hash == contact.avatar_hash:
                 return False
 
-        raw = photo_bytes if photo_bytes is not None else read_contact_avatar(contact.id)
+        raw = photo_bytes if photo_bytes is not None else read_contact_original_avatar(contact.id)
         if not raw:
             return False
 
@@ -559,12 +667,13 @@ class M365GraphClient:
         existing_groups: Optional[List[ContactGroup]] = None,
         preserve_local_tags: Optional[Set[str]] = None,
     ) -> Dict[str, Any]:
-        """Pull contacts via Graph delta and map `categories: List[str]` directly to `CanonicalContact.tags`."""
+        """Pull contacts via Graph delta and map `categories: List[str]` into unified `groups`."""
         delta = await self.get_contacts_delta(access_token=access_token, sync_token=sync_token)
         existing_map = existing_by_remote_id or {}
 
         contacts: List[CanonicalContact] = []
         deleted_ids: List[str] = []
+        categories_by_contact: Dict[uuid.UUID, List[str]] = {}
 
         async with httpx.AsyncClient(timeout=15.0) as photo_client:
             for raw in delta.get("value") or []:
@@ -576,8 +685,10 @@ class M365GraphClient:
                 contact = graph_contact_to_canonical(
                     raw,
                     existing=existing_map.get(remote_id),
+                    existing_groups=existing_groups,
                     preserve_local_tags=preserve_local_tags,
                 )
+                categories_by_contact[contact.id] = extract_graph_categories(raw)
                 if remote_id:
                     photo_bytes = await self.get_contact_photo(
                         access_token=access_token,
@@ -586,13 +697,21 @@ class M365GraphClient:
                     )
                     if photo_bytes:
                         try:
-                            avatar_url, avatar_hash, _ = save_contact_avatar(
-                                contact.id, photo_bytes
-                            )
-                            contact.avatar_url = avatar_url
-                            contact.avatar_hash = avatar_hash
-                            if "m365" in contact.links:
-                                contact.links["m365"].last_synced_avatar_hash = avatar_hash
+                            if not (contact.avatar_source == "manual" and contact.avatar_hash):
+                                inc_w, inc_h = get_image_dimensions(photo_bytes)
+                                local_w, local_h, local_size = get_contact_avatar_metrics(contact.id)
+                                local_w = local_w or (contact.avatar_width or 0)
+                                local_h = local_h or (contact.avatar_height or 0)
+                                has_local = bool(contact.avatar_hash or local_w * local_h > 0 or local_size > 0)
+                                if not has_local or (inc_w * inc_h) > (local_w * local_h):
+                                    saved = save_contact_avatar_with_meta(contact.id, photo_bytes)
+                                    contact.avatar_url = saved["avatar_url"]
+                                    contact.avatar_hash = saved["avatar_hash"]
+                                    contact.avatar_width = saved["width"]
+                                    contact.avatar_height = saved["height"]
+                                    contact.avatar_source = "m365"
+                                    if "m365" in contact.links:
+                                        contact.links["m365"].last_synced_avatar_hash = saved["avatar_hash"]
                         except Exception:
                             pass
                 contacts.append(contact)
@@ -600,6 +719,7 @@ class M365GraphClient:
         groups = build_contact_groups_from_m365_categories(
             contacts=contacts,
             existing_groups=existing_groups,
+            categories_by_contact=categories_by_contact,
         )
         return {
             "contacts": contacts,
@@ -613,14 +733,17 @@ class M365GraphClient:
         access_token: str,
         contact: CanonicalContact,
         remote_id: Optional[str] = None,
+        groups: Optional[List[ContactGroup]] = None,
         excluded_tags: Optional[Set[str]] = None,
     ) -> Dict[str, Any]:
-        """Create or update a Microsoft Graph contact, syncing `CanonicalContact.tags` to `categories`."""
+        """Create or update a Microsoft Graph contact, syncing unified `groups` to `categories`."""
         headers = {
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "application/json",
         }
-        payload = canonical_to_graph_payload(contact, excluded_tags=excluded_tags)
+        payload = canonical_to_graph_payload(
+            contact, groups=groups, excluded_tags=excluded_tags
+        )
         existing_link = contact.links.get("m365")
         prev_avatar_hash = existing_link.last_synced_avatar_hash if existing_link else None
         target_id = remote_id or (
@@ -668,18 +791,18 @@ class M365GraphClient:
         self,
         access_token: str,
         remote_id: str,
-        tags: List[str],
+        categories: List[str],
     ) -> bool:
         """Directly PATCH `categories: List[str]` on an existing Microsoft Graph contact."""
         headers = {
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "application/json",
         }
-        categories = _dedupe_preserve_order(tags)
+        normalized_categories = _dedupe_preserve_order(categories)
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.patch(
                 f"{GRAPH_API_BASE}/me/contacts/{remote_id}",
                 headers=headers,
-                json={"categories": categories},
+                json={"categories": normalized_categories},
             )
             return 200 <= resp.status_code < 300

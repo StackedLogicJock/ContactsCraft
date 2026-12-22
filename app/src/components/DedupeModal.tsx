@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Ban, CheckCircle2, GitMerge, Loader2, RefreshCw, X } from 'lucide-react';
 import { deleteContact, getDuplicates, ignoreDuplicate, mergeContacts, updateContact } from '../api';
 import { CanonicalContact, DuplicateCluster, ProviderLink } from '../types';
+import { ProviderBadges } from './InspectorHelpers';
 
 interface DedupeModalProps {
   open: boolean;
@@ -16,7 +17,6 @@ function buildUnionMergedContact(members: CanonicalContact[]): CanonicalContact 
   const emails = [...primary.emails];
   const phones = [...primary.phones];
   const addresses = [...primary.addresses];
-  const tags = new Set<string>(primary.tags ?? []);
   const groups = new Set<string>(primary.groups ?? []);
   const notes = new Set<string>(primary.notes?.trim() ? [primary.notes.trim()] : []);
   const sourceAccounts: Record<string, string> = { ...(primary.source_accounts ?? {}) };
@@ -38,7 +38,6 @@ function buildUnionMergedContact(members: CanonicalContact[]): CanonicalContact 
         addresses.push(a);
       }
     });
-    (m.tags ?? []).forEach((t) => tags.add(t));
     (m.groups ?? []).forEach((g) => groups.add(g));
     if (m.notes?.trim()) notes.add(m.notes.trim());
     Object.assign(sourceAccounts, m.source_accounts ?? {});
@@ -50,7 +49,7 @@ function buildUnionMergedContact(members: CanonicalContact[]): CanonicalContact 
 
   return {
     ...primary, company, title, emails, phones, addresses,
-    tags: Array.from(tags), groups: Array.from(groups),
+    groups: Array.from(groups),
     notes: Array.from(notes).join('\n---\n') || null,
     source_accounts: sourceAccounts, links, pinned,
   };
@@ -135,7 +134,7 @@ export const DedupeModal: React.FC<DedupeModalProps> = ({ open, contacts, manual
             <div className="w-8 h-8 rounded-lg bg-rose-50 dark:bg-rose-500/15 text-rose-600 dark:text-rose-400 flex items-center justify-center"><GitMerge className="w-4 h-4" /></div>
             <div>
               <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">{isManual ? 'Manual Contact Merge' : 'Duplicate Resolution'}</h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">Union-merges unique phones, emails, tags & distinct notes by default</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">Union-merges unique phones, emails, groups & distinct notes by default</p>
             </div>
           </div>
           <div className="flex items-center gap-2">
@@ -189,26 +188,28 @@ export const DedupeModal: React.FC<DedupeModalProps> = ({ open, contacts, manual
                   <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-slate-200 dark:divide-slate-800">
                     {members.map((c, idx) => (
                       <div key={c.id} className="p-4 space-y-2 text-xs">
-                        <div className="flex items-center justify-between">
+                        <div className="flex items-center justify-between gap-2">
                           <span className="font-bold text-sm text-slate-900 dark:text-slate-100">{c.first_name} {c.last_name}</span>
-                          <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 font-semibold">{idx === 0 ? 'Primary' : `Contact #${idx + 1}`}</span>
+                          <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 font-semibold shrink-0">{idx === 0 ? 'Primary' : `Contact #${idx + 1}`}</span>
                         </div>
+                        <ProviderBadges contact={c} compact />
                         <div className="text-slate-600 dark:text-slate-400">{[c.title, c.company].filter(Boolean).join(' · ') || 'No company / title'}</div>
                         <div className="space-y-1 pt-1">
                           <div><span className="font-semibold text-slate-500 dark:text-slate-400">Emails: </span>{c.emails.map((e) => e.email).join(', ') || '—'}</div>
                           <div><span className="font-semibold text-slate-500 dark:text-slate-400">Phones: </span><span className="font-mono">{c.phones.map((p) => p.number).join(', ') || '—'}</span></div>
-                          <div><span className="font-semibold text-slate-500 dark:text-slate-400">Tags: </span>{(c.tags ?? []).join(', ') || '—'}</div>
+                          <div><span className="font-semibold text-slate-500 dark:text-slate-400">Groups: </span>{(c.groups ?? []).length > 0 ? `${(c.groups ?? []).length} assigned` : '—'}</div>
                           {c.notes && <div className="text-slate-500 dark:text-slate-400 italic pt-1">“{c.notes}”</div>}
                         </div>
                       </div>
                     ))}
                   </div>
                   {union && (
-                    <div className="px-4 py-2.5 bg-blue-50/60 dark:bg-blue-500/15 border-t border-blue-100 text-[11px] text-blue-900 dark:text-blue-200 flex flex-wrap gap-x-4 gap-y-1">
+                    <div className="px-4 py-2.5 bg-blue-50/60 dark:bg-blue-500/15 border-t border-blue-100 text-[11px] text-blue-900 dark:text-blue-200 flex flex-wrap items-center gap-x-4 gap-y-1.5">
                       <span className="font-bold uppercase tracking-wide text-blue-700 dark:text-blue-300">Union Result:</span>
+                      <ProviderBadges contact={union} compact />
                       <span>{union.emails.length} email(s)</span>
                       <span>{union.phones.length} phone(s)</span>
-                      <span>{(union.tags ?? []).length} tag(s)</span>
+                      <span>{(union.groups ?? []).length} group(s)</span>
                       <span>{union.notes ? 'Combined distinct notes' : 'No notes'}</span>
                     </div>
                   )}

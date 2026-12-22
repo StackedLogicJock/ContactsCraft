@@ -1,4 +1,17 @@
-import { CanonicalContact } from './types';
+import { CanonicalContact, ContactGroup } from './types';
+
+const getContactGroupNames = (contact: CanonicalContact, groups: ContactGroup[]): string[] => {
+  const nameById = new Map(groups.map((g) => [g.id, g.name]));
+  const names = new Set<string>();
+  for (const gid of contact.groups ?? []) {
+    const name = nameById.get(gid);
+    if (name) names.add(name);
+  }
+  for (const g of groups) {
+    if (g.members?.includes(contact.id) && g.name) names.add(g.name);
+  }
+  return Array.from(names);
+};
 
 const csvEscape = (value: unknown): string => {
   const str = String(value ?? '');
@@ -27,7 +40,7 @@ const triggerDownload = (content: string, filename: string, mimeType: string): v
 
 const dateStamp = (): string => new Date().toISOString().slice(0, 10);
 
-export const buildContactsCsv = (contacts: CanonicalContact[]): string => {
+export const buildContactsCsv = (contacts: CanonicalContact[], groups: ContactGroup[] = []): string => {
   const headers = [
     'First Name',
     'Last Name',
@@ -37,7 +50,7 @@ export const buildContactsCsv = (contacts: CanonicalContact[]): string => {
     'All Emails',
     'Primary Phone',
     'All Phones',
-    'Tags',
+    'Groups',
     'Sources',
     'Notes',
   ];
@@ -50,14 +63,14 @@ export const buildContactsCsv = (contacts: CanonicalContact[]): string => {
     c.emails.map((e) => e.email).filter(Boolean).join('; '),
     c.phones[0]?.number ?? '',
     c.phones.map((p) => p.number).filter(Boolean).join('; '),
-    (c.tags ?? []).join('; '),
+    getContactGroupNames(c, groups).join('; '),
     Object.keys(c.source_accounts ?? {}).join('; '),
     c.notes ?? '',
   ]);
   return [headers, ...rows].map((row) => row.map(csvEscape).join(',')).join('\r\n');
 };
 
-export const buildContactsVcf = (contacts: CanonicalContact[]): string =>
+export const buildContactsVcf = (contacts: CanonicalContact[], groups: ContactGroup[] = []): string =>
   contacts
     .map((c) => {
       const first = (c.first_name ?? '').trim();
@@ -97,8 +110,9 @@ export const buildContactsVcf = (contacts: CanonicalContact[]): string =>
           lines.push(`ADR;TYPE=${type || 'HOME'}:${parts.join(';')}`);
         }
       }
-      if ((c.tags ?? []).length > 0) {
-        lines.push(`CATEGORIES:${(c.tags ?? []).map(vcfEscape).join(',')}`);
+      const groupNames = getContactGroupNames(c, groups);
+      if (groupNames.length > 0) {
+        lines.push(`CATEGORIES:${groupNames.map(vcfEscape).join(',')}`);
       }
       if (c.notes) lines.push(`NOTE:${vcfEscape(c.notes)}`);
       lines.push('END:VCARD');
@@ -106,14 +120,14 @@ export const buildContactsVcf = (contacts: CanonicalContact[]): string =>
     })
     .join('\r\n');
 
-export const exportContactsCsv = (contacts: CanonicalContact[], filename?: string): number => {
-  const csv = buildContactsCsv(contacts);
+export const exportContactsCsv = (contacts: CanonicalContact[], groups: ContactGroup[] = [], filename?: string): number => {
+  const csv = buildContactsCsv(contacts, groups);
   triggerDownload(csv, filename ?? `contactscraft-export-${dateStamp()}.csv`, 'text/csv;charset=utf-8');
   return contacts.length;
 };
 
-export const exportContactsVcf = (contacts: CanonicalContact[], filename?: string): number => {
-  const vcf = buildContactsVcf(contacts);
+export const exportContactsVcf = (contacts: CanonicalContact[], groups: ContactGroup[] = [], filename?: string): number => {
+  const vcf = buildContactsVcf(contacts, groups);
   triggerDownload(vcf, filename ?? `contactscraft-export-${dateStamp()}.vcf`, 'text/vcard;charset=utf-8');
   return contacts.length;
 };

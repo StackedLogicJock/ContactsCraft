@@ -19,13 +19,14 @@ export interface EmailEntry {
   email: string;
 }
 
-export type GroupProvider = ProviderId | 'local';
+export type GroupProvider = ProviderId | 'local' | 'all';
 
 export interface ContactGroup {
   id: string;
   name: string;
   provider?: GroupProvider;
   remote_id?: string | null;
+  remote_ids?: Record<string, string>;
   members: string[];
 }
 
@@ -42,7 +43,7 @@ export interface UpdateGroupRequest {
 }
 
 export type SmartFilterField =
-  | 'provider' | 'tag' | 'phone' | 'email' | 'company' | 'notes' | 'name' | 'title' | 'pinned';
+  | 'provider' | 'group' | 'phone' | 'email' | 'company' | 'notes' | 'name' | 'title' | 'pinned';
 
 export type SmartFilterOperator =
   | 'is' | 'is_not' | 'contains' | 'not_contains' | 'is_empty' | 'is_not_empty';
@@ -121,6 +122,18 @@ export interface AccountSyncStats {
   conflicts: number;
 }
 
+export interface BridgedContainer {
+  identifier: string;
+  name: string;
+  raw_name?: string | null;
+  type: 'local' | 'carddav' | 'exchange' | 'unassigned';
+  contact_count: number;
+  provider_hint?: string | null;
+  display_label?: string | null;
+  is_default?: boolean;
+  is_empty?: boolean;
+}
+
 export interface AccountConfig {
   id: string;
   name: string;
@@ -130,9 +143,13 @@ export interface AccountConfig {
   sync_direction: SyncDirection;
   auto_sync_minutes?: number;
   last_error?: string | null;
+  status?: 'healthy' | 'paused' | 'error';
+  credentials_present?: boolean;
+  credentials_expired?: boolean;
   stats?: AccountSyncStats;
   include_other_contacts?: boolean;
   sync_labels?: boolean;
+  bridged_containers?: BridgedContainer[];
 }
 
 export interface ViewPreferences { nameFormat: 'first_last' | 'last_first'; sortBy: 'name' | 'company' | 'updated_at'; }
@@ -142,7 +159,7 @@ export interface AccountTestResult {
   status_code?: number;
   detail: string;
   guidance?: string;
-  containers?: string[];
+  containers?: (BridgedContainer | string)[];
   groups_count?: number;
 }
 export interface OAuthStartResponse {
@@ -175,13 +192,27 @@ export interface HealthResponse { status: string; }
 export interface SyncResponse { status: string; }
 export interface ActivityEvent { id: string; timestamp: string; action: string; detail: string; count?: number; }
 export type SyncLogLevel = 'INFO' | 'WARN' | 'ERROR';
+export type AuditCategory = 'sync' | 'merge' | 'details' | 'backup';
+export interface AffectedContactRef {
+  id: string;
+  name: string;
+}
+export interface AuditFieldChange {
+  contact_name: string;
+  field: string;
+  old_value?: string | null;
+  new_value?: string | null;
+}
 export interface SyncLogEntry {
   timestamp: string;
   level: SyncLogLevel;
+  category?: AuditCategory;
   provider: string;
   action: string;
   message: string;
   details?: Record<string, unknown>;
+  affected_contacts?: AffectedContactRef[];
+  field_changes?: AuditFieldChange[];
 }
 export interface ImportContactsResponse { imported: number; skipped: number; }
 export interface ParseRawResponse { response?: string; detected_emails?: string[]; detected_phones?: string[]; note?: string; }
@@ -197,7 +228,7 @@ export interface ParsedContactPatch {
   sourceNote?: string;
 }
 
-export type BridgeMode = 'live' | 'demo';
+export type BridgeMode = 'live' | 'local';
 
 export class EtagConflictError extends Error {
   readonly status = 409;

@@ -213,7 +213,7 @@ export const demoApi = {
         const org = (b.match(/ORG[^:]*:(.+)/i)?.[1] ?? '').trim();
         if (!fn && !email && !tel) continue;
         const [first, ...rest] = (fn || email || 'Imported').split(/\s+/);
-        parsed.push({ id: crypto.randomUUID(), first_name: first, last_name: rest.join(' '), company: org, title: '', emails: email ? [{ label: 'Work', email }] : [], phones: tel ? [{ label: 'Mobile', number: tel }] : [], addresses: [], groups: [], tags: ['Imported'], notes: '', source_accounts: {}, links: {} });
+        parsed.push({ id: crypto.randomUUID(), first_name: first, last_name: rest.join(' '), company: org, title: '', emails: email ? [{ label: 'Work', email }] : [], phones: tel ? [{ label: 'Mobile', number: tel }] : [], addresses: [], groups: [], notes: '', source_accounts: {}, links: {} });
       }
     } else if (lower.endsWith('.csv') && lines.length > 1) {
       const headers = lines[0].split(',').map((h) => h.trim().toLowerCase());
@@ -222,7 +222,7 @@ export const demoApi = {
         const pick = (k: string) => cols[headers.findIndex((h) => h.includes(k))] ?? '';
         const fn = pick('first') || pick('name'), email = pick('email');
         if (!fn && !email) continue;
-        parsed.push({ id: crypto.randomUUID(), first_name: fn || 'Imported', last_name: pick('last'), company: pick('company') || pick('org'), title: pick('title'), emails: email ? [{ label: 'Work', email }] : [], phones: pick('phone') ? [{ label: 'Mobile', number: pick('phone') }] : [], addresses: [], groups: [], tags: ['Imported'], notes: '', source_accounts: {}, links: {} });
+        parsed.push({ id: crypto.randomUUID(), first_name: fn || 'Imported', last_name: pick('last'), company: pick('company') || pick('org'), title: pick('title'), emails: email ? [{ label: 'Work', email }] : [], phones: pick('phone') ? [{ label: 'Mobile', number: pick('phone') }] : [], addresses: [], groups: [], notes: '', source_accounts: {}, links: {} });
       }
     }
     const existingEmails = new Set(demoContacts.flatMap((c) => c.emails.map((e) => e.email.toLowerCase())));

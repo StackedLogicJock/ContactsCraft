@@ -8,6 +8,8 @@ import re
 import threading
 from typing import Any, Deque, Dict, List, Optional
 
+from bridge.audit_helpers import sanitize_affected_contacts, sanitize_field_changes
+
 STATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".state")
 LOG_FILE_PATH = os.path.join(STATE_DIR, "sync.log")
 MAX_LOG_BYTES = 2 * 1024 * 1024  # 2 MB
@@ -15,7 +17,8 @@ BACKUP_COUNT = 3
 RING_BUFFER_SIZE = 200
 
 VALID_LEVELS = ("INFO", "WARN", "ERROR")
-VALID_PROVIDERS = ("icloud", "google", "m365", "macos", "system")
+VALID_PROVIDERS = ("icloud", "google", "m365", "macos", "local", "system")
+VALID_CATEGORIES = ("sync", "merge", "details", "backup")
 VALID_ACTIONS = (
     "sync_start",
     "sync_complete",
@@ -25,6 +28,10 @@ VALID_ACTIONS = (
     "backup",
     "restore",
     "oauth",
+    "merge",
+    "edit",
+    "photo",
+    "details",
 )
 
 _SECRET_FIELDS = (
@@ -150,23 +157,49 @@ _audit_logger = _build_file_logger()
 _seed_ring_buffer_from_disk()
 
 
+def _infer_category(action: str, category: Optional[str] = None) -> str:
+    if category:
+        norm = category.strip().lower()
+        if norm in VALID_CATEGORIES:
+            return norm
+    act = (action or "").strip().lower()
+    if act == "merge":
+        return "merge"
+    if act in {"backup", "restore"}:
+        return "backup"
+    if act in {"edit", "photo", "avatar", "details", "create", "delete", "group"}:
+        return "details"
+    return "sync"
+
+
 def log_event(
     level: str,
     provider: str,
     action: str,
     message: str,
     details: Optional[Dict[str, Any]] = None,
+    category: Optional[str] = None,
+    affected_contacts: Optional[List[Dict[str, Any]]] = None,
+    field_changes: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Emit a PII-safe structured JSONL audit event to the rotating log and ring buffer."""
+    norm_action = _normalize_action(action)
     entry: Dict[str, Any] = {
         "timestamp": datetime.datetime.now(tz=datetime.timezone.utc).isoformat(),
         "level": _normalize_level(level),
+        "category": _infer_category(norm_action, category),
         "provider": _normalize_provider(provider),
-        "action": _normalize_action(action),
+        "action": norm_action,
         "message": redact_text(message),
     }
     if details:
         entry["details"] = redact_value(details)
+    clean_contacts = sanitize_affected_contacts(affected_contacts)
+    if clean_contacts:
+        entry["affected_contacts"] = clean_contacts
+    clean_changes = sanitize_field_changes(field_changes)
+    if clean_changes:
+        entry["field_changes"] = clean_changes
 
     serialized = json.dumps(entry, ensure_ascii=True, separators=(",", ":"))
     with _buffer_lock:
@@ -182,20 +215,26 @@ def get_logs(
     limit: int = 100,
     level: Optional[str] = None,
     provider: Optional[str] = None,
+    category: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Return recent structured audit log entries (newest first), optionally filtered."""
     clamped_limit = max(1, min(int(limit or 100), RING_BUFFER_SIZE))
     level_filter = _normalize_level(level) if (level and level.strip()) else None
     provider_filter = provider.strip().lower() if (provider and provider.strip()) else None
+    category_filter = category.strip().lower() if (category and category.strip()) else None
 
     with _buffer_lock:
         snapshot = list(reversed(_ring_buffer))
 
     filtered: List[Dict[str, Any]] = []
-    for entry in snapshot:
+    for raw in snapshot:
+        entry = dict(raw)
+        entry["category"] = _infer_category(str(entry.get("action") or ""), entry.get("category"))
         if level_filter and entry.get("level") != level_filter:
             continue
         if provider_filter and entry.get("provider") != provider_filter:
+            continue
+        if category_filter and entry.get("category") != category_filter:
             continue
         filtered.append(entry)
         if len(filtered) >= clamped_limit:

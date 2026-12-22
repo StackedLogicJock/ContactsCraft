@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import datetime
 import hashlib
@@ -9,11 +10,18 @@ import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
 import msal
 import phonenumbers
+
+try:
+    from google.auth.transport.requests import Request as GoogleAuthRequest
+    from google.oauth2.credentials import Credentials as GoogleOAuthCredentials
+except ImportError:  # pragma: no cover - optional dependency
+    GoogleAuthRequest = None
+    GoogleOAuthCredentials = None
 
 try:
     import vobject
@@ -24,11 +32,15 @@ from bridge.avatars import (
     compute_avatar_hash,
     embed_vcard_photo,
     extract_vcard_photo,
-    normalize_avatar_bytes,
-    read_contact_avatar,
-    save_contact_avatar,
+    get_contact_avatar_metrics,
+    get_image_dimensions,
+    normalize_original_avatar_bytes,
+    read_contact_original_avatar,
+    save_contact_avatar_with_meta,
 )
+from bridge.audit_helpers import compute_contact_field_changes, contact_display_name
 from bridge.dedupe import ContactDeduplicator, DEFAULT_BACKUP_DIR, _parse_vcard_block
+from bridge.providers.google import fetch_google_photo_bytes
 from bridge.logger import log_event
 from bridge.models import (
     AccountConfig,
@@ -83,6 +95,8 @@ class RemoteContactRecord:
     raw_vcard: Optional[str] = None
     avatar_bytes: Optional[bytes] = None
     avatar_hash: Optional[str] = None
+    avatar_width: Optional[int] = None
+    avatar_height: Optional[int] = None
 
 
 @dataclass
@@ -210,7 +224,7 @@ def contact_to_vcard(contact: CanonicalContact, uid: Optional[str] = None) -> st
         lines.append(f"NOTE:{escaped_notes}")
     lines.append("END:VCARD")
     vcard = "\r\n".join(lines) + "\r\n"
-    avatar_bytes = read_contact_avatar(contact.id)
+    avatar_bytes = read_contact_original_avatar(contact.id)
     if avatar_bytes:
         vcard = embed_vcard_photo(vcard, avatar_bytes)
     return vcard
@@ -491,9 +505,11 @@ class ICloudSyncAdapter(BaseSyncAdapter):
                             photo_bytes = None
                     if photo_bytes:
                         try:
-                            normalized = normalize_avatar_bytes(photo_bytes)
-                            rec.avatar_bytes = normalized
-                            rec.avatar_hash = compute_avatar_hash(normalized)
+                            orig_bytes, w, h = normalize_original_avatar_bytes(photo_bytes)
+                            rec.avatar_bytes = orig_bytes
+                            rec.avatar_hash = compute_avatar_hash(orig_bytes)
+                            rec.avatar_width = w
+                            rec.avatar_height = h
                         except Exception:
                             pass
                     records.append(rec)
@@ -566,29 +582,167 @@ class ICloudSyncAdapter(BaseSyncAdapter):
             return resp.status_code in (200, 202, 204, 404)
 
 
+def _is_token_expired(credentials: Dict[str, Any], leeway_seconds: int = 120) -> bool:
+    """Return True if an OAuth access_token is missing, expired, or nearing expiry."""
+    if not credentials.get("access_token"):
+        return True
+    expires_at = credentials.get("expires_at")
+    if expires_at is not None:
+        try:
+            return time.time() >= float(expires_at) - leeway_seconds
+        except (TypeError, ValueError):
+            pass
+    expiry = credentials.get("expiry")
+    if isinstance(expiry, str) and expiry.strip():
+        raw = expiry.strip()
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        try:
+            dt = datetime.datetime.fromisoformat(raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            return time.time() >= dt.timestamp() - leeway_seconds
+        except ValueError:
+            pass
+    if credentials.get("refresh_token"):
+        return True
+    return False
+
+
+def _token_snapshot(credentials: Dict[str, Any]) -> Tuple[Any, ...]:
+    return (
+        credentials.get("access_token"),
+        credentials.get("refresh_token"),
+        credentials.get("expiry"),
+        credentials.get("expires_at"),
+    )
+
+
+def _sync_rotated_token_fields(target: Dict[str, Any], source: Dict[str, Any]) -> bool:
+    """Copy updated OAuth token fields from source into target; return True if anything changed."""
+    before = _token_snapshot(target)
+    for key in (
+        "access_token",
+        "refresh_token",
+        "expiry",
+        "expires_at",
+        "token_uri",
+        "client_id",
+        "client_secret",
+        "tenant_id",
+        "_resolved_addressbook_url",
+    ):
+        if key in source and source[key] is not None:
+            target[key] = source[key]
+    return _token_snapshot(target) != before
+
+
 class GoogleSyncAdapter(BaseSyncAdapter):
     provider: ProviderType = "google"
 
-    async def _resolve_token(self, client: httpx.AsyncClient, credentials: Dict[str, Any]) -> str:
+    async def _resolve_token(
+        self,
+        client: httpx.AsyncClient,
+        credentials: Dict[str, Any],
+        force_refresh: bool = False,
+    ) -> str:
         token = credentials.get("access_token")
-        if token:
+        needs_refresh = force_refresh or _is_token_expired(credentials)
+        if token and not needs_refresh:
             return str(token)
-        if all(credentials.get(k) for k in ("client_id", "client_secret", "refresh_token")):
-            resp = await client.post(
-                "https://oauth2.googleapis.com/token",
-                data={
-                    "client_id": credentials["client_id"],
-                    "client_secret": credentials["client_secret"],
-                    "refresh_token": credentials["refresh_token"],
-                    "grant_type": "refresh_token",
-                },
+
+        refresh_token = credentials.get("refresh_token")
+        if refresh_token:
+            token_uri = str(credentials.get("token_uri") or "https://oauth2.googleapis.com/token")
+            client_id = (
+                credentials.get("client_id")
+                or os.environ.get("GOOGLE_OAUTH_CLIENT_ID")
+                or os.environ.get("GOOGLE_CLIENT_ID")
+                or None
             )
-            if resp.status_code >= 300:
-                raise RuntimeError(f"Google OAuth token refresh failed (HTTP {resp.status_code})")
-            access_token = resp.json().get("access_token")
-            if access_token:
-                credentials["access_token"] = access_token
-                return str(access_token)
+            client_secret = (
+                credentials.get("client_secret")
+                or os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET")
+                or os.environ.get("GOOGLE_CLIENT_SECRET")
+                or None
+            )
+            scopes = credentials.get("scopes") or ["https://www.googleapis.com/auth/contacts"]
+
+            if GoogleOAuthCredentials is not None and GoogleAuthRequest is not None and client_id:
+                g_creds = GoogleOAuthCredentials(
+                    token=str(token) if token else None,
+                    refresh_token=str(refresh_token),
+                    token_uri=token_uri,
+                    client_id=str(client_id),
+                    client_secret=str(client_secret) if client_secret else None,
+                    scopes=list(scopes) if isinstance(scopes, list) else None,
+                )
+                try:
+                    await asyncio.to_thread(g_creds.refresh, GoogleAuthRequest())
+                except Exception as exc:
+                    raise RuntimeError(f"Google OAuth token refresh failed: {exc}") from exc
+                if g_creds.token:
+                    credentials["access_token"] = str(g_creds.token)
+                    if g_creds.refresh_token:
+                        credentials["refresh_token"] = str(g_creds.refresh_token)
+                    credentials["token_uri"] = g_creds.token_uri or token_uri
+                    credentials["client_id"] = str(client_id)
+                    if client_secret:
+                        credentials["client_secret"] = str(client_secret)
+                    exp_dt = getattr(g_creds, "expiry", None)
+                    if exp_dt is not None:
+                        exp_utc = (
+                            exp_dt.replace(tzinfo=datetime.timezone.utc)
+                            if exp_dt.tzinfo is None
+                            else exp_dt.astimezone(datetime.timezone.utc)
+                        )
+                        credentials["expiry"] = exp_utc.isoformat()
+                        credentials["expires_at"] = exp_utc.timestamp()
+                    token_path = credentials.get("token_path")
+                    if isinstance(token_path, str) and token_path.strip():
+                        try:
+                            os.makedirs(os.path.dirname(token_path), exist_ok=True)
+                            with open(token_path, "w", encoding="utf-8") as tf:
+                                tf.write(g_creds.to_json())
+                            os.chmod(token_path, 0o600)
+                        except OSError:
+                            pass
+                    return str(g_creds.token)
+
+            if client_id:
+                form: Dict[str, str] = {
+                    "client_id": str(client_id),
+                    "refresh_token": str(refresh_token),
+                    "grant_type": "refresh_token",
+                }
+                if client_secret:
+                    form["client_secret"] = str(client_secret)
+                resp = await client.post(token_uri, data=form)
+                if resp.status_code >= 300:
+                    raise RuntimeError(f"Google OAuth token refresh failed (HTTP {resp.status_code})")
+                tok = resp.json()
+                access_token = tok.get("access_token")
+                if access_token:
+                    credentials["access_token"] = str(access_token)
+                    if tok.get("refresh_token"):
+                        credentials["refresh_token"] = str(tok["refresh_token"])
+                    credentials["token_uri"] = token_uri
+                    credentials["client_id"] = str(client_id)
+                    if client_secret:
+                        credentials["client_secret"] = str(client_secret)
+                    if tok.get("expires_in") is not None:
+                        try:
+                            expires_at = time.time() + float(tok["expires_in"])
+                            credentials["expires_at"] = expires_at
+                            credentials["expiry"] = datetime.datetime.fromtimestamp(
+                                expires_at, tz=datetime.timezone.utc
+                            ).isoformat()
+                        except (TypeError, ValueError):
+                            pass
+                    return str(access_token)
+
+        if token and not force_refresh:
+            return str(token)
         raise ValueError(
             "Google requires access_token or (client_id, client_secret, refresh_token)"
         )
@@ -728,6 +882,14 @@ class GoogleSyncAdapter(BaseSyncAdapter):
                     params=params,
                     headers=headers,
                 )
+                if resp.status_code == 401 and credentials.get("refresh_token"):
+                    token = await self._resolve_token(client, credentials, force_refresh=True)
+                    headers = {"Authorization": f"Bearer {token}"}
+                    resp = await client.get(
+                        "https://people.googleapis.com/v1/people/me/connections",
+                        params=params,
+                        headers=headers,
+                    )
                 if resp.status_code == 410 and active_sync_token:
                     active_sync_token = None
                     page_token = None
@@ -759,11 +921,13 @@ class GoogleSyncAdapter(BaseSyncAdapter):
                                 photo_url = candidate_url
                         if photo_url:
                             try:
-                                photo_resp = await client.get(photo_url)
-                                if photo_resp.status_code == 200 and photo_resp.content:
-                                    normalized = normalize_avatar_bytes(photo_resp.content)
-                                    rec.avatar_bytes = normalized
-                                    rec.avatar_hash = compute_avatar_hash(normalized)
+                                raw_photo = await fetch_google_photo_bytes(photo_url, client=client)
+                                if raw_photo:
+                                    orig_bytes, w, h = normalize_original_avatar_bytes(raw_photo)
+                                    rec.avatar_bytes = orig_bytes
+                                    rec.avatar_hash = compute_avatar_hash(orig_bytes)
+                                    rec.avatar_width = w
+                                    rec.avatar_height = h
                             except Exception:
                                 pass
                         records.append(rec)
@@ -800,6 +964,17 @@ class GoogleSyncAdapter(BaseSyncAdapter):
                     json=body,
                     headers=headers,
                 )
+                if resp.status_code == 401 and credentials.get("refresh_token"):
+                    token = await self._resolve_token(client, credentials, force_refresh=True)
+                    headers = {"Authorization": f"Bearer {token}"}
+                    resp = await client.patch(
+                        f"https://people.googleapis.com/v1/{link.remote_id}:updateContact",
+                        params={
+                            "updatePersonFields": "names,nicknames,emailAddresses,phoneNumbers,addresses,biographies"
+                        },
+                        json=body,
+                        headers=headers,
+                    )
                 if resp.status_code in (409, 412):
                     return PushResult(remote_id=link.remote_id, etag=link.etag, conflict=True)
             else:
@@ -808,6 +983,14 @@ class GoogleSyncAdapter(BaseSyncAdapter):
                     json=body,
                     headers=headers,
                 )
+                if resp.status_code == 401 and credentials.get("refresh_token"):
+                    token = await self._resolve_token(client, credentials, force_refresh=True)
+                    headers = {"Authorization": f"Bearer {token}"}
+                    resp = await client.post(
+                        "https://people.googleapis.com/v1/people:createContact",
+                        json=body,
+                        headers=headers,
+                    )
 
             if resp.status_code >= 300:
                 raise RuntimeError(f"Google People API push failed (HTTP {resp.status_code})")
@@ -822,7 +1005,7 @@ class GoogleSyncAdapter(BaseSyncAdapter):
                 and contact.avatar_hash
                 and contact.avatar_hash != synced_avatar_hash
             ):
-                jpeg_bytes = read_contact_avatar(contact.id)
+                jpeg_bytes = read_contact_original_avatar(contact.id)
                 if jpeg_bytes:
                     try:
                         photo_resp = await client.patch(
@@ -856,16 +1039,150 @@ class GoogleSyncAdapter(BaseSyncAdapter):
                 f"https://people.googleapis.com/v1/{link.remote_id}:deleteContact",
                 headers={"Authorization": f"Bearer {token}"},
             )
+            if resp.status_code == 401 and credentials.get("refresh_token"):
+                token = await self._resolve_token(client, credentials, force_refresh=True)
+                resp = await client.delete(
+                    f"https://people.googleapis.com/v1/{link.remote_id}:deleteContact",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
             return resp.status_code in (200, 204, 404)
 
 
 class M365SyncAdapter(BaseSyncAdapter):
     provider: ProviderType = "m365"
 
-    async def _resolve_token(self, credentials: Dict[str, Any]) -> str:
+    async def _resolve_token(
+        self, credentials: Dict[str, Any], force_refresh: bool = False
+    ) -> str:
         token = credentials.get("access_token")
-        if token:
+        needs_refresh = force_refresh or _is_token_expired(credentials)
+        if token and not needs_refresh:
             return str(token)
+
+        refresh_token = credentials.get("refresh_token")
+        if refresh_token:
+            tenant_id = (
+                str(
+                    credentials.get("tenant_id")
+                    or os.environ.get("M365_TENANT_ID")
+                    or os.environ.get("AZURE_TENANT_ID")
+                    or "common"
+                ).strip()
+                or "common"
+            )
+            client_id = str(
+                credentials.get("client_id")
+                or os.environ.get("M365_OAUTH_CLIENT_ID")
+                or os.environ.get("M365_CLIENT_ID")
+                or os.environ.get("AZURE_CLIENT_ID")
+                or ""
+            ).strip()
+            if client_id:
+                raw_scopes = credentials.get("scopes")
+                if isinstance(raw_scopes, list) and raw_scopes:
+                    scope_items = [str(s).strip() for s in raw_scopes if str(s).strip()]
+                    if "offline_access" not in scope_items:
+                        scope_items.insert(0, "offline_access")
+                    scope_str = " ".join(scope_items)
+                else:
+                    scope_str = "offline_access Contacts.ReadWrite"
+
+                token_url = f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
+                form: Dict[str, str] = {
+                    "client_id": client_id,
+                    "grant_type": "refresh_token",
+                    "refresh_token": str(refresh_token),
+                    "scope": scope_str,
+                }
+                if credentials.get("client_secret"):
+                    form["client_secret"] = str(credentials["client_secret"])
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    resp = await client.post(token_url, data=form)
+                if resp.status_code >= 300:
+                    raise RuntimeError(
+                        f"Microsoft 365 OAuth token refresh failed (HTTP {resp.status_code})"
+                    )
+                tok = resp.json()
+                access_token = tok.get("access_token")
+                if access_token:
+                    credentials["access_token"] = str(access_token)
+                    if tok.get("refresh_token"):
+                        credentials["refresh_token"] = str(tok["refresh_token"])
+                    credentials["tenant_id"] = tenant_id
+                    credentials["client_id"] = client_id
+                    if tok.get("expires_in") is not None:
+                        try:
+                            expires_at = time.time() + float(tok["expires_in"])
+                            credentials["expires_at"] = expires_at
+                            credentials["expiry"] = datetime.datetime.fromtimestamp(
+                                expires_at, tz=datetime.timezone.utc
+                            ).isoformat()
+                        except (TypeError, ValueError):
+                            pass
+                    return str(access_token)
+
+        cache_path = credentials.get("cache_path")
+        if (
+            isinstance(cache_path, str)
+            and cache_path.strip()
+            and os.path.isfile(cache_path)
+            and credentials.get("client_id")
+        ):
+            tenant_id = str(credentials.get("tenant_id") or "common").strip() or "common"
+            token_cache = msal.SerializableTokenCache()
+            try:
+                with open(cache_path, "r", encoding="utf-8") as cf:
+                    token_cache.deserialize(cf.read())
+                authority = f"https://login.microsoftonline.com/{tenant_id}"
+                pca = msal.PublicClientApplication(
+                    client_id=str(credentials["client_id"]),
+                    authority=authority,
+                    token_cache=token_cache,
+                )
+                accounts = pca.get_accounts()
+                if accounts:
+                    scopes = credentials.get("scopes") or ["Contacts.ReadWrite"]
+                    msal_scopes = [
+                        str(s)
+                        for s in (scopes if isinstance(scopes, list) else ["Contacts.ReadWrite"])
+                        if str(s).lower() not in {"offline_access", "openid", "profile"}
+                    ] or ["Contacts.ReadWrite"]
+                    silent_res = await asyncio.to_thread(
+                        pca.acquire_token_silent,
+                        msal_scopes,
+                        account=accounts[0],
+                        force_refresh=force_refresh,
+                    )
+                    if isinstance(silent_res, dict) and silent_res.get("access_token"):
+                        credentials["access_token"] = str(silent_res["access_token"])
+                        if silent_res.get("expires_in") is not None:
+                            try:
+                                expires_at = time.time() + float(silent_res["expires_in"])
+                                credentials["expires_at"] = expires_at
+                                credentials["expiry"] = datetime.datetime.fromtimestamp(
+                                    expires_at, tz=datetime.timezone.utc
+                                ).isoformat()
+                            except (TypeError, ValueError):
+                                pass
+                        if token_cache.has_state_changed:
+                            with open(cache_path, "w", encoding="utf-8") as cf:
+                                cf.write(token_cache.serialize())
+                            try:
+                                os.chmod(cache_path, 0o600)
+                            except OSError:
+                                pass
+                        try:
+                            rt_map = json.loads(token_cache.serialize()).get("RefreshToken") or {}
+                            for rt_entry in rt_map.values():
+                                if isinstance(rt_entry, dict) and rt_entry.get("secret"):
+                                    credentials["refresh_token"] = str(rt_entry["secret"])
+                                    break
+                        except Exception:
+                            pass
+                        return str(silent_res["access_token"])
+            except Exception:
+                pass
+
         if all(credentials.get(k) for k in ("client_id", "tenant_id", "client_secret")):
             authority = f"https://login.microsoftonline.com/{credentials['tenant_id']}"
             app = msal.ConfidentialClientApplication(
@@ -873,9 +1190,21 @@ class M365SyncAdapter(BaseSyncAdapter):
                 authority=authority,
                 client_credential=credentials["client_secret"],
             )
-            result = app.acquire_token_for_client(scopes=["https://graph.microsoft.com/.default"])
+            result = await asyncio.to_thread(
+                app.acquire_token_for_client,
+                scopes=["https://graph.microsoft.com/.default"],
+            )
             if isinstance(result, dict) and "access_token" in result:
                 credentials["access_token"] = result["access_token"]
+                if result.get("expires_in") is not None:
+                    try:
+                        expires_at = time.time() + float(result["expires_in"])
+                        credentials["expires_at"] = expires_at
+                        credentials["expiry"] = datetime.datetime.fromtimestamp(
+                            expires_at, tz=datetime.timezone.utc
+                        ).isoformat()
+                    except (TypeError, ValueError):
+                        pass
                 return str(result["access_token"])
             err_desc = (
                 result.get("error_description", "unknown error")
@@ -883,8 +1212,10 @@ class M365SyncAdapter(BaseSyncAdapter):
                 else "empty token response"
             )
             raise RuntimeError(f"Microsoft Graph token acquisition failed: {err_desc}")
+        if token and not force_refresh:
+            return str(token)
         raise ValueError(
-            "Microsoft 365 requires access_token or (client_id, tenant_id, client_secret)"
+            "Microsoft 365 requires access_token, refresh_token, or (client_id, tenant_id, client_secret)"
         )
 
     def _graph_item_to_record(self, item: Dict[str, Any]) -> Optional[RemoteContactRecord]:
@@ -1003,6 +1334,14 @@ class M365SyncAdapter(BaseSyncAdapter):
         async with httpx.AsyncClient(timeout=15.0) as client:
             while next_url:
                 resp = await client.get(next_url, headers=headers)
+                if resp.status_code == 401 and (
+                    credentials.get("refresh_token")
+                    or credentials.get("cache_path")
+                    or credentials.get("client_secret")
+                ):
+                    token = await self._resolve_token(credentials, force_refresh=True)
+                    headers = {"Authorization": f"Bearer {token}"}
+                    resp = await client.get(next_url, headers=headers)
                 if resp.status_code >= 300:
                     raise RuntimeError(f"Microsoft Graph delta pull failed (HTTP {resp.status_code})")
                 data = resp.json()
@@ -1019,9 +1358,11 @@ class M365SyncAdapter(BaseSyncAdapter):
                                 headers=headers,
                             )
                             if photo_resp.status_code == 200 and photo_resp.content:
-                                normalized = normalize_avatar_bytes(photo_resp.content)
-                                rec.avatar_bytes = normalized
-                                rec.avatar_hash = compute_avatar_hash(normalized)
+                                orig_bytes, w, h = normalize_original_avatar_bytes(photo_resp.content)
+                                rec.avatar_bytes = orig_bytes
+                                rec.avatar_hash = compute_avatar_hash(orig_bytes)
+                                rec.avatar_width = w
+                                rec.avatar_height = h
                         except Exception:
                             pass
                         records.append(rec)
@@ -1055,6 +1396,18 @@ class M365SyncAdapter(BaseSyncAdapter):
                     json=body,
                     headers=headers,
                 )
+                if resp.status_code == 401 and (
+                    credentials.get("refresh_token")
+                    or credentials.get("cache_path")
+                    or credentials.get("client_secret")
+                ):
+                    token = await self._resolve_token(credentials, force_refresh=True)
+                    headers["Authorization"] = f"Bearer {token}"
+                    resp = await client.patch(
+                        f"https://graph.microsoft.com/v1.0/me/contacts/{link.remote_id}",
+                        json=body,
+                        headers=headers,
+                    )
                 if resp.status_code == 412:
                     return PushResult(remote_id=link.remote_id, etag=link.etag, conflict=True)
             else:
@@ -1063,6 +1416,18 @@ class M365SyncAdapter(BaseSyncAdapter):
                     json=body,
                     headers=headers,
                 )
+                if resp.status_code == 401 and (
+                    credentials.get("refresh_token")
+                    or credentials.get("cache_path")
+                    or credentials.get("client_secret")
+                ):
+                    token = await self._resolve_token(credentials, force_refresh=True)
+                    headers["Authorization"] = f"Bearer {token}"
+                    resp = await client.post(
+                        "https://graph.microsoft.com/v1.0/me/contacts",
+                        json=body,
+                        headers=headers,
+                    )
 
             if resp.status_code >= 300:
                 raise RuntimeError(f"Microsoft Graph push failed (HTTP {resp.status_code})")
@@ -1075,7 +1440,7 @@ class M365SyncAdapter(BaseSyncAdapter):
                 and contact.avatar_hash
                 and contact.avatar_hash != synced_avatar_hash
             ):
-                jpeg_bytes = read_contact_avatar(contact.id)
+                jpeg_bytes = read_contact_original_avatar(contact.id)
                 if jpeg_bytes:
                     try:
                         photo_resp = await client.put(
@@ -1108,6 +1473,17 @@ class M365SyncAdapter(BaseSyncAdapter):
                 f"https://graph.microsoft.com/v1.0/me/contacts/{link.remote_id}",
                 headers=headers,
             )
+            if resp.status_code == 401 and (
+                credentials.get("refresh_token")
+                or credentials.get("cache_path")
+                or credentials.get("client_secret")
+            ):
+                token = await self._resolve_token(credentials, force_refresh=True)
+                headers["Authorization"] = f"Bearer {token}"
+                resp = await client.delete(
+                    f"https://graph.microsoft.com/v1.0/me/contacts/{link.remote_id}",
+                    headers=headers,
+                )
             return resp.status_code in (200, 204, 404)
 
 
@@ -1138,8 +1514,9 @@ class HubSyncEngine:
         self.contacts: List[CanonicalContact] = []
         self.accounts: Dict[str, AccountConfig] = {}
         self.sync_tokens: Dict[str, str] = {}
-        # In-memory-only credentials store (never written to hub_state.json).
+        # Runtime credentials map (persisted separately via bridge/.state/credentials.json, never in hub_state.json).
         self._credentials: Dict[str, Dict[str, Any]] = {}
+        self._on_credentials_changed: Optional[Callable[[], None]] = None
 
         if not self.load_state() and seed_contacts:
             self.contacts = list(seed_contacts)
@@ -1200,14 +1577,63 @@ class HubSyncEngine:
                     pass
         return self.state_path
 
+    def set_credentials_change_callback(self, callback: Optional[Callable[[], None]]) -> None:
+        self._on_credentials_changed = callback
+
+    def _notify_credentials_changed(self) -> None:
+        if self._on_credentials_changed is not None:
+            self._on_credentials_changed()
+
+    def set_credentials(
+        self, provider_id: str, credentials: Dict[str, Any], persist: bool = True
+    ) -> None:
+        cleaned = dict(credentials or {})
+        if cleaned:
+            self._credentials[provider_id] = cleaned
+        else:
+            self._credentials.pop(provider_id, None)
+        if persist:
+            self._notify_credentials_changed()
+
+    def remove_credentials(self, provider_id: str, persist: bool = True) -> None:
+        if provider_id in self._credentials:
+            self._credentials.pop(provider_id, None)
+        if persist:
+            self._notify_credentials_changed()
+
+    async def ensure_fresh_credentials(
+        self, provider_id: str, force_refresh: bool = False
+    ) -> Dict[str, Any]:
+        """Auto-refresh expired OAuth access tokens for google/m365 and persist rotated tokens."""
+        creds = self._credentials.get(provider_id)
+        if not creds:
+            return {}
+        if provider_id not in {"google", "m365"}:
+            return dict(creds)
+        adapter = self.adapters.get(provider_id)
+        if adapter is None:
+            return dict(creds)
+        before = _token_snapshot(creds)
+        if provider_id == "google" and hasattr(adapter, "_resolve_token"):
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                await adapter._resolve_token(client, creds, force_refresh=force_refresh)  # type: ignore[attr-defined]
+        elif provider_id == "m365" and hasattr(adapter, "_resolve_token"):
+            await adapter._resolve_token(creds, force_refresh=force_refresh)  # type: ignore[attr-defined]
+        if _token_snapshot(creds) != before:
+            self._credentials[provider_id] = creds
+            self._notify_credentials_changed()
+        return dict(creds)
+
     def upsert_account(self, account: AccountConfig, credentials: Optional[Dict[str, Any]] = None) -> AccountConfig:
-        """Register or update an account config, keeping credentials in memory only."""
+        """Register or update an account config (credentials excluded from hub_state.json)."""
         creds = dict(credentials if credentials is not None else account.credentials)
         if creds:
             self._credentials[account.id] = creds
         sanitized = account.model_copy(update={"credentials": {}})
         self.accounts[account.id] = sanitized
         self.save_state()
+        if creds:
+            self._notify_credentials_changed()
         return sanitized
 
     def get_credentials(self, provider_id: str) -> Dict[str, Any]:
@@ -1267,7 +1693,90 @@ class HubSyncEngine:
             etag=rec.etag,
             last_modified=time.time(),
             avatar_hash=rec.avatar_hash,
+            avatar_width=rec.avatar_width,
+            avatar_height=rec.avatar_height,
         )
+
+    def _reconcile_contact_avatar(
+        self,
+        target: CanonicalContact,
+        rec: RemoteContactRecord,
+        provider_key: ProviderType,
+    ) -> Tuple[bool, Optional[str]]:
+        """Apply non-clobber & resolution-wins photo reconciliation.
+
+        Returns (provider_has_winning_avatar, provider_avatar_hash):
+        - Never overwrites an existing local photo with None/empty data.
+        - Never overwrites a manual user upload (avatar_source == "manual").
+        - When both have different non-empty photos, keeps the higher pixel-area
+          (width * height) image and returns False for the losing provider so Phase 3
+          replicates the winning photo back to it.
+        """
+        local_w, local_h, local_size = get_contact_avatar_metrics(target.id)
+        if local_w == 0 and target.avatar_width and target.avatar_height:
+            local_w, local_h = int(target.avatar_width), int(target.avatar_height)
+        local_area = local_w * local_h
+        has_local = bool(target.avatar_hash or local_area > 0 or local_size > 0)
+        if has_local and not target.avatar_hash:
+            existing_orig = read_contact_original_avatar(target.id)
+            if existing_orig:
+                target.avatar_hash = compute_avatar_hash(existing_orig)
+
+        if not rec.avatar_bytes:
+            # Rule 1: Never overwrite a present photo with None; mark incoming provider dirty.
+            if has_local:
+                return False, None
+            return True, None
+
+        inc_w = int(rec.avatar_width or 0)
+        inc_h = int(rec.avatar_height or 0)
+        if inc_w == 0 or inc_h == 0:
+            inc_w, inc_h = get_image_dimensions(rec.avatar_bytes)
+        inc_area = inc_w * inc_h
+        inc_size = len(rec.avatar_bytes)
+        inc_hash = rec.avatar_hash or compute_avatar_hash(rec.avatar_bytes)
+
+        if not has_local:
+            try:
+                saved = save_contact_avatar_with_meta(target.id, rec.avatar_bytes)
+                target.avatar_url = saved["avatar_url"]
+                target.avatar_hash = saved["avatar_hash"]
+                target.avatar_width = saved["width"]
+                target.avatar_height = saved["height"]
+                target.avatar_source = provider_key
+                return True, saved["avatar_hash"]
+            except Exception:
+                return False, None
+
+        if target.avatar_hash and inc_hash == target.avatar_hash:
+            if not target.avatar_width and inc_w:
+                target.avatar_width = inc_w
+            if not target.avatar_height and inc_h:
+                target.avatar_height = inc_h
+            return True, target.avatar_hash
+
+        # Different non-empty photos: respect manual override first.
+        if target.avatar_source == "manual":
+            return False, inc_hash
+
+        # Resolution-wins conflict rule: keep the higher pixel-area image.
+        incoming_wins = (inc_area > local_area) or (
+            inc_area == local_area == 0 and inc_size > local_size
+        )
+        if incoming_wins:
+            try:
+                saved = save_contact_avatar_with_meta(target.id, rec.avatar_bytes)
+                target.avatar_url = saved["avatar_url"]
+                target.avatar_hash = saved["avatar_hash"]
+                target.avatar_width = saved["width"]
+                target.avatar_height = saved["height"]
+                target.avatar_source = provider_key
+                return True, saved["avatar_hash"]
+            except Exception:
+                return False, inc_hash
+
+        # Local photo wins; mark incoming provider dirty so Phase 3 pushes the better photo.
+        return False, inc_hash
 
     def _merge_remote_into_hub(
         self, target: CanonicalContact, rec: RemoteContactRecord
@@ -1320,6 +1829,28 @@ class HubSyncEngine:
             target.etag = rec.etag
         target.last_modified = time.time()
         return target
+
+    def _should_skip_macos_push(
+        self,
+        acc: AccountConfig,
+        creds: Dict[str, Any],
+        contact: CanonicalContact,
+        existing_link: Optional[ProviderLink],
+    ) -> bool:
+        """Skip automatic iCloud -> macOS pushes unless explicitly linked or configured."""
+        if acc.type != "macos":
+            return False
+        if existing_link is not None or bool(contact.source_accounts.get("macos")):
+            return False
+        is_icloud_origin = ("icloud" in contact.links) or ("icloud" in contact.source_accounts)
+        if not is_icloud_origin:
+            return False
+        allow_icloud_push = bool(
+            getattr(acc, "push_icloud_contacts", False)
+            or creds.get("push_icloud_contacts")
+            or creds.get("sync_icloud_to_macos")
+        )
+        return not allow_icloud_push
 
     def _count_deletable_contacts(
         self, pull_results: Dict[str, PullResult], explicit_planned_deletions: int
@@ -1391,8 +1922,34 @@ class HubSyncEngine:
                 log_event("WARN", acc.type, "pull", msg)
                 continue
 
+            if acc.type in {"google", "m365"}:
+                try:
+                    creds = await self.ensure_fresh_credentials(acc.id)
+                except Exception as exc:
+                    msg = str(exc)
+                    acc.last_error = msg
+                    account_reports[acc.id]["error"] = msg
+                    log_event("ERROR", acc.type, "pull", f"Token refresh failed for {acc.id}: {msg}")
+                    continue
+
+            pull_creds: Dict[str, Any] = dict(creds) if isinstance(creds, dict) else {}
+            if acc.type == "macos":
+                enabled_direct = sorted(
+                    {
+                        a.type.lower()
+                        for a in self.accounts.values()
+                        if a.enabled and a.type.lower() in {"icloud", "google", "m365"}
+                    }
+                )
+                if enabled_direct:
+                    pull_creds["skip_providers"] = enabled_direct
+
             try:
-                pull_results[acc.id] = await adapter.pull(creds, self.sync_tokens.get(acc.id))
+                pull_results[acc.id] = await adapter.pull(pull_creds, self.sync_tokens.get(acc.id))
+                if acc.id in self._credentials and _sync_rotated_token_fields(
+                    self._credentials[acc.id], pull_creds
+                ):
+                    self._notify_credentials_changed()
             except Exception as exc:
                 msg = str(exc)
                 acc.last_error = msg
@@ -1417,6 +1974,8 @@ class HubSyncEngine:
         total_pushed = 0
         total_conflicts = 0
         total_deleted = 0
+        all_sync_contacts: List[Dict[str, str]] = []
+        all_sync_changes: List[Dict[str, Any]] = []
 
         # Phase 2: Apply inbound pulls into the canonical hub (two_way & pull_only)
         for acc in active_accounts:
@@ -1426,6 +1985,8 @@ class HubSyncEngine:
             result = pull_results[acc.id]
             provider_key: ProviderType = acc.type  # type: ignore[assignment]
             report = account_reports[acc.id]
+            pulled_contacts: List[Dict[str, str]] = []
+            pull_field_changes: List[Dict[str, Any]] = []
 
             # Process remote tombstones
             for remote_id in result.deleted_remote_ids:
@@ -1463,34 +2024,41 @@ class HubSyncEngine:
                             existing_link.etag = rec.etag
                         if rec.raw_vcard:
                             existing_link.raw_vcard = rec.raw_vcard
+                        if matched.avatar_hash and not rec.avatar_bytes:
+                            existing_link.last_synced_avatar_hash = None
                         continue
 
+                    before_snapshot = matched.model_copy(deep=True)
                     self._merge_remote_into_hub(matched, rec)
-                    if rec.avatar_bytes:
-                        try:
-                            av_url, av_hash, _ = save_contact_avatar(matched.id, rec.avatar_bytes)
-                            matched.avatar_url = av_url
-                            matched.avatar_hash = av_hash
-                        except Exception:
-                            pass
+                    provider_has_winning_avatar, provider_avatar_hash = self._reconcile_contact_avatar(
+                        matched, rec, provider_key
+                    )
+                    if len(pull_field_changes) < 50:
+                        pull_field_changes.extend(compute_contact_field_changes(before_snapshot, matched))
                     hub_hash = compute_contact_hash(matched)
                     matched.links[provider_key] = ProviderLink(
                         provider=provider_key,
                         remote_id=rec.remote_id,
                         etag=rec.etag,
-                        last_synced_hash=hub_hash,
-                        last_synced_avatar_hash=matched.avatar_hash,
+                        last_synced_hash=hub_hash if provider_has_winning_avatar else remote_hash,
+                        last_synced_avatar_hash=(
+                            matched.avatar_hash if provider_has_winning_avatar else provider_avatar_hash
+                        ),
                         raw_vcard=rec.raw_vcard,
                     )
                     matched.source_accounts[provider_key] = rec.remote_id
+                    pulled_contacts.append({"id": str(matched.id), "name": contact_display_name(matched)})
                     report["pulled"] += 1
                     total_pulled += 1
                 else:
                     if rec.avatar_bytes:
                         try:
-                            av_url, av_hash, _ = save_contact_avatar(candidate.id, rec.avatar_bytes)
-                            candidate.avatar_url = av_url
-                            candidate.avatar_hash = av_hash
+                            saved = save_contact_avatar_with_meta(candidate.id, rec.avatar_bytes)
+                            candidate.avatar_url = saved["avatar_url"]
+                            candidate.avatar_hash = saved["avatar_hash"]
+                            candidate.avatar_width = saved["width"]
+                            candidate.avatar_height = saved["height"]
+                            candidate.avatar_source = provider_key
                         except Exception:
                             pass
                     hub_hash = compute_contact_hash(candidate)
@@ -1504,18 +2072,24 @@ class HubSyncEngine:
                     )
                     candidate.source_accounts[provider_key] = rec.remote_id
                     self.contacts.append(candidate)
+                    pulled_contacts.append({"id": str(candidate.id), "name": contact_display_name(candidate)})
                     report["pulled"] += 1
                     total_pulled += 1
 
             if result.next_sync_token:
                 self.sync_tokens[acc.id] = result.next_sync_token
 
+            all_sync_contacts.extend(pulled_contacts[:50])
+            all_sync_changes.extend(pull_field_changes[:50])
             log_event(
                 "INFO",
                 acc.type,
                 "pull",
                 f"Pulled {report['pulled']} update(s) and {report['deleted']} deletion(s) from {acc.id}",
                 details={"pulled": report["pulled"], "deleted": report["deleted"]},
+                category="sync",
+                affected_contacts=pulled_contacts[:50],
+                field_changes=pull_field_changes[:50],
             )
 
         # Phase 3: Push local hub changes outbound (two_way & push_only; never pull_only)
@@ -1543,19 +2117,52 @@ class HubSyncEngine:
                 log_event("WARN", acc.type, "push", msg)
                 continue
 
+            if acc.type in {"google", "m365"}:
+                try:
+                    await self.ensure_fresh_credentials(acc.id)
+                    creds = self._credentials.get(acc.id, {})
+                except Exception as exc:
+                    msg = str(exc)
+                    acc.last_error = msg
+                    report["error"] = msg
+                    log_event("ERROR", acc.type, "push", f"Token refresh failed for {acc.id}: {msg}")
+                    continue
+            push_token_before = _token_snapshot(creds) if isinstance(creds, dict) else ()
+
             provider_key = acc.type  # type: ignore[assignment]
+            skipped_icloud_to_macos = 0
+            failed_pushes: List[str] = []
+            pushed_contacts: List[Dict[str, str]] = []
             for contact in self.contacts:
                 current_hash = compute_contact_hash(contact)
                 existing_link = contact.links.get(provider_key)
 
-                # Echo suppression: skip outbound push if provider already has this exact content hash.
-                if existing_link and existing_link.last_synced_hash == current_hash:
+                # Prevent duplicate iCloud <-> macOS ping-ponging unless explicitly linked/configured.
+                if self._should_skip_macos_push(acc, creds, contact, existing_link):
+                    skipped_icloud_to_macos += 1
+                    continue
+
+                if existing_link is None and contact.source_accounts.get(provider_key):
+                    existing_link = ProviderLink(
+                        provider=provider_key,
+                        remote_id=contact.source_accounts[provider_key],
+                    )
+
+                # Echo suppression: skip outbound push only if content hash AND winning avatar are already synced.
+                avatar_in_sync = (not contact.avatar_hash) or (
+                    existing_link is not None
+                    and existing_link.last_synced_avatar_hash == contact.avatar_hash
+                )
+                if existing_link and existing_link.last_synced_hash == current_hash and avatar_in_sync:
                     continue
 
                 try:
                     push_result = await adapter.push(creds, contact, existing_link)
                 except Exception as exc:
                     msg = str(exc)
+                    if getattr(exc, "per_contact", False):
+                        failed_pushes.append(msg)
+                        continue
                     acc.last_error = msg
                     report["error"] = msg
                     log_event("ERROR", acc.type, "push", f"Push failed for {acc.id}: {msg}")
@@ -1570,27 +2177,68 @@ class HubSyncEngine:
                         "conflict",
                         f"ETag conflict pushing contact {str(contact.id)[:8]} to {acc.id}",
                         details={"contact_id": str(contact.id), "remote_id": push_result.remote_id},
+                        category="sync",
+                        affected_contacts=[{"id": str(contact.id), "name": contact_display_name(contact)}],
                     )
                     continue
 
+                synced_av_hash = (
+                    push_result.synced_avatar_hash
+                    if push_result.synced_avatar_hash is not None
+                    else (existing_link.last_synced_avatar_hash if existing_link else None)
+                )
                 contact.links[provider_key] = ProviderLink(
                     provider=provider_key,
                     remote_id=push_result.remote_id,
                     etag=push_result.etag,
                     last_synced_hash=current_hash,
+                    last_synced_avatar_hash=synced_av_hash,
                     raw_vcard=push_result.raw_vcard,
                 )
                 contact.source_accounts[provider_key] = push_result.remote_id
+                pushed_contacts.append({"id": str(contact.id), "name": contact_display_name(contact)})
                 report["pushed"] += 1
                 total_pushed += 1
 
+            if skipped_icloud_to_macos > 0:
+                log_event(
+                    "INFO",
+                    acc.type,
+                    "push",
+                    f"Skipped pushing {skipped_icloud_to_macos} iCloud-linked contact(s) to {acc.id} to avoid iCloud/macOS duplication",
+                    details={"skipped": skipped_icloud_to_macos},
+                )
+
+            if failed_pushes:
+                summary_err = f"{len(failed_pushes)} contact(s) failed to push to {acc.id} (last: {failed_pushes[-1]})"
+                acc.last_error = summary_err
+                report["error"] = summary_err
+                report["failed"] = len(failed_pushes)
+                log_event(
+                    "WARN",
+                    acc.type,
+                    "push",
+                    summary_err,
+                    details={"failed": len(failed_pushes), "pushed": report["pushed"]},
+                )
+
+            if (
+                acc.id in self._credentials
+                and isinstance(creds, dict)
+                and _token_snapshot(creds) != push_token_before
+            ):
+                self._notify_credentials_changed()
+
             if report["pushed"] > 0:
+                all_sync_contacts.extend(pushed_contacts[:50])
                 log_event(
                     "INFO",
                     acc.type,
                     "push",
                     f"Pushed {report['pushed']} contact(s) to {acc.id}",
                     details={"pushed": report["pushed"], "conflicts": report["conflicts"]},
+                    category="sync",
+                    affected_contacts=pushed_contacts[:50],
                 )
 
         # Update persisted per-account stats & error state
@@ -1610,7 +2258,7 @@ class HubSyncEngine:
         complete_level = "WARN" if (error_count > 0 or total_conflicts > 0) else "INFO"
         log_event(
             complete_level,
-            provider_filter or "system",
+            provider_filter or "local",
             "sync_complete",
             f"Sync completed for {provider_filter or 'all accounts'}: {total_pulled} pulled, {total_pushed} pushed, {total_conflicts} conflict(s), {total_deleted} deleted",
             details={
@@ -1620,6 +2268,9 @@ class HubSyncEngine:
                 "deleted": total_deleted,
                 "errors": error_count,
             },
+            category="sync",
+            affected_contacts=all_sync_contacts[:50],
+            field_changes=all_sync_changes[:50],
         )
 
         return {

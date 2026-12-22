@@ -5,21 +5,23 @@
 <h1 align="center">ContactsCraft</h1>
 
 <p align="center">
-  <strong>Local-first personal contact manager, multi-provider sync bridge, deduplication workspace, and backup hub.</strong><br/>
-  Built for Apple iCloud (CardDAV), Google People API, Microsoft Graph, and macOS Contacts — with zero cloud relays and zero telemetry.
+  <strong>Local-first open-source contact manager, multi-provider sync bridge, deduplication workspace, and backup hub.</strong><br/>
+  Built for Apple macOS Contacts / iCloud CardDAV, Google Contacts, and Microsoft 365 / Outlook.com — with zero cloud relays, zero CRM bloat, and zero telemetry.
 </p>
 
 ---
 
 ## Feature Overview
 
-- **List & Card Grid Views** — Browse contacts in a dense, sortable multi-column table or visual card layout with a resizable split detail inspector, A–Z jump scrubber, bulk tagging/merging, `Cmd+K` / `Ctrl+K` command palette, and Light / Dark / Auto themes.
-- **Photo Sync** — Fetches, caches, and synchronizes contact profile photos locally (`bridge/.state/avatars/`) across connected address books, falling back cleanly to monogram avatars when no photo is present.
-- **Apple iCloud (CardDAV)** — Direct HTTPS CardDAV integration (`contacts.icloud.com`) using an Apple App-Specific Password with automatic principal/address-book discovery and ETag optimistic concurrency checks (`HTTP 409`).
-- **Google People API** — Connects via one-click loopback browser OAuth (PKCE) or manual refresh/access tokens (`people.googleapis.com`), supporting contacts, contact photos, and label/group synchronization.
-- **Microsoft Graph** — Syncs Microsoft 365 and Outlook address books (`graph.microsoft.com`) with delegated `Contacts.ReadWrite` browser OAuth (PKCE) or manual token credentials.
-- **Local `.vcf` Backups & Recovery** — Writes standard RFC vCard `.vcf` snapshots organized per provider (`icloud`, `google`, `m365`, `macos`, and `unified`) automatically before sync, merge, or bulk operations, with snapshot previews, **Restore Locally Only** or **Restore & Push to Cloud** modes, one-click Undo toasts, and `.csv` / `.vcf` export.
-- **Smart Filters & Deduplication** — Built-in hygiene filters (*Pinned*, *Duplicates*, *Missing Phone*, *Missing Email*, *No Company*), custom rule-based Smart Filters, cloud & local Groups/Lists, E.164 phone normalization, Jaro-Winkler fuzzy duplicate detection with side-by-side merging, and a Quick Parse drawer for pasting raw signatures.
+- **Multi-Provider Local-First Sync** — Connect **Apple macOS Contacts** (native local containers for On My Mac, iCloud, Exchange, and Google), **Apple iCloud (CardDAV)** (`contacts.icloud.com`), **Google Contacts** (`people.googleapis.com`), and **Microsoft 365 / Outlook.com** (`graph.microsoft.com`) with per-source **Two-Way**, **One-Way Pull**, or **One-Way Push** sync directions. Mirrored macOS containers are automatically deduplicated alongside direct cloud connections.
+- **Unified Groups & Lists** — Manage a single, clean **Groups & Lists** hierarchy synced across connected providers (Apple/macOS Lists, Google Contact Labels, and Microsoft Categories) without pipelines, deal stages, or CRM clutter.
+- **Dense Workspace & Source Filtering** — Browse contacts in a sortable multi-column table or visual card layout with per-source filtering, inline column filters, A–Z jump scrubber, resizable detail inspector, Quick Parse drawer for raw signatures, `Cmd+K` / `Ctrl+K` command palette, and Light / Dark / Auto themes.
+- **Duplicate Detection & Side-by-Side Merge** — Automatic E.164 phone normalization and Jaro-Winkler fuzzy matching surface duplicate clusters for side-by-side field inspection, non-destructive merging, and ignored-pair tracking.
+- **Top Reconnect Alert Banner** — Surfaces expired or disconnected provider sessions directly at the top of the workspace with one-click browser re-authentication.
+- **Expandable Activity & Sync Diff Timeline** — Track pulls, pushes, merges, field edits, and backups in an expandable audit log showing field-level before/after diffs and quick links to affected contacts.
+- **Guided LinkedIn `Connections.csv` Import & File Export** — Step-by-step importer for LinkedIn `Connections.csv` exports alongside standard `.csv` and `.vcf` import/export with automatic deduplication.
+- **Photo Sync & Local `.vcf` Backups** — Caches and syncs contact avatars locally (`bridge/.state/avatars/`) and writes automatic RFC vCard `.vcf` snapshots per provider (`macos`, `icloud`, `google`, `m365`, and `unified`) before sync, merge, or bulk operations, with **Restore Locally Only** or **Restore & Push to Cloud** recovery modes.
+- **Secure Local Token Persistence** — Stores OAuth tokens and provider credentials locally inside `bridge/.state/` with strict `0600` file permissions and automatic refresh-token renewal across bridge restarts.
 
 ---
 
@@ -27,20 +29,18 @@
 
 ContactsCraft runs entirely on your local machine as two lightweight components:
 
-- **`bridge/` (Python 3.9+ / FastAPI)** — Local sync engine on `http://127.0.0.1:8765`, canonical contact store, avatar cache, E.164 normalization, Jaro-Winkler duplicate scoring, OAuth PKCE loopback helper, and per-provider `.vcf` snapshot management under `bridge/.state/`.
-- **`app/` (React / Vite / TypeScript / Tailwind CSS)** — Fast desktop-focused workspace built as a static SPA (`base: './'`) for seamless execution via Vite or Craft Anything.
+- **`bridge/` (Python 3.9+ / FastAPI)** — Local sync engine on `http://127.0.0.1:8765`, canonical contact and group store, E.164 normalization, Jaro-Winkler duplicate scoring, desktop loopback OAuth (PKCE) with automatic refresh-token renewal, field-level activity audit log, avatar cache, and per-provider `.vcf` backups under `bridge/.state/`.
+- **`app/` (React / Vite / TypeScript / Tailwind CSS)** — Fast desktop-focused SPA (`base: './'`) for running via Vite or Craft Anything.
 
 ---
 
 ## Quick Start
 
-### Option 1: Run Locally with `./start.sh`
-
-#### Prerequisites
+### Prerequisites
 - **Python 3.9+**
 - **Node.js 18+** and **npm**
 
-#### 1. First-Time Setup
+### 1. First-Time Setup
 
 ```bash
 # Create Python virtual environment and install bridge dependencies
@@ -51,62 +51,64 @@ bridge/.venv/bin/pip install -r bridge/requirements.txt
 cd app && npm install
 cd ..
 
-# Optional: configure OAuth client IDs for Google / Microsoft 365 browser sign-in
+# Configure OAuth environment variables for Google / Microsoft browser sign-in
 cp .env.example .env
 ```
 
-#### 2. Launch ContactsCraft
+Edit `.env` (gitignored) to supply your OAuth Client IDs as needed:
+
+```dotenv
+GOOGLE_CLIENT_ID=your-google-oauth-client-id.apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=your-google-oauth-client-secret
+MICROSOFT_CLIENT_ID=your-microsoft-entra-application-client-id
+MICROSOFT_TENANT_ID=common
+```
+
+### 2. Launch ContactsCraft
 
 ```bash
 chmod +x start.sh
 ./start.sh
 ```
 
-`start.sh` starts the local Python sync bridge on `http://127.0.0.1:8765` and the Vite web UI on `http://localhost:5173`. Press `Ctrl+C` to stop both processes cleanly.
+`start.sh` launches the local Python sync bridge on `http://127.0.0.1:8765` and the Vite web UI on `http://localhost:5173`. Press `Ctrl+C` to stop both processes cleanly.
 
-*(You can also run the bridge standalone with `bridge/.venv/bin/uvicorn bridge.server:app --host 127.0.0.1 --port 8765`.)*
+*(To run the bridge standalone: `bridge/.venv/bin/uvicorn bridge.server:app --host 127.0.0.1 --port 8765`.)*
 
-### Option 2: Open in Craft Anything
+### Local Workspace Mode (Offline / No Bridge)
 
-ContactsCraft includes a valid `craft.json` manifest and uses Craft Anything's `app/` React + TypeScript (Vite) layout with relative static asset paths (`base: './'`):
-
-1. Clone or download this repository into your Craft Anything projects folder (e.g., `~/Documents/Craft Anything/ContactsCraft`) or add its parent directory in Craft Anything settings.
-2. Open **Craft Anything** — it automatically detects `ContactsCraft`, builds `app/dist`, and serves the desktop UI.
-3. To enable live provider syncing alongside Craft Anything, start the local Python bridge in a terminal (`bridge/.venv/bin/uvicorn bridge.server:app --host 127.0.0.1 --port 8765`).
-
----
-
-## Demo Mode
-
-No setup is required to try ContactsCraft:
-
-- When the local Python bridge (`http://127.0.0.1:8765`) is not running, the frontend automatically detects offline status, displays a **Demo Mode** indicator in the header bar, and loads a realistic in-browser sample dataset.
-- In Demo Mode you can safely test searching, sorting, Smart Filters, Groups/Lists, editing contacts, Quick Parse, fuzzy duplicate merging, `.vcf` backup previews/restores, and CSV/vCard exports — nothing touches any real account or network service.
-- Starting the local bridge automatically switches the workspace to **Live Bridge** mode.
+When the local Python bridge (`http://127.0.0.1:8765`) is not running, the frontend opens in **Local Workspace** mode so you can explore filtering, Groups & Lists, Quick Parse, duplicate merging, LinkedIn/CSV/vCard imports, and exports locally without touching any external account. Starting the bridge switches the workspace back to **Live Bridge** mode automatically.
 
 ---
 
 ## Connecting Sync Providers
 
-Open **Sync Sources** in the left sidebar and click **Add Source** to configure any provider. Every provider supports **Two-Way**, **One-Way Pull**, or **One-Way Push** sync directions and a built-in connection test before saving.
+Open **Sync Sources** in the left sidebar and click **Add Source** (or one-click connect) to configure each provider.
 
-### Apple iCloud (CardDAV)
+### Apple macOS Contacts (Native Local Bridge)
+
+1. Click **Connect macOS Contacts** in **Sync Sources** (no password required).
+2. Grant macOS Contacts access when prompted. ContactsCraft pulls On My Mac, iCloud, Exchange, and Google containers mirrored in macOS Contacts and deduplicates them automatically with any active direct cloud connections.
+
+### Apple iCloud (Direct CardDAV)
 
 1. Sign in to [appleid.apple.com](https://appleid.apple.com) and go to **Sign-In and Security → App-Specific Passwords**.
 2. Generate a new 16-character password labeled `ContactsCraft`.
-3. In ContactsCraft, select **Apple iCloud (CardDAV)** and enter your Apple ID email and App-Specific Password.
+3. In **Sync Sources → Apple iCloud (CardDAV)**, enter your Apple ID email and App-Specific Password.
 
-### Google Contacts (Google People API)
+### Google Contacts (Desktop Loopback OAuth)
 
-1. Open [Google Cloud Console](https://console.cloud.google.com/), create or select a project, and enable the **Google People API**.
-2. Create an **OAuth 2.0 Client ID** (Desktop application) and set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in `.env` (see `.env.example`), or paste them under **Advanced / Manual Credentials**.
-3. Click **Sign in with Browser** in **Sync Sources → Google Contacts** to complete loopback OAuth (`https://www.googleapis.com/auth/contacts`).
+1. Open [Google Cloud Console](https://console.cloud.google.com/), select or create a project, and enable the **Google People API**.
+2. Under **APIs & Services → Credentials**, create an **OAuth 2.0 Client ID** with application type **Desktop app** (loopback `http://127.0.0.1` redirect URIs are supported automatically).
+3. Add `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` to `.env` (or enter them in **Sync Sources → Google Contacts → Config**).
+4. Click **Sign in with Google** to authorize `https://www.googleapis.com/auth/contacts`. Refresh tokens are saved locally (`0600`) and renewed automatically.
 
-### Microsoft 365 / Outlook (Microsoft Graph)
+### Microsoft 365 / Outlook.com (Desktop Loopback OAuth)
 
-1. Open the [Microsoft Entra / Azure Portal](https://portal.azure.com/) and create an **App registration** with a mobile/desktop loopback redirect URI (`http://127.0.0.1`).
-2. Add **Microsoft Graph → Delegated permissions → `Contacts.ReadWrite`** (plus `offline_access` and `User.Read`).
-3. Set `M365_CLIENT_ID` in `.env` (see `.env.example`) or enter it in the UI, then click **Sign in with Browser**.
+1. Open the [Microsoft Entra Admin Center / Azure Portal](https://portal.azure.com/) and create an **App registration** supporting personal Microsoft accounts and/or organizational accounts.
+2. Under **Authentication**, add a **Mobile and desktop applications** redirect URI of `http://127.0.0.1` (and enable public client flows if required).
+3. Under **API permissions**, add **Microsoft Graph → Delegated permissions → `Contacts.ReadWrite`**, `offline_access`, and `User.Read`.
+4. Add `MICROSOFT_CLIENT_ID` and `MICROSOFT_TENANT_ID=common` to `.env` (or enter them in **Sync Sources → Microsoft 365 → Config**), then click **Sign in with Microsoft**.
 
 ---
 
@@ -127,6 +129,7 @@ Open **Sync Sources** in the left sidebar and click **Add Source** to configure 
 
 - **100% Local Execution:** Both the Python sync bridge and web interface bind exclusively to loopback (`127.0.0.1` / `localhost`).
 - **Direct Provider Connections Only:** Network requests go strictly between your machine and the official provider endpoints you configure (`contacts.icloud.com`, `people.googleapis.com`, `graph.microsoft.com`).
+- **Protected Local State:** Credentials, OAuth refresh tokens, contact caches, and `.vcf` snapshots stay strictly inside `bridge/.state/` (excluded by `.gitignore`, with `0600` token permissions).
 - **No Analytics or Tracking:** ContactsCraft collects zero telemetry, zero crash reports, and zero usage data. See [PRIVACY.md](PRIVACY.md) for details.
 
 ---

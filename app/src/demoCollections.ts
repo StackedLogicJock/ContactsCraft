@@ -41,7 +41,7 @@ export const demoCollections = {
     const created: ContactGroup = {
       id: crypto.randomUUID(),
       name,
-      provider: payload.provider ?? 'local',
+      provider: payload.provider ?? 'all',
       members: memberIds,
     };
     demoGroups = [...demoGroups, created];
@@ -74,7 +74,7 @@ export const demoCollections = {
     const updated: ContactGroup = {
       ...existing,
       name: nextName,
-      provider: payload.provider ?? existing.provider ?? 'local',
+      provider: payload.provider ?? existing.provider ?? 'all',
       members: nextMembers,
     };
     demoGroups = demoGroups.map((g) => (g.id === groupId ? updated : g));

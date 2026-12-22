@@ -5,14 +5,14 @@ import {
   operatorNeedsValue, PROVIDER_CHOICES, SMART_FILTER_FIELDS, SMART_FILTER_OPERATORS,
 } from './smartFilterUtils';
 
-export type SuggestionField = 'company' | 'tag' | 'title' | 'email' | 'name';
+export type SuggestionField = 'company' | 'group' | 'title' | 'email' | 'name';
 
 export interface SuggestionItem {
   value: string;
   count: number;
 }
 
-export const SUGGESTION_FIELDS: SuggestionField[] = ['company', 'tag', 'title', 'email', 'name'];
+export const SUGGESTION_FIELDS: SuggestionField[] = ['company', 'group', 'title', 'email', 'name'];
 
 export const isSuggestionField = (field: SmartFilterField): field is SuggestionField =>
   (SUGGESTION_FIELDS as string[]).includes(field);
@@ -24,7 +24,7 @@ export const PROVIDER_OPTIONS: { value: string; label: string }[] = [
 
 export const FIELD_PLACEHOLDERS: Partial<Record<SmartFilterField, string>> = {
   company: 'Company name...',
-  tag: 'Group or tag...',
+  group: 'Group or list...',
   title: 'Job title...',
   email: 'Email or @domain...',
   name: 'Contact name...',
@@ -52,7 +52,7 @@ export function buildSuggestions(
 ): Record<SuggestionField, SuggestionItem[]> {
   const maps: Record<SuggestionField, Map<string, SuggestionItem>> = {
     company: new Map(),
-    tag: new Map(),
+    group: new Map(),
     title: new Map(),
     email: new Map(),
     name: new Map(),
@@ -74,18 +74,17 @@ export function buildSuggestions(
     }
     addUniquePerContact(maps.email, emailVals);
 
-    const tagVals: string[] = [
-      ...(c.tags ?? []).map((t) => groupById.get(t) ?? t),
+    const groupVals: string[] = [
       ...(c.groups ?? []).map((gid) => groupById.get(gid) ?? gid),
       ...groups.filter((g) => g.members?.includes(c.id)).map((g) => g.name),
     ];
-    addUniquePerContact(maps.tag, tagVals);
+    addUniquePerContact(maps.group, groupVals);
   }
 
   for (const g of groups) {
     const name = g.name.trim();
-    if (name && !maps.tag.has(name.toLowerCase())) {
-      maps.tag.set(name.toLowerCase(), { value: name, count: 0 });
+    if (name && !maps.group.has(name.toLowerCase())) {
+      maps.group.set(name.toLowerCase(), { value: name, count: 0 });
     }
   }
 
@@ -94,7 +93,7 @@ export function buildSuggestions(
 
   return {
     company: sortByFreq(maps.company),
-    tag: sortByFreq(maps.tag),
+    group: sortByFreq(maps.group),
     title: sortByFreq(maps.title),
     email: sortByFreq(maps.email),
     name: sortByFreq(maps.name),

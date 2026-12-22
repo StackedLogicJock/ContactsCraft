@@ -17,10 +17,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
+from bridge.audit_helpers import (
+    compute_account_health,
+    compute_contact_field_changes,
+    contact_display_name,
+    infer_contact_provider,
+)
 from bridge.avatars import (
     extract_vcard_photo,
     read_contact_avatar,
     save_contact_avatar,
+    save_contact_avatar_with_meta,
 )
 from bridge.dedupe import ContactDeduplicator, _parse_vcard_block
 from bridge.backups import (
@@ -42,6 +49,7 @@ from bridge.models import (
     BackupProvider,
     BackupReason,
     BackupSettings,
+    BridgedContainer,
     CanonicalContact,
     ContactGroup,
     CreateGroupRequest,
@@ -55,13 +63,20 @@ from bridge.models import (
 )
 from bridge.oauth_flow import get_oauth_status, start_loopback_oauth
 from bridge.providers.google import start_browser_oauth as start_google_browser_oauth
-from bridge.providers.m365 import start_browser_oauth as start_m365_browser_oauth
-from bridge.providers.macos_contacts import MacOSContactsProvider
+from bridge.providers.m365 import (
+    apply_graph_categories_to_contact,
+    build_contact_groups_from_m365_categories,
+    canonical_groups_to_graph_categories,
+    extract_graph_categories,
+    start_browser_oauth as start_m365_browser_oauth,
+)
+from bridge.providers.macos_contacts import MacOSContactsProvider, inspect_macos_containers
 from bridge.sync_engine import (
     HubSyncEngine,
     MASS_DELETE_THRESHOLD,
     MassDeletionBlockedError,
     STATE_DIR,
+    _is_token_expired,
     normalize_email,
     normalize_phone_e164,
 )
@@ -73,6 +88,7 @@ deduplicator = ContactDeduplicator()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -100,6 +116,159 @@ _SEED_CONTACTS: List[CanonicalContact] = [
 ]
 
 sync_engine = HubSyncEngine(deduplicator=deduplicator, seed_contacts=_SEED_CONTACTS)
+CREDENTIALS_STORE_PATH = os.path.join(STATE_DIR, "credentials.json")
+
+
+def _sanitize_credentials_for_disk(creds: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        str(k): v
+        for k, v in creds.items()
+        if isinstance(k, str) and not k.startswith("_") and v is not None
+    }
+
+
+def _save_credentials_store() -> str:
+    """Persist provider credentials to bridge/.state/credentials.json with 0600 permissions."""
+    os.makedirs(os.path.dirname(CREDENTIALS_STORE_PATH), exist_ok=True)
+    payload: Dict[str, Dict[str, Any]] = {}
+    for provider_id, raw_creds in list(sync_engine._credentials.items()):
+        if not isinstance(raw_creds, dict) or not raw_creds:
+            continue
+        cleaned = _sanitize_credentials_for_disk(raw_creds)
+        if cleaned:
+            payload[str(provider_id)] = cleaned
+
+    state_dir = os.path.dirname(CREDENTIALS_STORE_PATH)
+    fd, tmp_path = tempfile.mkstemp(prefix="credentials_", suffix=".tmp", dir=state_dir)
+    try:
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp_path, CREDENTIALS_STORE_PATH)
+        try:
+            os.chmod(CREDENTIALS_STORE_PATH, 0o600)
+        except OSError:
+            pass
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return CREDENTIALS_STORE_PATH
+
+
+def _bootstrap_legacy_provider_tokens() -> bool:
+    """Migrate existing token.json / m365_token_cache.json into credentials store if absent."""
+    bootstrapped = False
+    google_token_path = os.path.join(STATE_DIR, "token.json")
+    if "google" not in sync_engine._credentials and os.path.isfile(google_token_path):
+        try:
+            with open(google_token_path, "r", encoding="utf-8") as f:
+                tok = json.load(f)
+            if isinstance(tok, dict) and (tok.get("token") or tok.get("refresh_token")):
+                g_creds: Dict[str, Any] = {
+                    "auth_method": "oauth_browser",
+                    "access_token": tok.get("token") or tok.get("access_token") or "",
+                    "refresh_token": tok.get("refresh_token"),
+                    "token_uri": tok.get("token_uri") or "https://oauth2.googleapis.com/token",
+                    "client_id": tok.get("client_id"),
+                    "client_secret": tok.get("client_secret"),
+                    "scopes": tok.get("scopes") or ["https://www.googleapis.com/auth/contacts"],
+                    "expiry": tok.get("expiry"),
+                    "token_path": google_token_path,
+                }
+                sync_engine.set_credentials(
+                    "google", _sanitize_credentials_for_disk(g_creds), persist=False
+                )
+                bootstrapped = True
+        except Exception:
+            pass
+
+    m365_cache_path = os.path.join(STATE_DIR, "m365_token_cache.json")
+    if "m365" not in sync_engine._credentials and os.path.isfile(m365_cache_path):
+        try:
+            with open(m365_cache_path, "r", encoding="utf-8") as f:
+                cache_raw = json.load(f)
+            if isinstance(cache_raw, dict):
+                at_map = cache_raw.get("AccessToken") or {}
+                rt_map = cache_raw.get("RefreshToken") or {}
+                acc_map = cache_raw.get("Account") or {}
+                m_creds: Dict[str, Any] = {
+                    "auth_method": "oauth_browser",
+                    "cache_path": m365_cache_path,
+                }
+                if isinstance(at_map, dict):
+                    for entry in at_map.values():
+                        if isinstance(entry, dict) and entry.get("secret"):
+                            m_creds["access_token"] = str(entry["secret"])
+                            if entry.get("client_id"):
+                                m_creds["client_id"] = str(entry["client_id"])
+                            if entry.get("realm"):
+                                m_creds["tenant_id"] = str(entry["realm"])
+                            if entry.get("expires_on"):
+                                try:
+                                    exp_ts = float(entry["expires_on"])
+                                    m_creds["expires_at"] = exp_ts
+                                    m_creds["expiry"] = datetime.datetime.fromtimestamp(
+                                        exp_ts, tz=datetime.timezone.utc
+                                    ).isoformat()
+                                except (TypeError, ValueError):
+                                    pass
+                            if entry.get("target"):
+                                m_creds["scopes"] = str(entry["target"]).split()
+                            break
+                if isinstance(rt_map, dict):
+                    for entry in rt_map.values():
+                        if isinstance(entry, dict) and entry.get("secret"):
+                            m_creds["refresh_token"] = str(entry["secret"])
+                            if not m_creds.get("client_id") and entry.get("client_id"):
+                                m_creds["client_id"] = str(entry["client_id"])
+                            break
+                if isinstance(acc_map, dict):
+                    for entry in acc_map.values():
+                        if isinstance(entry, dict) and entry.get("username"):
+                            m_creds["email"] = str(entry["username"])
+                            break
+                if m_creds.get("access_token") or m_creds.get("refresh_token"):
+                    m_creds.setdefault("tenant_id", "common")
+                    sync_engine.set_credentials(
+                        "m365", _sanitize_credentials_for_disk(m_creds), persist=False
+                    )
+                    bootstrapped = True
+        except Exception:
+            pass
+
+    return bootstrapped
+
+
+def _load_credentials_store() -> Dict[str, Dict[str, Any]]:
+    """Load persisted provider credentials from bridge/.state/credentials.json on startup."""
+    loaded: Dict[str, Dict[str, Any]] = {}
+    if os.path.isfile(CREDENTIALS_STORE_PATH):
+        try:
+            with open(CREDENTIALS_STORE_PATH, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                for provider_id, creds in raw.items():
+                    if isinstance(provider_id, str) and isinstance(creds, dict) and creds:
+                        sync_engine.set_credentials(provider_id, dict(creds), persist=False)
+                        loaded[provider_id] = dict(creds)
+        except Exception:
+            pass
+
+    if _bootstrap_legacy_provider_tokens():
+        _save_credentials_store()
+        loaded = {k: dict(v) for k, v in sync_engine._credentials.items()}
+    return loaded
+
+
+sync_engine.set_credentials_change_callback(_save_credentials_store)
+_load_credentials_store()
+
 groups_db: List[ContactGroup] = []
 smart_filters_db: List[SmartFilter] = []
 
@@ -178,9 +347,13 @@ _ACCOUNT_META_KEYS = {
     "enabled",
     "sync_direction",
     "auto_sync_minutes",
+    "push_icloud_contacts",
     "last_error",
     "stats",
     "credentials",
+    "bridged_containers",
+    "disconnect",
+    "clear_credentials",
 }
 
 
@@ -206,11 +379,15 @@ class ImportContactsRequest(BaseModel):
 
 class ActivityEvent(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid4()))
-    type: str  # "sync", "merge", "import", "backup"
+    type: str  # "sync", "merge", "import", "backup", "details"
     timestamp: str
     summary: str
     counts: Dict[str, int] = Field(default_factory=dict)
     details: Optional[Dict[str, Any]] = None
+    category: Optional[str] = None
+    provider: Optional[str] = None
+    affected_contacts: Optional[List[Dict[str, str]]] = None
+    field_changes: Optional[List[Dict[str, Any]]] = None
 
 
 ACTIVITY_LOG_PATH = os.path.join(STATE_DIR, "activity_log.json")
@@ -255,6 +432,10 @@ def _record_activity(
     summary: str,
     counts: Optional[Dict[str, int]] = None,
     details: Optional[Dict[str, Any]] = None,
+    category: Optional[str] = None,
+    provider: Optional[str] = None,
+    affected_contacts: Optional[List[Dict[str, str]]] = None,
+    field_changes: Optional[List[Dict[str, Any]]] = None,
 ) -> ActivityEvent:
     event = ActivityEvent(
         id=str(uuid4()),
@@ -263,6 +444,10 @@ def _record_activity(
         summary=summary,
         counts=counts or {},
         details=details,
+        category=category,
+        provider=provider,
+        affected_contacts=affected_contacts,
+        field_changes=field_changes,
     )
     activity_log.insert(0, event)
     del activity_log[MAX_ACTIVITY_EVENTS:]
@@ -428,11 +613,55 @@ def _normalize_csv_header(header: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (header or "").strip().lower()).strip()
 
 
+_CSV_HEADER_SIGNALS = (
+    "first name",
+    "given name",
+    "last name",
+    "family name",
+    "surname",
+    "full name",
+    "email address",
+    "e mail",
+    "email",
+    "company",
+    "organization",
+    "position",
+    "connected on",
+)
+
+
+def _strip_csv_preamble(cleaned: str) -> str:
+    """Skip leading metadata/notes lines (e.g. LinkedIn Connections.csv preamble) before the header row."""
+    raw_rows = list(csv.reader(io.StringIO(cleaned)))
+    if len(raw_rows) < 2:
+        return cleaned
+    header_idx = 0
+    for idx, row in enumerate(raw_rows[:15]):
+        norm_cells = [_normalize_csv_header(cell) for cell in row]
+        if len(norm_cells) < 2:
+            continue
+        hits = sum(
+            1
+            for cell in norm_cells
+            if any(cell == sig or sig in cell for sig in _CSV_HEADER_SIGNALS)
+        )
+        if hits >= 2:
+            header_idx = idx
+            break
+    if header_idx == 0:
+        return cleaned
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerows(raw_rows[header_idx:])
+    return buf.getvalue()
+
+
 def _parse_csv_contacts(content: str) -> List[CanonicalContact]:
     cleaned = content.lstrip("\ufeff")
     if not cleaned.strip():
         return []
 
+    cleaned = _strip_csv_preamble(cleaned)
     reader = csv.DictReader(io.StringIO(cleaned))
     if not reader.fieldnames:
         return []
@@ -502,13 +731,22 @@ def _parse_csv_contacts(content: str) -> List[CanonicalContact]:
             or None
         )
         title = (
-            norm_row.get("title")
+            norm_row.get("position")
+            or norm_row.get("title")
             or norm_row.get("job title")
             or norm_row.get("organization title")
             or norm_row.get("role")
             or None
         )
-        notes_raw = norm_row.get("notes") or norm_row.get("note") or None
+        connected_on = norm_row.get("connected on") or None
+        note_segments: List[str] = []
+        base_notes = norm_row.get("notes") or norm_row.get("note")
+        if base_notes:
+            note_segments.append(base_notes)
+        if connected_on:
+            note_segments.append(f"Connected on LinkedIn: {connected_on}")
+        notes_raw = "\n".join(note_segments) if note_segments else None
+        tags: List[str] = ["LinkedIn"] if connected_on else []
 
         emails: List[EmailEntry] = []
         seen_emails: Set[str] = set()
@@ -548,6 +786,7 @@ def _parse_csv_contacts(content: str) -> List[CanonicalContact]:
                 last_name=last_name,
                 emails=emails,
                 phones=phones,
+                tags=tags,
                 notes=_compose_notes(company=company, title=title, notes=notes_raw),
                 last_modified=now_ts,
             )
@@ -668,8 +907,57 @@ async def update_contact(contact_id: UUID, contact: CanonicalContact):
             if contact.avatar_url is None and contact.avatar_hash is None and existing.avatar_hash:
                 contact.avatar_url = existing.avatar_url
                 contact.avatar_hash = existing.avatar_hash
+                contact.avatar_source = existing.avatar_source
+                contact.avatar_width = existing.avatar_width
+                contact.avatar_height = existing.avatar_height
+            elif contact.avatar_hash and contact.avatar_hash == existing.avatar_hash:
+                if contact.avatar_source is None:
+                    contact.avatar_source = existing.avatar_source
+                if contact.avatar_width is None:
+                    contact.avatar_width = existing.avatar_width
+                if contact.avatar_height is None:
+                    contact.avatar_height = existing.avatar_height
             sync_engine.contacts[i] = contact
+            contact_group_set = set(contact.groups or [])
+            for grp in groups_db:
+                if grp.id in contact_group_set:
+                    if contact.id not in grp.members:
+                        grp.members.append(contact.id)
+                elif contact.id in grp.members:
+                    grp.members = [mid for mid in grp.members if mid != contact.id]
             sync_engine.save_state()
+            field_changes = compute_contact_field_changes(existing, contact)
+            if field_changes:
+                cname = contact_display_name(contact)
+                cprov = infer_contact_provider(contact)
+                changed_labels = ", ".join(fc["field"] for fc in field_changes[:4])
+                if len(field_changes) > 4:
+                    changed_labels += f" (+{len(field_changes) - 4})"
+                log_event(
+                    "INFO",
+                    cprov,
+                    "edit",
+                    f"Updated {cname} ({changed_labels})",
+                    category="details",
+                    affected_contacts=[{"id": str(contact.id), "name": cname}],
+                    field_changes=field_changes,
+                )
+            changed_group_ids = set(existing.groups or []) ^ contact_group_set
+            if changed_group_ids:
+                for grp in list(groups_db):
+                    if grp.id not in changed_group_ids:
+                        continue
+                    member_set = set(grp.members)
+                    matched_contacts = [c for c in sync_engine.contacts if c.id in member_set]
+                    try:
+                        await _sync_group_update_to_provider(
+                            grp,
+                            matched_contacts,
+                            remove_missing=True,
+                            affected_contacts=[contact],
+                        )
+                    except Exception:
+                        pass
             return contact
     raise HTTPException(status_code=404, detail="Contact not found")
 
@@ -706,18 +994,42 @@ async def upload_contact_avatar(contact_id: UUID, file: UploadFile = File(...)):
         raise HTTPException(status_code=413, detail="Image exceeds 15 MB upload limit")
 
     try:
-        avatar_url, avatar_hash, _ = await run_in_threadpool(
-            save_contact_avatar,
+        saved = await run_in_threadpool(
+            save_contact_avatar_with_meta,
             target.id,
             raw_bytes,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid image upload: {exc}")
 
-    target.avatar_url = avatar_url
-    target.avatar_hash = avatar_hash
+    old_photo = (
+        f"{target.avatar_width}x{target.avatar_height} ({target.avatar_source or 'existing'})"
+        if (target.avatar_hash and target.avatar_width and target.avatar_height)
+        else ("existing photo" if target.avatar_hash else None)
+    )
+    target.avatar_url = saved["avatar_url"]
+    target.avatar_hash = saved["avatar_hash"]
+    target.avatar_width = saved["width"]
+    target.avatar_height = saved["height"]
+    target.avatar_source = "manual"
     target.last_modified = datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
     sync_engine.save_state()
+    cname = contact_display_name(target)
+    new_photo = f"{saved['width']}x{saved['height']} (manual)"
+    log_event(
+        "INFO",
+        infer_contact_provider(target),
+        "photo",
+        f"Updated photo for {cname}",
+        category="details",
+        affected_contacts=[{"id": str(target.id), "name": cname}],
+        field_changes=[{
+            "contact_name": cname,
+            "field": "photo",
+            "old_value": old_photo,
+            "new_value": new_photo,
+        }],
+    )
     return target
 
 
@@ -805,9 +1117,12 @@ async def import_contacts(payload: ImportContactsRequest):
             photo_bytes, _ = extract_vcard_photo(candidate.raw_vcard)
             if photo_bytes:
                 try:
-                    avatar_url, avatar_hash, _ = save_contact_avatar(candidate.id, photo_bytes)
-                    candidate.avatar_url = avatar_url
-                    candidate.avatar_hash = avatar_hash
+                    saved = save_contact_avatar_with_meta(candidate.id, photo_bytes)
+                    candidate.avatar_url = saved["avatar_url"]
+                    candidate.avatar_hash = saved["avatar_hash"]
+                    candidate.avatar_width = saved["width"]
+                    candidate.avatar_height = saved["height"]
+                    candidate.avatar_source = "import"
                 except Exception:
                     pass
         sync_engine.contacts.append(candidate)
@@ -854,12 +1169,181 @@ def _parse_member_uuids(member_ids: List[str]) -> List[UUID]:
 
 
 def _is_provider_connected(provider: str) -> bool:
+    if provider == "macos":
+        if not MacOSContactsProvider.is_available():
+            return False
+        account = sync_engine.accounts.get("macos")
+        return bool(account is None or account.enabled)
     if provider not in {"icloud", "google", "m365"}:
         return False
     account = sync_engine.accounts.get(provider)
     if not account or not account.enabled:
         return False
     return bool(sync_engine.get_credentials(provider))
+
+
+def _extract_m365_remote_id(contact: CanonicalContact) -> Optional[str]:
+    link = contact.links.get("m365")
+    ref = (link.remote_id if link else None) or contact.source_accounts.get("m365")
+    clean = str(ref or "").strip()
+    return clean or None
+
+
+async def _patch_m365_contact_categories(
+    contacts: List[CanonicalContact],
+    include_group: Optional[ContactGroup] = None,
+    exclude_group_id: Optional[UUID] = None,
+) -> None:
+    adapter = sync_engine.adapters.get("m365")
+    if adapter is None or not _is_provider_connected("m365"):
+        return
+    creds = await sync_engine.ensure_fresh_credentials("m365")
+    token = await adapter._resolve_token(creds)  # type: ignore[attr-defined]
+    effective_groups: List[ContactGroup] = [
+        g for g in groups_db if exclude_group_id is None or g.id != exclude_group_id
+    ]
+    if include_group is not None and not any(g.id == include_group.id for g in effective_groups):
+        effective_groups.append(include_group)
+
+    seen_ids: Set[UUID] = set()
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        for contact in contacts:
+            if contact.id in seen_ids:
+                continue
+            seen_ids.add(contact.id)
+            remote_id = _extract_m365_remote_id(contact)
+            if not remote_id:
+                continue
+            categories = canonical_groups_to_graph_categories(contact, groups=effective_groups)
+            await client.patch(
+                f"https://graph.microsoft.com/v1.0/me/contacts/{remote_id}",
+                headers=headers,
+                json={"categories": categories},
+            )
+
+
+async def _sync_m365_categories_into_groups() -> None:
+    """Pull Microsoft Graph contact `categories` into unified `groups_db` (`provider='m365'`)."""
+    adapter = sync_engine.adapters.get("m365")
+    if adapter is None or not _is_provider_connected("m365"):
+        return
+    try:
+        creds = await sync_engine.ensure_fresh_credentials("m365")
+        token = await adapter._resolve_token(creds)  # type: ignore[attr-defined]
+        by_remote: Dict[str, CanonicalContact] = {}
+        for contact in sync_engine.contacts:
+            remote_id = _extract_m365_remote_id(contact)
+            if remote_id:
+                by_remote[remote_id] = contact
+        if not by_remote:
+            return
+
+        categories_by_contact: Dict[UUID, List[str]] = {}
+        url: Optional[str] = "https://graph.microsoft.com/v1.0/me/contacts?$select=id,categories&$top=500"
+        headers = {"Authorization": f"Bearer {token}"}
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            while url:
+                resp = await client.get(url, headers=headers)
+                if resp.status_code != 200:
+                    break
+                payload = resp.json()
+                for item in payload.get("value") or []:
+                    rid = str(item.get("id") or "").strip()
+                    contact = by_remote.get(rid)
+                    if contact is None:
+                        continue
+                    cats = extract_graph_categories(item)
+                    categories_by_contact[contact.id] = cats
+                    apply_graph_categories_to_contact(
+                        contact,
+                        categories=cats,
+                        existing_groups=groups_db,
+                    )
+                url = payload.get("@odata.nextLink")
+
+        m365_groups = build_contact_groups_from_m365_categories(
+            contacts=sync_engine.contacts,
+            existing_groups=groups_db,
+            categories_by_contact=categories_by_contact,
+        )
+        non_m365 = [g for g in groups_db if g.provider != "m365"]
+        groups_db[:] = non_m365 + m365_groups
+        _deduplicate_groups_by_name()
+        sync_engine.save_state()
+    except Exception:
+        return
+
+
+_SYNCABLE_GROUP_PROVIDERS = ("macos", "icloud", "google", "m365")
+
+
+def _target_providers_for_group(group: ContactGroup) -> List[str]:
+    provider = (group.provider or "all").strip().lower()
+    if provider in _SYNCABLE_GROUP_PROVIDERS:
+        return [provider] if _is_provider_connected(provider) else []
+    if provider in ("all", "local", ""):
+        return [p for p in _SYNCABLE_GROUP_PROVIDERS if _is_provider_connected(p)]
+    return []
+
+
+def _get_group_remote_id(group: ContactGroup, provider: str) -> Optional[str]:
+    rid = (group.remote_ids or {}).get(provider)
+    if rid:
+        return str(rid).strip() or None
+    if group.provider == provider and group.remote_id:
+        return str(group.remote_id).strip() or None
+    return None
+
+
+def _set_group_remote_id(group: ContactGroup, provider: str, remote_id: Optional[str]) -> None:
+    clean = str(remote_id or "").strip()
+    if not clean:
+        return
+    if group.remote_ids is None:
+        group.remote_ids = {}
+    group.remote_ids[provider] = clean
+    if group.provider == provider or not group.remote_id:
+        group.remote_id = clean
+
+
+def _extract_macos_member_remote_ids(member_contacts: List[CanonicalContact]) -> List[str]:
+    remote_ids: List[str] = []
+    seen: Set[str] = set()
+    for contact in member_contacts:
+        link = contact.links.get("macos")
+        ref = (link.remote_id if link else None) or contact.source_accounts.get("macos")
+        clean = str(ref or "").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            remote_ids.append(clean)
+    return remote_ids
+
+
+def _extract_google_member_resources(member_contacts: List[CanonicalContact]) -> List[str]:
+    resources: List[str] = []
+    seen: Set[str] = set()
+    for contact in member_contacts:
+        link = contact.links.get("google")
+        ref = (link.remote_id if link else None) or contact.source_accounts.get("google")
+        clean = str(ref or "").strip()
+        if clean.startswith("people/") and clean not in seen:
+            seen.add(clean)
+            resources.append(clean)
+    return resources
+
+
+def _extract_icloud_member_contacts(member_contacts: List[CanonicalContact]) -> List[CanonicalContact]:
+    linked: List[CanonicalContact] = []
+    for contact in member_contacts:
+        link = contact.links.get("icloud")
+        ref = (link.remote_id if link else None) or contact.source_accounts.get("icloud")
+        if str(ref or "").strip():
+            linked.append(contact)
+    return linked
 
 
 def _build_icloud_group_vcard(
@@ -875,28 +1359,26 @@ def _build_icloud_group_vcard(
         f"N:{safe_name};;;;",
         "X-ADDRESSBOOKSERVER-KIND:group",
     ]
-    for contact in member_contacts:
+    for contact in _extract_icloud_member_contacts(member_contacts):
         link = contact.links.get("icloud")
         remote_ref = (link.remote_id if link else None) or contact.source_accounts.get("icloud")
-        member_uid = str(contact.id)
-        if remote_ref:
-            tail = remote_ref.rstrip("/").split("/")[-1]
-            if tail.lower().endswith(".vcf"):
-                tail = tail[:-4]
-            if tail:
-                member_uid = tail
+        if not remote_ref:
+            continue
+        tail = str(remote_ref).rstrip("/").split("/")[-1]
+        if tail.lower().endswith(".vcf"):
+            tail = tail[:-4]
+        member_uid = tail or str(contact.id)
         lines.append(f"X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:{member_uid}")
     lines.append("END:VCARD")
     return "\r\n".join(lines) + "\r\n"
 
 
-async def _sync_group_create_to_provider(
-    group: ContactGroup, member_contacts: List[CanonicalContact]
+async def _sync_group_create_to_single_provider(
+    provider: str, group: ContactGroup, member_contacts: List[CanonicalContact]
 ) -> Optional[str]:
-    provider = group.provider
-    if provider == "local" or not _is_provider_connected(provider):
+    if not _is_provider_connected(provider):
         return None
-    creds = sync_engine.get_credentials(provider)
+    creds = await sync_engine.ensure_fresh_credentials(provider)
     try:
         if provider == "google":
             adapter = sync_engine.adapters.get("google")
@@ -910,40 +1392,37 @@ async def _sync_group_create_to_provider(
                     headers=headers,
                     json={"contactGroup": {"name": group.name}},
                 )
-                if not (200 <= resp.status_code < 300):
+                resource_name: Optional[str] = None
+                if 200 <= resp.status_code < 300:
+                    resource_name = resp.json().get("resourceName")
+                elif resp.status_code == 409:
+                    list_resp = await client.get(
+                        "https://people.googleapis.com/v1/contactGroups",
+                        headers=headers,
+                        params={"pageSize": 1000},
+                    )
+                    if 200 <= list_resp.status_code < 300:
+                        target_name = group.name.strip().lower()
+                        for cg in list_resp.json().get("contactGroups") or []:
+                            if str(cg.get("name") or "").strip().lower() == target_name:
+                                resource_name = cg.get("resourceName")
+                                break
+                if not resource_name:
                     return None
-                data = resp.json()
-                resource_name = data.get("resourceName")
-                if resource_name and member_contacts:
-                    member_resources: List[str] = []
-                    for c in member_contacts:
-                        link = c.links.get("google")
-                        ref = (link.remote_id if link else None) or c.source_accounts.get("google")
-                        if ref and ref.startswith("people/"):
-                            member_resources.append(ref)
-                    if member_resources:
-                        await client.post(
-                            f"https://people.googleapis.com/v1/{resource_name}/members:modify",
-                            headers=headers,
-                            json={"resourceNamesToAdd": member_resources},
-                        )
-                return str(resource_name) if resource_name else None
+                member_resources = _extract_google_member_resources(member_contacts)
+                if member_resources:
+                    await client.post(
+                        f"https://people.googleapis.com/v1/{resource_name}/members:modify",
+                        headers=headers,
+                        json={"resourceNamesToAdd": member_resources},
+                    )
+                return str(resource_name)
 
         if provider == "m365":
-            adapter = sync_engine.adapters.get("m365")
-            if adapter is None:
-                return None
-            token = await adapter._resolve_token(creds)  # type: ignore[attr-defined]
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.post(
-                    "https://graph.microsoft.com/v1.0/me/contactFolders",
-                    headers={"Authorization": f"Bearer {token}"},
-                    json={"displayName": group.name},
-                )
-                if 200 <= resp.status_code < 300:
-                    folder_id = resp.json().get("id")
-                    return str(folder_id) if folder_id else None
-            return None
+            m365_members = [c for c in member_contacts if _extract_m365_remote_id(c)]
+            if m365_members:
+                await _patch_m365_contact_categories(m365_members, include_group=group)
+            return group.name
 
         if provider == "icloud":
             adapter = sync_engine.adapters.get("icloud")
@@ -964,20 +1443,58 @@ async def _sync_group_create_to_provider(
                 if 200 <= resp.status_code < 300:
                     return group_url
             return None
-    except Exception:
+
+        if provider == "macos":
+            mac_provider = MacOSContactsProvider()
+            created_id = await run_in_threadpool(mac_provider.save_group_sync, group.name, None)
+            if created_id and member_contacts:
+                member_remote_ids = _extract_macos_member_remote_ids(member_contacts)
+                if member_remote_ids:
+                    await run_in_threadpool(
+                        mac_provider.sync_group_members_sync,
+                        created_id,
+                        member_remote_ids,
+                        None,
+                        False,
+                    )
+            return created_id
+    except Exception as exc:
+        log_event("WARN", provider, "group", f"Group create sync failed for '{group.name}': {exc}")
         return None
     return None
 
 
-async def _sync_group_update_to_provider(
+async def _sync_group_create_to_provider(
     group: ContactGroup, member_contacts: List[CanonicalContact]
+) -> Optional[str]:
+    first_remote_id: Optional[str] = None
+    for provider in _target_providers_for_group(group):
+        rid = await _sync_group_create_to_single_provider(provider, group, member_contacts)
+        if rid:
+            _set_group_remote_id(group, provider, rid)
+            if first_remote_id is None:
+                first_remote_id = rid
+    return first_remote_id
+
+
+async def _sync_group_update_to_single_provider(
+    provider: str,
+    group: ContactGroup,
+    member_contacts: List[CanonicalContact],
+    remove_missing: bool = True,
+    affected_contacts: Optional[List[CanonicalContact]] = None,
 ) -> None:
-    provider = group.provider
-    if provider == "local" or not group.remote_id or not _is_provider_connected(provider):
+    if not _is_provider_connected(provider):
         return
-    creds = sync_engine.get_credentials(provider)
+    remote_id = _get_group_remote_id(group, provider)
+    if provider != "m365" and not remote_id:
+        created_id = await _sync_group_create_to_single_provider(provider, group, member_contacts)
+        if created_id:
+            _set_group_remote_id(group, provider, created_id)
+        return
+    creds = await sync_engine.ensure_fresh_credentials(provider)
     try:
-        if provider == "google":
+        if provider == "google" and remote_id:
             adapter = sync_engine.adapters.get("google")
             if adapter is None:
                 return
@@ -985,30 +1502,58 @@ async def _sync_group_update_to_provider(
                 token = await adapter._resolve_token(client, creds)  # type: ignore[attr-defined]
                 headers = {"Authorization": f"Bearer {token}"}
                 get_resp = await client.get(
-                    f"https://people.googleapis.com/v1/{group.remote_id}",
+                    f"https://people.googleapis.com/v1/{remote_id}",
                     headers=headers,
+                    params={"maxMembers": 1000},
                 )
-                etag = get_resp.json().get("etag") if 200 <= get_resp.status_code < 300 else None
+                if get_resp.status_code == 404:
+                    created_id = await _sync_group_create_to_single_provider(
+                        provider, group, member_contacts
+                    )
+                    if created_id:
+                        _set_group_remote_id(group, provider, created_id)
+                    return
+                get_data = get_resp.json() if 200 <= get_resp.status_code < 300 else {}
+                etag = get_data.get("etag")
                 body: Dict[str, Any] = {"contactGroup": {"name": group.name}}
                 if etag:
                     body["contactGroup"]["etag"] = etag
                 await client.put(
-                    f"https://people.googleapis.com/v1/{group.remote_id}",
+                    f"https://people.googleapis.com/v1/{remote_id}",
                     headers=headers,
                     json=body,
                 )
+                desired = _extract_google_member_resources(member_contacts)
+                desired_set = set(desired)
+                existing_remote = set(get_data.get("memberResourceNames") or [])
+                to_add = [r for r in desired if r not in existing_remote]
+                to_remove: List[str] = []
+                if remove_missing:
+                    if affected_contacts is not None:
+                        affected_google = set(_extract_google_member_resources(affected_contacts))
+                        to_remove = [
+                            r for r in (affected_google & existing_remote) if r not in desired_set
+                        ]
+                    else:
+                        to_remove = [r for r in existing_remote if r not in desired_set]
+                if to_add or to_remove:
+                    mod_body: Dict[str, Any] = {}
+                    if to_add:
+                        mod_body["resourceNamesToAdd"] = to_add
+                    if to_remove:
+                        mod_body["resourceNamesToRemove"] = to_remove
+                    await client.post(
+                        f"https://people.googleapis.com/v1/{remote_id}/members:modify",
+                        headers=headers,
+                        json=mod_body,
+                    )
         elif provider == "m365":
-            adapter = sync_engine.adapters.get("m365")
-            if adapter is None:
-                return
-            token = await adapter._resolve_token(creds)  # type: ignore[attr-defined]
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                await client.patch(
-                    f"https://graph.microsoft.com/v1.0/me/contactFolders/{group.remote_id}",
-                    headers={"Authorization": f"Bearer {token}"},
-                    json={"displayName": group.name},
-                )
-        elif provider == "icloud":
+            _set_group_remote_id(group, "m365", group.name)
+            targets = affected_contacts if affected_contacts is not None else member_contacts
+            m365_targets = [c for c in targets if _extract_m365_remote_id(c)]
+            if m365_targets:
+                await _patch_m365_contact_categories(m365_targets, include_group=group)
+        elif provider == "icloud" and remote_id:
             adapter = sync_engine.adapters.get("icloud")
             if adapter is None:
                 return
@@ -1016,54 +1561,235 @@ async def _sync_group_update_to_provider(
             async with httpx.AsyncClient(auth=auth, timeout=10.0, follow_redirects=True) as client:
                 vcard_body = _build_icloud_group_vcard(group, member_contacts)
                 await client.put(
-                    group.remote_id,
+                    remote_id,
                     headers={"Content-Type": "text/vcard; charset=utf-8"},
                     content=vcard_body.encode("utf-8"),
                 )
-    except Exception:
+        elif provider == "macos" and remote_id:
+            mac_provider = MacOSContactsProvider()
+            member_remote_ids = _extract_macos_member_remote_ids(member_contacts)
+            await run_in_threadpool(
+                mac_provider.sync_group_members_sync,
+                remote_id,
+                member_remote_ids,
+                group.name,
+                remove_missing,
+            )
+    except Exception as exc:
+        log_event("WARN", provider, "group", f"Group update sync failed for '{group.name}': {exc}")
         return
 
 
-async def _sync_group_delete_to_provider(group: ContactGroup) -> None:
-    provider = group.provider
-    if provider == "local" or not group.remote_id or not _is_provider_connected(provider):
+async def _sync_group_update_to_provider(
+    group: ContactGroup,
+    member_contacts: List[CanonicalContact],
+    remove_missing: bool = True,
+    affected_contacts: Optional[List[CanonicalContact]] = None,
+) -> None:
+    before_remote_ids = dict(group.remote_ids or {})
+    before_remote_id = group.remote_id
+    for provider in _target_providers_for_group(group):
+        await _sync_group_update_to_single_provider(
+            provider,
+            group,
+            member_contacts,
+            remove_missing=remove_missing,
+            affected_contacts=affected_contacts,
+        )
+    if group.remote_ids != before_remote_ids or group.remote_id != before_remote_id:
+        sync_engine.save_state()
+
+
+async def _sync_group_delete_to_single_provider(
+    provider: str,
+    group: ContactGroup,
+    member_contacts: Optional[List[CanonicalContact]] = None,
+) -> None:
+    if not _is_provider_connected(provider):
         return
-    creds = sync_engine.get_credentials(provider)
+    remote_id = _get_group_remote_id(group, provider)
+    if provider != "m365" and not remote_id:
+        return
+    creds = await sync_engine.ensure_fresh_credentials(provider)
     try:
-        if provider == "google":
+        if provider == "google" and remote_id:
             adapter = sync_engine.adapters.get("google")
             if adapter is None:
                 return
             async with httpx.AsyncClient(timeout=10.0) as client:
                 token = await adapter._resolve_token(client, creds)  # type: ignore[attr-defined]
                 await client.delete(
-                    f"https://people.googleapis.com/v1/{group.remote_id}",
+                    f"https://people.googleapis.com/v1/{remote_id}",
                     headers={"Authorization": f"Bearer {token}"},
                 )
         elif provider == "m365":
-            adapter = sync_engine.adapters.get("m365")
-            if adapter is None:
-                return
-            token = await adapter._resolve_token(creds)  # type: ignore[attr-defined]
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                await client.delete(
-                    f"https://graph.microsoft.com/v1.0/me/contactFolders/{group.remote_id}",
-                    headers={"Authorization": f"Bearer {token}"},
-                )
-        elif provider == "icloud":
+            targets = member_contacts if member_contacts is not None else [
+                c for c in sync_engine.contacts
+                if group.id in c.groups or c.id in group.members
+            ]
+            m365_targets = [c for c in targets if _extract_m365_remote_id(c)]
+            if m365_targets:
+                await _patch_m365_contact_categories(m365_targets, exclude_group_id=group.id)
+        elif provider == "icloud" and remote_id:
             adapter = sync_engine.adapters.get("icloud")
             if adapter is None:
                 return
             auth, _ = adapter._auth_and_base(creds)  # type: ignore[attr-defined]
             async with httpx.AsyncClient(auth=auth, timeout=10.0, follow_redirects=True) as client:
-                await client.delete(group.remote_id)
-    except Exception:
+                await client.delete(remote_id)
+        elif provider == "macos" and remote_id:
+            mac_provider = MacOSContactsProvider()
+            await run_in_threadpool(mac_provider.delete_group_sync, remote_id)
+    except Exception as exc:
+        log_event("WARN", provider, "group", f"Group delete sync failed for '{group.name}': {exc}")
         return
+
+
+async def _sync_group_delete_to_provider(
+    group: ContactGroup,
+    member_contacts: Optional[List[CanonicalContact]] = None,
+) -> None:
+    target_providers = _target_providers_for_group(group)
+    for prov in (group.remote_ids or {}).keys():
+        if prov not in target_providers and _is_provider_connected(prov):
+            target_providers.append(prov)
+    for provider in target_providers:
+        await _sync_group_delete_to_single_provider(provider, group, member_contacts)
+
+
+def _deduplicate_groups_by_name() -> List[ContactGroup]:
+    buckets: Dict[str, List[ContactGroup]] = {}
+    order: List[str] = []
+    for grp in groups_db:
+        key = (grp.name or "").strip().lower() or str(grp.id)
+        if key not in buckets:
+            buckets[key] = []
+            order.append(key)
+        buckets[key].append(grp)
+
+    changed = False
+    deduped: List[ContactGroup] = []
+    for key in order:
+        bucket = buckets[key]
+        primary = next((g for g in bucket if g.provider == "all"), bucket[0])
+        bucket_ids = {g.id for g in bucket}
+
+        merged_remote_ids: Dict[str, str] = {}
+        for grp in bucket:
+            for prov, rid in (grp.remote_ids or {}).items():
+                clean_rid = str(rid or "").strip()
+                if prov and clean_rid:
+                    merged_remote_ids.setdefault(prov, clean_rid)
+            if grp.provider in _SYNCABLE_GROUP_PROVIDERS and grp.remote_id:
+                clean_rid = str(grp.remote_id).strip()
+                if clean_rid:
+                    merged_remote_ids.setdefault(grp.provider, clean_rid)
+
+        seen_members: Set[UUID] = set()
+        merged_members: List[UUID] = []
+        for grp in bucket:
+            for mid in grp.members:
+                if mid not in seen_members:
+                    seen_members.add(mid)
+                    merged_members.append(mid)
+
+        for contact in sync_engine.contacts:
+            if not contact.groups:
+                continue
+            has_bucket_ref = any(gid in bucket_ids for gid in contact.groups)
+            if not has_bucket_ref:
+                continue
+            if contact.id not in seen_members:
+                seen_members.add(contact.id)
+                merged_members.append(contact.id)
+            if len(bucket) > 1:
+                rebuilt: List[UUID] = []
+                for gid in contact.groups:
+                    mapped = primary.id if gid in bucket_ids else gid
+                    if mapped not in rebuilt:
+                        rebuilt.append(mapped)
+                if rebuilt != contact.groups:
+                    contact.groups = rebuilt
+                    changed = True
+
+        if len(bucket) > 1:
+            changed = True
+            if primary.provider != "all":
+                primary.provider = "all"
+        if merged_remote_ids != (primary.remote_ids or {}):
+            primary.remote_ids = merged_remote_ids
+            changed = True
+        if merged_members != primary.members:
+            primary.members = merged_members
+            changed = True
+        deduped.append(primary)
+
+    if len(deduped) != len(groups_db):
+        changed = True
+    if changed:
+        groups_db[:] = deduped
+        sync_engine.save_state()
+    return groups_db
+
+
+class BulkTagRequest(BaseModel):
+    contact_ids: List[str] = Field(default_factory=list)
+    group_id: str
+
+
+class AddGroupMembersRequest(BaseModel):
+    contact_ids: Optional[List[str]] = None
+    member_ids: Optional[List[str]] = None
+
+
+async def _add_members_to_group(
+    target_group: ContactGroup,
+    raw_member_ids: List[str],
+) -> Tuple[int, int]:
+    incoming_uuids = _parse_member_uuids(raw_member_ids)
+    incoming_set = set(incoming_uuids)
+
+    existing_members: List[UUID] = []
+    seen_members: Set[UUID] = set()
+    for mid in target_group.members:
+        if mid not in seen_members:
+            seen_members.add(mid)
+            existing_members.append(mid)
+
+    for contact in sync_engine.contacts:
+        if target_group.id in contact.groups and contact.id not in seen_members:
+            seen_members.add(contact.id)
+            existing_members.append(contact.id)
+
+    matched_count = 0
+    added_count = 0
+    for contact in sync_engine.contacts:
+        if contact.id in incoming_set:
+            matched_count += 1
+            if target_group.id not in contact.groups:
+                contact.groups.append(target_group.id)
+                added_count += 1
+            if contact.id not in seen_members:
+                seen_members.add(contact.id)
+                existing_members.append(contact.id)
+
+    for uid in incoming_uuids:
+        if uid not in seen_members:
+            seen_members.add(uid)
+            existing_members.append(uid)
+
+    target_group.members = existing_members
+    sync_engine.save_state()
+
+    member_set = set(target_group.members)
+    matched_contacts = [c for c in sync_engine.contacts if c.id in member_set]
+    await _sync_group_update_to_provider(target_group, matched_contacts, remove_missing=False)
+    return matched_count, added_count
 
 
 @app.get("/groups", response_model=List[ContactGroup])
 async def get_groups():
-    return groups_db
+    return _deduplicate_groups_by_name()
 
 
 @app.post("/groups", response_model=ContactGroup)
@@ -1075,7 +1801,7 @@ async def create_group(payload: CreateGroupRequest):
     member_uuids = _parse_member_uuids(payload.member_ids)
     new_group = ContactGroup(
         name=name,
-        provider=payload.provider,
+        provider=payload.provider or "all",
         members=member_uuids,
     )
 
@@ -1093,7 +1819,12 @@ async def create_group(payload: CreateGroupRequest):
         new_group.remote_id = remote_id
 
     groups_db.append(new_group)
+    _deduplicate_groups_by_name()
     sync_engine.save_state()
+    name_key = name.lower()
+    for group in groups_db:
+        if group.id == new_group.id or (group.name or "").strip().lower() == name_key:
+            return group
     return new_group
 
 
@@ -1113,9 +1844,12 @@ async def update_group(group_id: UUID, payload: UpdateGroupRequest):
             raise HTTPException(status_code=400, detail="Group name cannot be empty")
         target_group.name = cleaned_name
 
-    if payload.provider is not None:
-        target_group.provider = payload.provider
+    next_provider = payload.provider or "all"
+    if target_group.provider in _SYNCABLE_GROUP_PROVIDERS and target_group.remote_id:
+        _set_group_remote_id(target_group, target_group.provider, target_group.remote_id)
+    target_group.provider = next_provider
 
+    previous_member_set = set(target_group.members)
     if payload.member_ids is not None:
         member_uuids = _parse_member_uuids(payload.member_ids)
         target_group.members = member_uuids
@@ -1127,11 +1861,39 @@ async def update_group(group_id: UUID, payload: UpdateGroupRequest):
             elif target_group.id in contact.groups:
                 contact.groups = [gid for gid in contact.groups if gid != target_group.id]
 
+    sync_engine.save_state()
+
     current_member_set = set(target_group.members)
     matched_contacts = [c for c in sync_engine.contacts if c.id in current_member_set]
-    await _sync_group_update_to_provider(target_group, matched_contacts)
+    affected_ids = current_member_set | previous_member_set
+    affected_contacts = [c for c in sync_engine.contacts if c.id in affected_ids]
+    await _sync_group_update_to_provider(
+        target_group,
+        matched_contacts,
+        remove_missing=True,
+        affected_contacts=affected_contacts,
+    )
 
-    sync_engine.save_state()
+    _deduplicate_groups_by_name()
+    name_key = (target_group.name or "").strip().lower()
+    for group in groups_db:
+        if group.id == target_group.id or (group.name or "").strip().lower() == name_key:
+            return group
+    return target_group
+
+
+@app.post("/groups/{group_id}/members", response_model=ContactGroup)
+async def add_group_members(group_id: UUID, payload: AddGroupMembersRequest):
+    target_group: Optional[ContactGroup] = None
+    for group in groups_db:
+        if group.id == group_id:
+            target_group = group
+            break
+    if target_group is None:
+        raise HTTPException(status_code=404, detail="Group not found")
+
+    raw_ids = payload.member_ids if payload.member_ids is not None else (payload.contact_ids or [])
+    await _add_members_to_group(target_group, raw_ids)
     return target_group
 
 
@@ -1146,7 +1908,11 @@ async def delete_group(group_id: UUID):
         raise HTTPException(status_code=404, detail="Group not found")
 
     removed_group = groups_db.pop(target_index)
-    await _sync_group_delete_to_provider(removed_group)
+    former_members = [
+        c for c in sync_engine.contacts
+        if group_id in c.groups or c.id in removed_group.members
+    ]
+    await _sync_group_delete_to_provider(removed_group, member_contacts=former_members)
 
     for contact in sync_engine.contacts:
         if group_id in contact.groups:
@@ -1197,19 +1963,40 @@ async def delete_smart_filter(filter_id: str):
 
 
 @app.post("/contacts/bulk-tag")
-async def bulk_tag(contact_ids: List[UUID], group_id: UUID):
-    id_set = set(contact_ids)
-    for contact in sync_engine.contacts:
-        if contact.id in id_set and group_id not in contact.groups:
-            contact.groups.append(group_id)
+async def bulk_tag(payload: BulkTagRequest):
+    try:
+        group_uuid = UUID(str(payload.group_id).strip())
+    except Exception:
+        raise HTTPException(status_code=400, detail=f"Invalid group UUID: {payload.group_id}")
+
+    target_group: Optional[ContactGroup] = None
     for group in groups_db:
-        if group.id == group_id:
-            for cid in contact_ids:
-                if cid not in group.members:
-                    group.members.append(cid)
+        if group.id == group_uuid:
+            target_group = group
             break
-    sync_engine.save_state()
-    return {"status": "success"}
+    if target_group is None:
+        raise HTTPException(status_code=404, detail="Group not found")
+
+    matched_count, added_count = await _add_members_to_group(target_group, payload.contact_ids)
+    return {
+        "status": "success",
+        "count": matched_count,
+        "added": added_count,
+        "group": target_group,
+    }
+
+
+def _deterministic_cluster_id(contact_ids: List[UUID]) -> UUID:
+    import uuid as _uuid
+
+    key = ",".join(sorted(str(cid) for cid in contact_ids))
+    return _uuid.uuid5(_uuid.NAMESPACE_OID, key)
+
+
+class MergeDuplicatesRequest(BaseModel):
+    cluster_id: Optional[str] = None
+    contact_ids: Optional[List[UUID]] = None
+    resolved_contact: Optional[CanonicalContact] = None
 
 
 @app.get("/duplicates", response_model=List[DuplicateCluster])
@@ -1217,12 +2004,120 @@ async def get_duplicates():
     raw_clusters = deduplicator.find_duplicates(sync_engine.contacts)
     return [
         DuplicateCluster(
+            cluster_id=_deterministic_cluster_id(c["contacts"]),
             contacts=c["contacts"],
             confidence=c["confidence"],
             reason=c["reason"] or "Match detected",
         )
         for c in raw_clusters
     ]
+
+
+@app.post("/duplicates/merge", response_model=CanonicalContact)
+async def merge_duplicate_cluster(req: MergeDuplicatesRequest):
+    contact_map = {c.id: c for c in sync_engine.contacts}
+    member_ids: List[UUID] = []
+    if req.contact_ids:
+        member_ids = [cid for cid in req.contact_ids if cid in contact_map]
+    if len(member_ids) < 2 and req.cluster_id:
+        for raw_cluster in deduplicator.find_duplicates(sync_engine.contacts):
+            cid = _deterministic_cluster_id(raw_cluster["contacts"])
+            if str(cid) == str(req.cluster_id):
+                member_ids = [x for x in raw_cluster["contacts"] if x in contact_map]
+                break
+    if len(member_ids) < 2 and req.resolved_contact is not None:
+        rid = req.resolved_contact.id
+        if rid in contact_map:
+            member_ids = [rid]
+            for other in sync_engine.contacts:
+                if other.id == rid:
+                    continue
+                if any(
+                    prov in req.resolved_contact.source_accounts
+                    and req.resolved_contact.source_accounts[prov] == remote_id
+                    for prov, remote_id in other.source_accounts.items()
+                ):
+                    member_ids.append(other.id)
+
+    if len(member_ids) < 2:
+        raise HTTPException(
+            status_code=404,
+            detail="Duplicate cluster not found or has fewer than 2 contacts",
+        )
+
+    members = [contact_map[cid] for cid in member_ids]
+    primary_id = req.resolved_contact.id if req.resolved_contact and req.resolved_contact.id in contact_map else members[0].id
+    merged = deduplicator.merge_contacts(members, primary_id=primary_id)
+
+    if req.resolved_contact is not None:
+        # Preserve any user-edited fields while keeping the highest-resolution merged avatar.
+        merged.first_name = req.resolved_contact.first_name or merged.first_name
+        merged.last_name = req.resolved_contact.last_name
+        if req.resolved_contact.nick_name is not None:
+            merged.nick_name = req.resolved_contact.nick_name
+        if req.resolved_contact.emails:
+            merged.emails = req.resolved_contact.emails
+        if req.resolved_contact.phones:
+            merged.phones = req.resolved_contact.phones
+        if req.resolved_contact.addresses:
+            merged.addresses = req.resolved_contact.addresses
+        if req.resolved_contact.tags:
+            merged.tags = req.resolved_contact.tags
+        if req.resolved_contact.groups:
+            merged.groups = req.resolved_contact.groups
+        if req.resolved_contact.notes is not None:
+            merged.notes = req.resolved_contact.notes
+        merged.pinned = req.resolved_contact.pinned or merged.pinned
+
+    merged.last_modified = datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
+    removed_ids = {m.id for m in members if m.id != merged.id}
+    new_contacts: List[CanonicalContact] = []
+    for c in sync_engine.contacts:
+        if c.id == merged.id:
+            new_contacts.append(merged)
+        elif c.id not in removed_ids:
+            new_contacts.append(c)
+    sync_engine.contacts = new_contacts
+    sync_engine.save_state()
+
+    merged_name = contact_display_name(merged)
+    primary_before = contact_map[primary_id]
+    merge_field_changes = compute_contact_field_changes(primary_before, merged)
+    merged_from_names = [contact_display_name(m) for m in members if m.id != merged.id]
+    if merged_from_names:
+        merge_field_changes.insert(
+            0,
+            {
+                "contact_name": merged_name,
+                "field": "merged_records",
+                "old_value": ", ".join(merged_from_names[:6]),
+                "new_value": merged_name,
+            },
+        )
+    merge_affected = [{"id": str(merged.id), "name": merged_name}]
+    merge_provider = infer_contact_provider(merged)
+    merge_summary = f"Merged {len(members)} duplicate contacts into {merged_name}".strip()
+    log_event(
+        "INFO",
+        merge_provider,
+        "merge",
+        merge_summary,
+        details={"primary_id": str(merged.id), "removed_count": len(removed_ids)},
+        category="merge",
+        affected_contacts=merge_affected,
+        field_changes=merge_field_changes,
+    )
+    _record_activity(
+        "merge",
+        merge_summary,
+        counts={"merged": len(members)},
+        details={"primary_id": str(merged.id), "removed_ids": [str(x) for x in removed_ids]},
+        category="merge",
+        provider=merge_provider,
+        affected_contacts=merge_affected,
+        field_changes=merge_field_changes,
+    )
+    return merged
 
 
 @app.post("/duplicates/ignore")
@@ -1242,18 +2137,42 @@ async def ignore_duplicates(req: IgnoreDuplicateRequest):
 
 @app.post("/contacts/merge")
 async def merge_contacts(cluster_id: UUID):
-    _record_activity(
-        "merge",
-        f"Merged duplicate cluster {cluster_id}",
-        counts={"merged": 1},
-        details={"cluster_id": str(cluster_id)},
-    )
-    return {"status": "merged", "cluster_id": str(cluster_id)}
+    merged = await merge_duplicate_cluster(MergeDuplicatesRequest(cluster_id=str(cluster_id)))
+    return {"status": "merged", "cluster_id": str(cluster_id), "contact_id": str(merged.id)}
+
+
+def _get_macos_bridged_containers(request_if_needed: bool = False) -> List[BridgedContainer]:
+    try:
+        raw = inspect_macos_containers(request_if_needed=request_if_needed)
+    except Exception:
+        return []
+    result: List[BridgedContainer] = []
+    for item in raw:
+        try:
+            result.append(BridgedContainer.model_validate(item))
+        except Exception:
+            continue
+    return result
 
 
 @app.get("/accounts", response_model=List[AccountConfig])
 async def get_accounts():
-    return sync_engine.list_accounts()
+    accounts = sync_engine.list_accounts()
+    enriched: List[AccountConfig] = []
+    for acc in accounts:
+        creds = sync_engine.get_credentials(acc.id)
+        acc_status, has_creds, is_expired = compute_account_health(acc, creds, _is_token_expired)
+        updates: Dict[str, Any] = {
+            "status": acc_status,
+            "credentials_present": has_creds,
+            "credentials_expired": is_expired,
+        }
+        if acc_status == "paused":
+            updates["last_error"] = None
+        if acc.type == "macos":
+            updates["bridged_containers"] = await run_in_threadpool(_get_macos_bridged_containers, False)
+        enriched.append(acc.model_copy(update=updates))
+    return enriched
 
 
 @app.post("/accounts/oauth/{provider}", response_model=AccountConfig)
@@ -1286,15 +2205,19 @@ async def oauth_connect_account(provider: str, payload: Dict[str, Any] = Body(de
             creds: Dict[str, Any] = dict(saved_creds)
             if merged_input.get("client_secret"):
                 creds["client_secret"] = merged_input["client_secret"]
+            if oauth_result.get("client_secret"):
+                creds["client_secret"] = oauth_result["client_secret"]
             creds.update(
                 {
                     "auth_method": "oauth_browser",
                     "access_token": oauth_result.get("access_token"),
-                    "refresh_token": oauth_result.get("refresh_token"),
+                    "refresh_token": oauth_result.get("refresh_token") or saved_creds.get("refresh_token"),
+                    "token_uri": oauth_result.get("token_uri") or "https://oauth2.googleapis.com/token",
                     "client_id": oauth_result.get("client_id") or merged_input.get("client_id"),
                     "token_path": oauth_result.get("token_path"),
                     "scopes": oauth_result.get("scopes"),
                     "expiry": oauth_result.get("expiry"),
+                    "expires_at": oauth_result.get("expires_at"),
                     "email": oauth_result.get("email"),
                 }
             )
@@ -1306,14 +2229,19 @@ async def oauth_connect_account(provider: str, payload: Dict[str, Any] = Body(de
                 tenant_id=merged_input.get("tenant_id") or None,
             )
             creds = dict(saved_creds)
+            if merged_input.get("client_secret"):
+                creds["client_secret"] = merged_input["client_secret"]
             creds.update(
                 {
                     "auth_method": "oauth_browser",
                     "access_token": oauth_result.get("access_token"),
+                    "refresh_token": oauth_result.get("refresh_token") or saved_creds.get("refresh_token"),
                     "client_id": oauth_result.get("client_id") or merged_input.get("client_id"),
                     "tenant_id": oauth_result.get("tenant_id") or merged_input.get("tenant_id") or "common",
                     "cache_path": oauth_result.get("cache_path"),
                     "scopes": oauth_result.get("scopes"),
+                    "expiry": oauth_result.get("expiry"),
+                    "expires_at": oauth_result.get("expires_at"),
                     "email": oauth_result.get("email"),
                 }
             )
@@ -1352,6 +2280,7 @@ async def oauth_connect_account(provider: str, payload: Dict[str, Any] = Body(de
         stats=existing.stats if existing else {"pulled": 0, "pushed": 0, "conflicts": 0},
     )
     connected = sync_engine.upsert_account(account, credentials=creds)
+    _save_credentials_store()
     _record_activity(
         "sync",
         f"Connected {account.name} via browser OAuth",
@@ -1378,6 +2307,8 @@ async def start_account_oauth(provider: str, payload: Dict[str, Any] = Body(defa
 
     def _on_tokens(creds: Dict[str, Any]) -> None:
         existing = sync_engine.accounts.get(provider_key)
+        merged_creds = dict(sync_engine.get_credentials(provider_key))
+        merged_creds.update(creds)
         account = AccountConfig(
             id=provider_key,
             name=existing.name if existing else display_name,
@@ -1389,7 +2320,8 @@ async def start_account_oauth(provider: str, payload: Dict[str, Any] = Body(defa
             last_error=None,
             stats=existing.stats if existing else {"pulled": 0, "pushed": 0, "conflicts": 0},
         )
-        sync_engine.upsert_account(account, credentials=creds)
+        sync_engine.upsert_account(account, credentials=merged_creds)
+        _save_credentials_store()
         _record_activity("sync", f"Connected {display_name} via browser OAuth", details={"provider": provider_key})
         log_event(
             "INFO",
@@ -1504,6 +2436,13 @@ async def test_account(provider: str, config: Dict[str, Any] = Body(default={}))
             }
 
     if provider_key == "google":
+        if merged_config.get("refresh_token") and not config.get("access_token"):
+            try:
+                refreshed = await sync_engine.ensure_fresh_credentials("google")
+                if refreshed:
+                    merged_config.update(refreshed)
+            except Exception:
+                pass
         access_token = merged_config.get("access_token")
         has_oauth = all(merged_config.get(k) for k in ("client_id", "client_secret", "refresh_token"))
         if not access_token and not has_oauth:
@@ -1554,6 +2493,15 @@ async def test_account(provider: str, config: Dict[str, Any] = Body(default={}))
             }
 
     # m365
+    if (
+        merged_config.get("refresh_token") or merged_config.get("cache_path")
+    ) and not config.get("access_token"):
+        try:
+            refreshed = await sync_engine.ensure_fresh_credentials("m365")
+            if refreshed:
+                merged_config.update(refreshed)
+        except Exception:
+            pass
     access_token = merged_config.get("access_token")
     has_app_creds = all(merged_config.get(k) for k in ("client_id", "tenant_id", "client_secret"))
     if not access_token and not has_app_creds:
@@ -1624,12 +2572,15 @@ async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
         raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
 
     sync_direction = config.get("sync_direction", "two_way")
-    enabled = config.get("enabled", True)
+    enabled = bool(config.get("enabled", True))
+
     auto_sync_minutes = config.get("auto_sync_minutes", 15)
+    push_icloud_contacts = bool(config.get("push_icloud_contacts", False))
     default_name = "macOS Contacts" if provider_key == "macos" else provider_key
     name = config.get("name", default_name)
-    last_error = config.get("last_error")
+    last_error = None if not enabled else config.get("last_error")
     stats = config.get("stats") or {"pulled": 0, "pushed": 0, "conflicts": 0}
+    bridged_containers: List[BridgedContainer] = []
 
     if provider_key == "macos":
         mac_provider = MacOSContactsProvider()
@@ -1638,16 +2589,20 @@ async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
             last_error = msg
         else:
             try:
-                containers = mac_provider.list_containers()
+                containers = mac_provider.inspect_containers(request_if_needed=True)
+                bridged_containers = [BridgedContainer.model_validate(c) for c in containers]
                 container_names = list(dict.fromkeys(c["name"] for c in containers))
                 if container_names and name == "macOS Contacts":
                     name = f"macOS Contacts ({', '.join(container_names)})"
                 for grp in mac_provider.list_groups_sync():
-                    if not any(g.remote_id == grp.remote_id and g.provider == "macos" for g in groups_db):
+                    if not any(_get_group_remote_id(g, "macos") == grp.remote_id for g in groups_db):
                         groups_db.append(grp)
+                _deduplicate_groups_by_name()
             except Exception as exc:
                 last_error = str(exc)
         credentials: Dict[str, Any] = {}
+        if config.get("container_id"):
+            credentials["container_id"] = str(config["container_id"])
     elif isinstance(config.get("credentials"), dict):
         credentials = dict(config["credentials"])
     else:
@@ -1674,10 +2629,39 @@ async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
         enabled=enabled,
         sync_direction=sync_direction,
         auto_sync_minutes=auto_sync_minutes,
+        push_icloud_contacts=push_icloud_contacts,
         last_error=last_error,
         stats=stats,
+        bridged_containers=bridged_containers,
     )
-    return sync_engine.upsert_account(new_account, credentials=credentials)
+    should_disconnect = bool(config.get("disconnect") or config.get("clear_credentials"))
+    if should_disconnect:
+        sync_engine.remove_credentials(provider_key, persist=False)
+        saved = sync_engine.upsert_account(new_account, credentials={})
+        _save_credentials_store()
+    else:
+        merged_credentials = dict(sync_engine.get_credentials(provider_key))
+        if credentials:
+            merged_credentials.update(credentials)
+        saved = sync_engine.upsert_account(new_account, credentials=merged_credentials)
+        _save_credentials_store()
+    if provider_key == "macos":
+        return saved.model_copy(update={"bridged_containers": bridged_containers})
+    return saved
+
+
+@app.delete("/accounts/{provider}")
+async def disconnect_account(provider: str):
+    provider_key = provider.lower()
+    if provider_key not in {"macos", "icloud", "google", "m365"}:
+        raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
+    sync_engine.remove_credentials(provider_key, persist=False)
+    if provider_key in sync_engine.accounts:
+        sync_engine.accounts.pop(provider_key, None)
+        sync_engine.save_state()
+    _save_credentials_store()
+    log_event("INFO", provider_key, "account", f"Disconnected {provider_key} account and cleared credentials")
+    return {"status": "disconnected", "provider": provider_key}
 
 
 @app.post("/sync")
@@ -1739,6 +2723,9 @@ async def run_sync(
     except MassDeletionBlockedError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 
+    if effective_provider in (None, "m365") and _is_provider_connected("m365"):
+        await _sync_m365_categories_into_groups()
+
     if pre_sync_backups:
         result["pre_sync_backups"] = [entry.model_dump(mode="json") for entry in pre_sync_backups]
         _record_activity(
@@ -1796,8 +2783,9 @@ async def get_sync_logs(
     limit: int = Query(default=100, ge=1, le=200),
     level: Optional[str] = Query(default=None),
     provider: Optional[str] = Query(default=None),
+    category: Optional[str] = Query(default=None),
 ):
-    return get_logs(limit=limit, level=level, provider=provider)
+    return get_logs(limit=limit, level=level, provider=provider, category=category)
 
 
 @app.get("/backups", response_model=List[BackupEntry])
@@ -1911,6 +2899,15 @@ async def delete_backup(provider: str, filename: str):
         details={"provider": provider, "filename": filename, "action": "delete"},
     )
     return result
+
+
+class ParseRawRequest(BaseModel):
+    raw_text: str
+
+
+@app.post("/contacts/parse-raw")
+async def parse_raw_contact(payload: ParseRawRequest):
+    return await parse_text(payload.raw_text)
 
 
 @app.post("/parse")

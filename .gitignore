@@ -4,7 +4,7 @@ bridge/.state/
 bridge/.state/avatars/
 __pycache__/
 *.py[cod]
-*.sqlite
+*.sqlite*
 *.db
 
 # Frontend / Node

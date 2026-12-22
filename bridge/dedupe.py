@@ -1,6 +1,7 @@
 import datetime
 import json
 import os
+import uuid
 from itertools import combinations
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
@@ -11,7 +12,12 @@ except ImportError:
 
 import phonenumbers
 
-from bridge.models import BackupEntry, CanonicalContact, EmailEntry, PhoneEntry
+from bridge.avatars import (
+    copy_contact_avatar,
+    get_contact_avatar_metrics,
+    read_contact_original_avatar,
+)
+from bridge.models import BackupEntry, CanonicalContact, EmailEntry, PhoneEntry, ProviderLink
 
 
 def _pure_jaro_winkler(s1: str, s2: str, prefix_weight: float = 0.1) -> float:
@@ -334,3 +340,146 @@ class ContactDeduplicator:
                 f.write("END:VCARD\n")
 
         return filepath
+
+    def merge_contacts(
+        self,
+        contacts: List[CanonicalContact],
+        primary_id: Optional[Union[str, uuid.UUID]] = None,
+    ) -> CanonicalContact:
+        """Union-merge duplicate contacts while selecting the highest-resolution photo."""
+        return merge_contacts(contacts, primary_id=primary_id)
+
+
+def rank_contact_avatar(contact: CanonicalContact) -> Tuple[int, int, int, int]:
+    """Rank a contact's photo by (has_photo, pixel_area, file_byte_size, is_manual)."""
+    disk_w, disk_h, disk_size = get_contact_avatar_metrics(contact.id)
+    w = disk_w or int(contact.avatar_width or 0)
+    h = disk_h or int(contact.avatar_height or 0)
+    pixel_area = w * h
+    has_photo = 1 if (
+        pixel_area > 0
+        or disk_size > 0
+        or bool(contact.avatar_hash)
+        or bool(contact.avatar_url)
+    ) else 0
+    is_manual = 1 if (has_photo and contact.avatar_source == "manual") else 0
+    return (has_photo, pixel_area, disk_size, is_manual)
+
+
+def select_best_avatar_candidate(
+    contacts: List[CanonicalContact],
+) -> Optional[CanonicalContact]:
+    """Select the contact carrying the highest-resolution photo (width * height, fallback byte size)."""
+    best_contact: Optional[CanonicalContact] = None
+    best_rank = (0, 0, 0, 0)
+    for c in contacts:
+        rank = rank_contact_avatar(c)
+        if rank[0] == 1 and rank > best_rank:
+            best_rank = rank
+            best_contact = c
+    return best_contact
+
+
+def merge_contacts(
+    contacts: List[CanonicalContact],
+    primary_id: Optional[Union[str, uuid.UUID]] = None,
+) -> CanonicalContact:
+    """Merge duplicate CanonicalContact records, preserving the highest-resolution avatar."""
+    if not contacts:
+        raise ValueError("Cannot merge an empty list of contacts")
+    if len(contacts) == 1:
+        return contacts[0].model_copy(deep=True)
+
+    primary = contacts[0]
+    if primary_id is not None:
+        pid_str = str(primary_id)
+        for c in contacts:
+            if str(c.id) == pid_str:
+                primary = c
+                break
+    rest = [c for c in contacts if str(c.id) != str(primary.id)]
+
+    merged = primary.model_copy(deep=True)
+    seen_emails = {e.email.strip().lower() for e in merged.emails if e.email}
+    seen_phones = {"".join(ch for ch in p.number if ch.isdigit()) for p in merged.phones if p.number}
+    seen_addrs = {
+        (a.formatted or f"{a.street or ''}|{a.city or ''}").strip().lower()
+        for a in merged.addresses
+    }
+    tags_seen = {t.lower(): t for t in merged.tags}
+    groups_seen = {g.lower(): g for g in merged.groups}
+    notes_parts: List[str] = [merged.notes.strip()] if (merged.notes and merged.notes.strip()) else []
+    merged_links: Dict[str, ProviderLink] = dict(merged.links)
+    merged_sources: Dict[str, str] = dict(merged.source_accounts)
+
+    for other in rest:
+        if (not merged.first_name or merged.first_name == "Unknown") and other.first_name:
+            merged.first_name = other.first_name
+        if not merged.last_name and other.last_name:
+            merged.last_name = other.last_name
+        if not merged.nick_name and other.nick_name:
+            merged.nick_name = other.nick_name
+        for e in other.emails:
+            key = e.email.strip().lower()
+            if key and key not in seen_emails:
+                seen_emails.add(key)
+                merged.emails.append(e.model_copy(deep=True))
+        for p in other.phones:
+            digits = "".join(ch for ch in p.number if ch.isdigit())
+            if digits and digits not in seen_phones:
+                seen_phones.add(digits)
+                merged.phones.append(p.model_copy(deep=True))
+        for a in other.addresses:
+            akey = (a.formatted or f"{a.street or ''}|{a.city or ''}").strip().lower()
+            if akey and akey not in seen_addrs:
+                seen_addrs.add(akey)
+                merged.addresses.append(a.model_copy(deep=True))
+        for t in other.tags:
+            if t.lower() not in tags_seen:
+                tags_seen[t.lower()] = t
+        for g in other.groups:
+            if g.lower() not in groups_seen:
+                groups_seen[g.lower()] = g
+        if other.notes and other.notes.strip() and other.notes.strip() not in notes_parts:
+            notes_parts.append(other.notes.strip())
+        if other.pinned:
+            merged.pinned = True
+        for prov, rid in other.source_accounts.items():
+            merged_sources.setdefault(prov, rid)
+        for prov, link in other.links.items():
+            if prov not in merged_links:
+                merged_links[prov] = link.model_copy(deep=True)
+
+    merged.tags = list(tags_seen.values())
+    merged.groups = list(groups_seen.values())
+    merged.notes = "\n---\n".join(notes_parts) if notes_parts else None
+    merged.source_accounts = merged_sources
+    merged.links = merged_links
+
+    # Rank candidate photos by pixel resolution (width * height, fallback file byte size).
+    best_owner = select_best_avatar_candidate([primary] + rest)
+    if best_owner is not None:
+        if read_contact_original_avatar(best_owner.id):
+            copied = copy_contact_avatar(best_owner.id, merged.id)
+            if copied:
+                av_url, av_hash = copied
+                w, h, _ = get_contact_avatar_metrics(merged.id)
+                merged.avatar_url = av_url
+                merged.avatar_hash = av_hash
+                merged.avatar_width = w or best_owner.avatar_width
+                merged.avatar_height = h or best_owner.avatar_height
+                merged.avatar_source = best_owner.avatar_source
+        else:
+            merged.avatar_url = best_owner.avatar_url
+            merged.avatar_hash = best_owner.avatar_hash
+            merged.avatar_width = best_owner.avatar_width
+            merged.avatar_height = best_owner.avatar_height
+            merged.avatar_source = best_owner.avatar_source
+
+        # Mark any provider link without the winning photo dirty so next sync replicates it.
+        if merged.avatar_hash:
+            for link in merged.links.values():
+                if link.last_synced_avatar_hash != merged.avatar_hash:
+                    link.last_synced_hash = None
+
+    return merged

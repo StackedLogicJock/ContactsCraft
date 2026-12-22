@@ -1,10 +1,23 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, ArrowUpDown, GitMerge, Pin, Plus, Trash2, Users } from 'lucide-react';
+import { ArrowDown, ArrowUp, ArrowUpDown, GitMerge, Pin, Plus, Trash2, Users, X } from 'lucide-react';
 import { CanonicalContact, ContactGroup, ViewPreferences } from '../types';
+import { SourceFilterId } from '../smartFilterUtils';
+import {
+  ColumnFilterKey,
+  ColumnFilters,
+  createEmptyColumnFilters,
+  hasActiveColumnFilters,
+  SourcesColumnFilter,
+  TextColumnFilter,
+  TextColumnKey,
+} from '../columnFilterUtils';
 import { ContactAvatar } from './ContactAvatar';
 import { ProviderBadges } from './InspectorHelpers';
+import { ActiveFiltersBar } from './ActiveFiltersBar';
+import { ColumnFilterTrigger } from './ColumnFilterPopover';
 
 export type SortField = 'name' | 'company' | 'email' | 'phone' | 'updated_at';
+const EMPTY_COL_FILTERS = createEmptyColumnFilters();
 
 interface ContactsTableProps {
   contacts: CanonicalContact[];
@@ -14,12 +27,18 @@ interface ContactsTableProps {
   isWide?: boolean;
   viewPrefs?: ViewPreferences;
   groups?: ContactGroup[];
+  directICloudEnabled?: boolean;
+  activeSourceFilter?: SourceFilterId;
+  onClearSourceFilter?: () => void;
+  columnFilters?: ColumnFilters;
+  onChangeColumnFilters?: (next: ColumnFilters) => void;
+  onClearColumnFilters?: () => void;
   onSelectContact: (contact: CanonicalContact) => void;
   onToggleCheck: (contactId: string) => void;
   onToggleCheckAll: () => void;
   onTogglePin: (contact: CanonicalContact) => void;
   onCreateNew: () => void;
-  onBulkTag?: (groupId: string) => void;
+  onBulkAddToGroup?: (groupId: string) => void;
   onCreateGroupForSelected?: () => void;
   onBulkDelete?: () => void;
   onMergeSelected?: () => void;
@@ -51,11 +70,14 @@ const sortKey = (c: CanonicalContact, field: SortField, fmt: ViewPreferences['na
 
 export const ContactsTable: React.FC<ContactsTableProps> = ({
   contacts, selectedId, checkedIds, compact = false, isWide = false, viewPrefs = DEFAULT_PREFS, groups = [],
+  directICloudEnabled = false, activeSourceFilter = '', onClearSourceFilter,
+  columnFilters = EMPTY_COL_FILTERS, onChangeColumnFilters, onClearColumnFilters,
   onSelectContact, onToggleCheck, onToggleCheckAll, onTogglePin, onCreateNew,
-  onBulkTag, onCreateGroupForSelected, onBulkDelete, onMergeSelected, onClearChecked,
+  onBulkAddToGroup, onCreateGroupForSelected, onBulkDelete, onMergeSelected, onClearChecked,
 }) => {
   const [sortField, setSortField] = useState<SortField>(viewPrefs.sortBy);
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>(viewPrefs.sortBy === 'updated_at' ? 'desc' : 'asc');
+  const [openFilterCol, setOpenFilterCol] = useState<ColumnFilterKey | null>(null);
   const rowRefs = useRef<Record<string, HTMLTableRowElement | null>>({});
   const showExtraCols = isWide || !compact;
 
@@ -108,48 +130,66 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
       <ArrowDown className="w-3 h-3 text-slate-700 dark:text-slate-300" />
     );
 
-  if (sorted.length === 0) {
-    return (
-      <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-white dark:bg-[#111827]">
-        <div className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-slate-800 ring-1 ring-inset ring-slate-200/80 dark:ring-slate-700/80 text-slate-400 dark:text-slate-500 flex items-center justify-center mb-3">
-          <Users className="w-5 h-5" />
-        </div>
-        <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">No matching contacts</h3>
-        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 mb-4 max-w-[240px] leading-relaxed">
-          Clear your search or active filter, or add a new contact to get started.
-        </p>
-        <button
-          type="button"
-          onClick={onCreateNew}
-          className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-xs font-medium bg-white dark:bg-[#111827] border border-slate-200/90 dark:border-slate-700/80 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70 hover:border-slate-300 dark:hover:border-slate-600 transition-colors"
-        >
-          <Plus className="w-3.5 h-3.5" /> New Contact
-        </button>
-      </div>
-    );
-  }
-
+  const colFiltersActive = hasActiveColumnFilters(columnFilters);
+  const toggleFilterCol = (col: ColumnFilterKey) =>
+    setOpenFilterCol((cur) => (cur === col ? null : col));
+  const updateTextFilter = (key: TextColumnKey, next: TextColumnFilter) => {
+    onChangeColumnFilters?.({ ...columnFilters, [key]: next });
+  };
+  const updateSourcesFilter = (next: SourcesColumnFilter) => {
+    onChangeColumnFilters?.({ ...columnFilters, sources: next });
+  };
+  const renderTextColHeader = (key: TextColumnKey, label: string) => (
+    <div className="inline-flex items-center gap-1">
+      <button
+        type="button"
+        onClick={() => handleSort(key)}
+        className="inline-flex items-center gap-1 hover:text-slate-800 dark:hover:text-slate-100 transition-colors"
+      >
+        <span>{label}</span>
+        {renderSortIcon(key)}
+      </button>
+      {onChangeColumnFilters && (
+        <ColumnFilterTrigger
+          column={key}
+          label={label}
+          isOpen={openFilterCol === key}
+          textFilter={columnFilters[key]}
+          onToggle={() => toggleFilterCol(key)}
+          onClose={() => setOpenFilterCol(null)}
+          onChangeTextFilter={(next) => updateTextFilter(key, next)}
+        />
+      )}
+    </div>
+  );
   const allChecked = sorted.length > 0 && sorted.every((c) => checkedIds.has(c.id));
 
   return (
     <div className="flex-1 flex flex-col min-w-0 min-h-0 bg-white dark:bg-[#111827] overflow-hidden">
+      <ActiveFiltersBar
+        resultCount={sorted.length}
+        activeSourceFilter={activeSourceFilter}
+        columnFilters={columnFilters}
+        onClearSourceFilter={onClearSourceFilter}
+        onChangeColumnFilters={onChangeColumnFilters}
+        onClearColumnFilters={onClearColumnFilters}
+      />
       {checkedIds.size > 0 && (
         <div className="px-3 py-2 bg-[#F8FAFC] dark:bg-[#0B0F17] border-b border-slate-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
           <span className="font-semibold text-slate-800 dark:text-slate-200 tabular-nums">{checkedIds.size} selected</span>
           <div className="flex flex-wrap items-center gap-1.5">
-            {(onBulkTag || onCreateGroupForSelected) && (
+            {(onBulkAddToGroup || onCreateGroupForSelected) && (
               <select
-                defaultValue=""
-                aria-label="Add to Group"
+                value=""
+                aria-label="Add to group or list"
                 onChange={(e) => {
                   const val = e.target.value;
-                  e.target.value = '';
                   if (!val) return;
                   if (val === '__create_new__') {
                     onCreateGroupForSelected?.();
                     return;
                   }
-                  onBulkTag?.(val);
+                  onBulkAddToGroup?.(val);
                 }}
                 className="h-7 text-xs border border-slate-200/90 dark:border-slate-700/80 rounded-md px-2 bg-white dark:bg-[#111827] text-slate-700 dark:text-slate-300 focus:outline-none focus:border-blue-400"
               >
@@ -206,56 +246,41 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
                   />
                 </th>
                 <th className="py-2 px-2">
-                  <button
-                    type="button"
-                    onClick={() => handleSort('name')}
-                    className="inline-flex items-center gap-1 hover:text-slate-800 dark:hover:text-slate-100 transition-colors"
-                  >
-                    <span>Name</span>
-                    {renderSortIcon('name')}
-                  </button>
+                  {renderTextColHeader('name', 'Name')}
                 </th>
                 {showExtraCols && (
                   <>
                     <th className="py-2 px-2">
-                      <button
-                        type="button"
-                        onClick={() => handleSort('company')}
-                        className="inline-flex items-center gap-1 hover:text-slate-800 dark:hover:text-slate-100 transition-colors"
-                      >
-                        <span>Company</span>
-                        {renderSortIcon('company')}
-                      </button>
+                      {renderTextColHeader('company', 'Company')}
                     </th>
                     <th className="py-2 px-2">
-                      <button
-                        type="button"
-                        onClick={() => handleSort('email')}
-                        className="inline-flex items-center gap-1 hover:text-slate-800 dark:hover:text-slate-100 transition-colors"
-                      >
-                        <span>Email</span>
-                        {renderSortIcon('email')}
-                      </button>
+                      {renderTextColHeader('email', 'Email')}
                     </th>
                     <th className="py-2 px-2">
-                      <button
-                        type="button"
-                        onClick={() => handleSort('phone')}
-                        className="inline-flex items-center gap-1 hover:text-slate-800 dark:hover:text-slate-100 transition-colors"
-                      >
-                        <span>Phone</span>
-                        {renderSortIcon('phone')}
-                      </button>
+                      {renderTextColHeader('phone', 'Phone')}
                     </th>
-                    <th className="py-2 px-2">Tags</th>
                   </>
                 )}
                 <th className="py-2 pl-2 pr-3 text-right">
-                  {showExtraCols ? (
-                    'Sources'
-                  ) : (
-                    <span className="tabular-nums text-slate-400 dark:text-slate-500">{sorted.length}</span>
-                  )}
+                  <div className="inline-flex items-center justify-end gap-1">
+                    {showExtraCols ? (
+                      <span>Sources</span>
+                    ) : (
+                      <span className="tabular-nums text-slate-400 dark:text-slate-500">{sorted.length}</span>
+                    )}
+                    {onChangeColumnFilters && (
+                      <ColumnFilterTrigger
+                        column="sources"
+                        label="Sources"
+                        align="right"
+                        isOpen={openFilterCol === 'sources'}
+                        sourcesFilter={columnFilters.sources}
+                        onToggle={() => toggleFilterCol('sources')}
+                        onClose={() => setOpenFilterCol(null)}
+                        onChangeSourcesFilter={updateSourcesFilter}
+                      />
+                    )}
+                  </div>
                 </th>
               </tr>
             </thead>
@@ -264,7 +289,6 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
                 const isSelected = selectedId === contact.id;
                 const isChecked = checkedIds.has(contact.id);
                 const displayName = formatName(contact, viewPrefs.nameFormat);
-                const tags = contact.tags ?? [];
                 const primaryEmail = contact.emails[0]?.email ?? '';
                 const primaryPhone = contact.phones[0]?.number ?? '';
                 return (
@@ -332,32 +356,11 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
                         <td className="py-2 px-2 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
                           {primaryPhone || <span className="text-slate-300 dark:text-slate-600 font-sans">—</span>}
                         </td>
-                        <td className="py-2 px-2">
-                          {tags.length > 0 ? (
-                            <div className="flex items-center gap-1 flex-nowrap max-w-[180px]">
-                              {tags.slice(0, 2).map((tag) => (
-                                <span
-                                  key={tag}
-                                  className="inline-flex items-center px-1.5 py-0.5 rounded-[5px] text-[10px] font-medium bg-slate-100/90 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 ring-1 ring-inset ring-slate-200/80 dark:ring-slate-700/80 truncate max-w-[78px] leading-none"
-                                >
-                                  {tag}
-                                </span>
-                              ))}
-                              {tags.length > 2 && (
-                                <span className="inline-flex items-center px-1 py-0.5 rounded-[5px] text-[10px] font-medium text-slate-400 dark:text-slate-500 bg-slate-50 dark:bg-slate-900/60 ring-1 ring-inset ring-slate-200/70 dark:ring-slate-700/70 tabular-nums leading-none shrink-0">
-                                  +{tags.length - 2}
-                                </span>
-                              )}
-                            </div>
-                          ) : (
-                            <span className="text-xs text-slate-300 dark:text-slate-600">—</span>
-                          )}
-                        </td>
                       </>
                     )}
                     <td className="py-2 pl-2 pr-3 text-right">
                       <div className="flex justify-end">
-                        <ProviderBadges contact={contact} compact />
+                        <ProviderBadges contact={contact} compact directICloudEnabled={directICloudEnabled} />
                       </div>
                     </td>
                   </tr>
@@ -365,8 +368,47 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
               })}
             </tbody>
           </table>
+          {sorted.length === 0 && (
+            <div className="flex flex-col items-center justify-center p-10 text-center">
+              <div className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-slate-800 ring-1 ring-inset ring-slate-200/80 dark:ring-slate-700/80 text-slate-400 dark:text-slate-500 flex items-center justify-center mb-3">
+                <Users className="w-5 h-5" />
+              </div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">No matching contacts</h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 mb-4 max-w-[260px] leading-relaxed">
+                Clear your search or active filters, or add a new contact to get started.
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {colFiltersActive && onClearColumnFilters && (
+                  <button
+                    type="button"
+                    onClick={onClearColumnFilters}
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-xs font-medium bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/35 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-500/25 transition-colors"
+                  >
+                    <X className="w-3.5 h-3.5" /> Clear column filters
+                  </button>
+                )}
+                {!colFiltersActive && activeSourceFilter && onClearSourceFilter && (
+                  <button
+                    type="button"
+                    onClick={onClearSourceFilter}
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-xs font-medium bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/35 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-500/25 transition-colors"
+                  >
+                    <X className="w-3.5 h-3.5" /> Clear Source Filter
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onCreateNew}
+                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-xs font-medium bg-white dark:bg-[#111827] border border-slate-200/90 dark:border-slate-700/80 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70 hover:border-slate-300 dark:hover:border-slate-600 transition-colors"
+                >
+                  <Plus className="w-3.5 h-3.5" /> New Contact
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
+        {sorted.length > 0 && (
         <nav
           aria-label="A to Z contact index"
           className="w-5 shrink-0 border-l border-slate-100 dark:border-slate-800/80 bg-[#F8FAFC]/80 dark:bg-[#0B0F17]/80 flex flex-col items-center justify-center py-1 select-none"
@@ -391,6 +433,7 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
             );
           })}
         </nav>
+        )}
       </div>
     </div>
   );

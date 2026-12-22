@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle, ArrowLeft, Building2, Loader2, RefreshCw, Save, Sparkles, Trash2, X,
 } from 'lucide-react';
-import { AddressEntry, CanonicalContact, ParsedContactPatch } from '../types';
+import { AddressEntry, CanonicalContact, ContactGroup, ParsedContactPatch } from '../types';
 import { ContactAvatar } from './ContactAvatar';
 import { QuickParseDrawer } from './QuickParseDrawer';
 import {
@@ -15,6 +15,8 @@ interface InspectorDrawerProps {
   initialShowParse?: boolean;
   expandCanvas?: boolean;
   backLabel?: string;
+  directICloudEnabled?: boolean;
+  groups?: ContactGroup[];
   saving: boolean;
   conflictMessage: string | null;
   onSave: (draft: CanonicalContact) => Promise<void>;
@@ -30,11 +32,11 @@ const formatAddress = (a: AddressEntry): string =>
 
 export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   contact, isNew, initialShowParse = false, expandCanvas = false, backLabel = 'Back',
+  directICloudEnabled = false, groups = [],
   saving, conflictMessage, onSave, onDelete, onUploadAvatar, onReloadConflict, onFilterCompany, onClose,
 }) => {
   const [draft, setDraft] = useState<CanonicalContact | null>(contact);
   const [showParse, setShowParse] = useState(initialShowParse);
-  const [tagInput, setTagInput] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [avatarUploading, setAvatarUploading] = useState(false);
   const [avatarError, setAvatarError] = useState<string | null>(null);
@@ -43,7 +45,6 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   useEffect(() => {
     setDraft(contact ? structuredClone(contact) : null);
     setShowParse(initialShowParse);
-    setTagInput('');
     setAvatarError(null);
   }, [contact, initialShowParse]);
 
@@ -89,13 +90,6 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     setShowParse(false);
   };
 
-  const addTag = () => {
-    const t = tagInput.trim();
-    if (!t || (draft.tags ?? []).includes(t)) return;
-    setDraft({ ...draft, tags: [...(draft.tags ?? []), t] });
-    setTagInput('');
-  };
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     await onSave(draft);
@@ -104,7 +98,9 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   const fullName = `${draft.first_name} ${draft.last_name}`.trim() || 'Unnamed Contact';
   const companyName = (draft.company ?? '').trim();
   const isDirty = Boolean(contact && (isNew || JSON.stringify(draft) !== JSON.stringify(contact)));
-  const tags = draft.tags ?? [];
+  const assignedGroupIds = draft.groups ?? [];
+  const assignedGroups = groups.filter((g) => assignedGroupIds.includes(g.id));
+  const availableGroups = groups.filter((g) => !assignedGroupIds.includes(g.id));
   const addresses = draft.addresses ?? [];
 
   return (
@@ -216,7 +212,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                 )}
               </div>
               <div className="pt-0.5">
-                <ProviderBadges contact={draft} />
+                <ProviderBadges contact={draft} directICloudEnabled={directICloudEnabled} />
               </div>
             </div>
           </div>
@@ -333,51 +329,49 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             />
           </div>
 
-          {/* Tags */}
-          <div className="border-t border-slate-100 dark:border-slate-800/80 pt-4 space-y-2">
-            <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Tags</span>
-            {tags.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {tags.map((tag) => (
-                  <span
-                    key={tag}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-slate-100/90 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 ring-1 ring-inset ring-slate-200/80 dark:ring-slate-700/80"
-                  >
-                    {tag}
-                    <button
-                      type="button"
-                      onClick={() => setDraft({ ...draft, tags: tags.filter((t) => t !== tag) })}
-                      aria-label={`Remove tag ${tag}`}
-                      className="text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 transition-colors"
+          {/* Groups & Lists */}
+          {groups.length > 0 && (
+            <div className="border-t border-slate-100 dark:border-slate-800/80 pt-4 space-y-2">
+              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Groups &amp; Lists</span>
+              {assignedGroups.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {assignedGroups.map((grp) => (
+                    <span
+                      key={grp.id}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-slate-100/90 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 ring-1 ring-inset ring-slate-200/80 dark:ring-slate-700/80"
                     >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-            <div className="flex gap-1.5">
-              <input
-                className="flex-1 h-8 px-2.5 text-xs bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-400 placeholder:text-slate-400 dark:placeholder:text-slate-500"
-                placeholder="Add tag and press Enter..."
-                value={tagInput}
-                onChange={(e) => setTagInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    addTag();
-                  }
-                }}
-              />
-              <button
-                type="button"
-                onClick={addTag}
-                className="h-8 px-3 rounded-lg text-xs font-medium bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/70 text-slate-700 dark:text-slate-300 transition-colors"
-              >
-                Add
-              </button>
+                      {grp.name}
+                      <button
+                        type="button"
+                        onClick={() => setDraft({ ...draft, groups: assignedGroupIds.filter((id) => id !== grp.id) })}
+                        aria-label={`Remove from ${grp.name}`}
+                        className="text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 transition-colors"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+              {availableGroups.length > 0 && (
+                <select
+                  value=""
+                  aria-label="Add to group or list"
+                  onChange={(e) => {
+                    const gid = e.target.value;
+                    if (!gid || assignedGroupIds.includes(gid)) return;
+                    setDraft({ ...draft, groups: [...assignedGroupIds, gid] });
+                  }}
+                  className="w-full h-8 px-2.5 text-xs bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-400 text-slate-700 dark:text-slate-300"
+                >
+                  <option value="">Add to group...</option>
+                  {availableGroups.map((g) => (
+                    <option key={g.id} value={g.id}>{g.name}</option>
+                  ))}
+                </select>
+              )}
             </div>
-          </div>
+          )}
 
           {/* Notes — Click to Edit Inline */}
           <div className="border-t border-slate-100 dark:border-slate-800/80 pt-4">

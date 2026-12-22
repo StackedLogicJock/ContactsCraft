@@ -1,14 +1,17 @@
 import React from 'react';
 import {
   Activity, ArrowRight, Building2, CheckCircle2, Cloud, GitMerge,
-  MailWarning, PauseCircle, PhoneOff, Plus, RefreshCw, Sparkles,
+  MailWarning, PauseCircle, PhoneOff, Plus, RefreshCw, Sparkles, Upload,
 } from 'lucide-react';
-import { AccountConfig, ActivityEvent, CanonicalContact, ProviderId } from '../types';
+import { AccountConfig, ActivityEvent, BridgeMode, CanonicalContact, ProviderId } from '../types';
+import { PROVIDERS } from './AccountSetupHelpers';
 import { PROVIDER_BADGE_STYLES } from './InspectorHelpers';
+import { BridgedContainerPills, getProviderExclusivityMessage, ProviderIcon } from './ProviderIcon';
 
 export type SmartFilterId = 'all' | 'pinned' | 'missing_phone' | 'missing_email' | 'no_company';
 
 interface DashboardViewProps {
+  mode: BridgeMode;
   contacts: CanonicalContact[];
   accounts: AccountConfig[];
   duplicateCount: number;
@@ -17,6 +20,8 @@ interface DashboardViewProps {
   onSyncAll: () => void;
   onOpenSyncSources: () => void;
   onOpenAddSource: () => void;
+  onOpenBridgeSettings: () => void;
+  onImportFile?: (file: File) => void;
   onOpenQuickParse: () => void;
   onOpenDuplicates: () => void;
   onSelectHygieneFilter: (filter: SmartFilterId) => void;
@@ -40,13 +45,14 @@ const formatRelTime = (iso?: string | null): string => {
   return new Date(ts).toLocaleDateString();
 };
 
+const ALL_PROVIDERS: ProviderId[] = ['macos', 'google', 'm365', 'icloud'];
 const cardCls = 'rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-[#111827] p-5 flex flex-col min-w-0';
-const kickerCls = 'text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500';
+const kickerCls = 'text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400';
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
-  contacts, accounts, duplicateCount, activity, syncing,
-  onSyncAll, onOpenSyncSources, onOpenAddSource, onOpenQuickParse,
-  onOpenDuplicates, onSelectHygieneFilter, onAddContact,
+  mode, contacts, accounts, duplicateCount, activity, syncing,
+  onSyncAll, onOpenSyncSources, onOpenAddSource, onOpenBridgeSettings,
+  onImportFile, onOpenQuickParse, onOpenDuplicates, onSelectHygieneFilter, onAddContact,
 }) => {
   const activeProviders = accounts.filter((a) => a.enabled);
   const linkedCount = contacts.filter(
@@ -142,15 +148,42 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <span>Add Contact</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={onSyncAll}
-              disabled={syncing}
-              className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg text-xs font-medium bg-[#2563EB] text-white hover:bg-blue-700 active:bg-blue-800 disabled:opacity-60 transition-colors"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-              <span>{syncing ? 'Syncing...' : 'Sync All Now'}</span>
-            </button>
+            {onImportFile && (
+              <label className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-xs font-medium bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/70 hover:border-slate-300/90 dark:hover:border-slate-600 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer">
+                <Upload className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+                <span>Import .vcf/.csv</span>
+                <input
+                  type="file"
+                  accept=".vcf,.vcard,.csv,text/vcard,text/csv"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) onImportFile(file);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+            )}
+            {mode === 'live' ? (
+              <button
+                type="button"
+                onClick={onSyncAll}
+                disabled={syncing}
+                className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg text-xs font-medium bg-[#2563EB] text-white hover:bg-blue-700 active:bg-blue-800 disabled:opacity-60 transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                <span>{syncing ? 'Syncing...' : 'Sync All Now'}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onOpenBridgeSettings}
+                className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg text-xs font-medium bg-[#2563EB] text-white hover:bg-blue-700 active:bg-blue-800 transition-colors"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Connect Bridge</span>
+              </button>
+            )}
           </div>
         </section>
 
@@ -195,14 +228,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       </span>
                       <div className="min-w-0">
                         <div className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">{item.label}</div>
-                        <div className="text-[11px] text-slate-400 dark:text-slate-500 truncate">{item.desc}</div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{item.desc}</div>
                       </div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
-                      <span className={`text-sm font-semibold tabular-nums ${item.count > 0 ? 'text-slate-900 dark:text-slate-100' : 'text-slate-300 dark:text-slate-600'}`}>
+                      <span className={`text-sm font-semibold tabular-nums ${item.count > 0 ? 'text-slate-900 dark:text-slate-100' : 'text-slate-400 dark:text-slate-500'}`}>
                         {item.count}
                       </span>
-                      <ArrowRight className="w-3.5 h-3.5 text-slate-300 dark:text-slate-600 group-hover:text-slate-600 dark:group-hover:text-slate-300 transition-colors" />
+                      <ArrowRight className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 group-hover:text-slate-600 dark:group-hover:text-slate-300 transition-colors" />
                     </div>
                   </button>
                 );
@@ -215,32 +248,40 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="flex items-start justify-between gap-3 mb-4">
               <div>
                 <div className={kickerCls}>Sync Sources</div>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">Connected cloud accounts and sync directions.</p>
+                <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
+                  {activeProviders.length > 0
+                    ? `Pulling from ${activeProviders.length} active ${activeProviders.length === 1 ? 'source' : 'sources'}. Inactive sources are disconnected.`
+                    : 'No active sources pulling. Connect a source below.'}
+                </p>
               </div>
               <button
                 type="button"
                 onClick={onOpenSyncSources}
-                className="text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white inline-flex items-center gap-1 transition-colors shrink-0"
+                className="text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white inline-flex items-center gap-1 transition-colors shrink-0"
               >
                 Manage <ArrowRight className="w-3 h-3" />
               </button>
             </div>
             {accounts.length === 0 ? (
-              <div className="flex-1 rounded-lg border border-dashed border-slate-200/90 dark:border-slate-700/80 bg-slate-50/50 dark:bg-slate-900/50 p-6 flex flex-col items-center justify-center text-center">
+              <div className="flex-1 rounded-lg border border-dashed border-slate-200/90 dark:border-slate-700/80 bg-slate-50/50 dark:bg-slate-900/50 p-5 flex flex-col items-center justify-center text-center">
                 <div className="w-9 h-9 rounded-lg bg-white dark:bg-[#111827] ring-1 ring-inset ring-slate-200/80 dark:ring-slate-700/80 text-slate-400 dark:text-slate-500 flex items-center justify-center mb-2.5">
                   <Cloud className="w-4 h-4" />
                 </div>
-                <p className="text-xs font-medium text-slate-800 dark:text-slate-200">No sync sources configured</p>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 mb-3.5 max-w-[240px]">
-                  Connect iCloud, Google, or Microsoft 365 to unify your address book.
+                <p className="text-xs font-medium text-slate-800 dark:text-slate-200">
+                  {mode === 'live' ? 'All sync sources disconnected' : 'Local Bridge is offline'}
+                </p>
+                <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-1 mb-3.5 max-w-[260px]">
+                  {mode === 'live'
+                    ? 'Connect macOS Contacts, iCloud, Google, or Microsoft 365 to unify your address book.'
+                    : 'Start the ContactsCraft Bridge to sync macOS Contacts, iCloud, Google, or Microsoft 365.'}
                 </p>
                 <button
                   type="button"
-                  onClick={onOpenAddSource}
+                  onClick={mode === 'live' ? onOpenAddSource : onOpenBridgeSettings}
                   className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-xs font-medium bg-white dark:bg-[#111827] border border-slate-200/90 dark:border-slate-700/80 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70 hover:border-slate-300 dark:hover:border-slate-600 transition-colors"
                 >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Connect a source</span>
+                  {mode === 'live' ? <Plus className="w-3.5 h-3.5" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                  <span>{mode === 'live' ? 'Connect a source' : 'Connect Local Bridge'}</span>
                 </button>
               </div>
             ) : (
@@ -249,41 +290,90 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   const providerKey = acct.type.toLowerCase() as ProviderId;
                   const badge = PROVIDER_BADGE_STYLES[providerKey];
                   const stats = acct.stats;
+                  const isActive = acct.enabled && acct.status !== 'paused';
+                  const hasErr =
+                    isActive
+                    && (acct.status === 'error'
+                      || Boolean(acct.last_error)
+                      || acct.credentials_present === false
+                      || acct.credentials_expired === true);
                   return (
                     <button
                       key={acct.id}
                       type="button"
                       onClick={onOpenSyncSources}
-                      className="w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg border border-slate-200/70 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-900/40 hover:bg-slate-50 dark:hover:bg-slate-800/70 hover:border-slate-300/80 dark:hover:border-slate-700 transition-colors text-left"
+                      className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg border transition-colors text-left ${
+                        isActive
+                          ? hasErr
+                            ? 'border-rose-200 dark:border-rose-500/30 bg-rose-50/30 dark:bg-rose-500/5 hover:bg-rose-50/60 dark:hover:bg-rose-500/10'
+                            : 'border-emerald-200/90 dark:border-emerald-500/30 bg-emerald-50/30 dark:bg-emerald-500/5 hover:bg-emerald-50/60 dark:hover:bg-emerald-500/10'
+                          : 'border-slate-200/70 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/40 opacity-75 hover:opacity-95'
+                      }`}
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <span
-                          className={`w-2 h-2 rounded-full shrink-0 ${
-                            !acct.enabled ? 'bg-slate-300 dark:bg-slate-600' : acct.last_error ? 'bg-rose-500' : 'bg-emerald-500'
-                          }`}
-                        />
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <div className="relative mt-0.5 shrink-0">
+                          <ProviderIcon provider={providerKey} className={`w-4 h-4 ${isActive ? '' : 'grayscale opacity-60'}`} />
+                          <span
+                            className={`absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full ring-2 ring-white dark:ring-[#111827] ${
+                              !isActive ? 'bg-slate-400 dark:bg-slate-600' : hasErr ? 'bg-rose-500' : 'bg-emerald-500'
+                            }`}
+                          />
+                        </div>
                         <div className="min-w-0">
-                          <div className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">{acct.name}</div>
-                          <div className="text-[11px] text-slate-400 dark:text-slate-500 truncate mt-0.5 tabular-nums">
+                          <div className={`text-xs font-semibold truncate ${isActive ? 'text-slate-900 dark:text-slate-50' : 'text-slate-600 dark:text-slate-300'}`}>
+                            {acct.name}
+                          </div>
+                          <div className="text-[11px] text-slate-600 dark:text-slate-300 truncate mt-0.5 tabular-nums">
                             {DIRECTION_LABELS[acct.sync_direction]}
                             {stats ? ` · ${stats.pulled}↓ ${stats.pushed}↑` : ''}
-                            {acct.last_error ? ' · Error' : ''}
+                            {hasErr ? ' · Error' : ''}
                           </div>
+                          {providerKey === 'macos' && <BridgedContainerPills containers={acct.bridged_containers} compact />}
                         </div>
                       </div>
-                      {!acct.enabled ? (
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] text-[10px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 ring-1 ring-inset ring-slate-200/80 dark:ring-slate-700/80 shrink-0">
+                      {!isActive ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[5px] text-[10px] font-medium bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400 ring-1 ring-inset ring-slate-300/60 dark:ring-slate-700/80 shrink-0">
                           <PauseCircle className="w-2.5 h-2.5" /> Paused
                         </span>
                       ) : badge ? (
-                        <span className={`inline-flex items-center px-1.5 py-0.5 rounded-[5px] text-[10px] font-medium shrink-0 ${badge.className}`}>
-                          {badge.label}
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[5px] text-[10px] font-semibold bg-emerald-100/80 dark:bg-emerald-500/20 text-emerald-800 dark:text-emerald-300 ring-1 ring-inset ring-emerald-200 dark:ring-emerald-500/30 shrink-0">
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                          Pulling
                         </span>
                       ) : (
-                        <span className="inline-flex items-center px-1.5 py-0.5 rounded-[5px] text-[10px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 ring-1 ring-inset ring-slate-200/80 dark:ring-slate-700/80 shrink-0">
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded-[5px] text-[10px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 ring-1 ring-inset ring-slate-200/80 dark:ring-slate-700/80 shrink-0">
                           {acct.type}
                         </span>
                       )}
+                    </button>
+                  );
+                })}
+
+                {ALL_PROVIDERS.filter((pid) => !accounts.some((a) => a.type.toLowerCase() === pid)).map((pid) => {
+                  const blockMsg = getProviderExclusivityMessage(pid, accounts);
+                  return (
+                    <button
+                      key={pid}
+                      type="button"
+                      onClick={onOpenSyncSources}
+                      className="w-full flex items-center justify-between gap-3 px-3 py-2 rounded-lg border border-slate-200/70 dark:border-slate-800/80 bg-slate-100/75 dark:bg-slate-900/45 opacity-75 hover:opacity-100 transition-opacity text-left"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <ProviderIcon provider={pid} className="w-4 h-4 grayscale opacity-55 shrink-0" />
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-slate-600 dark:text-slate-400 truncate">
+                            {PROVIDERS[pid].shortLabel}
+                          </div>
+                          {blockMsg && (
+                            <div className="text-[10px] text-slate-500 dark:text-slate-500 truncate">
+                              Synced via macOS Contacts
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-[5px] text-[10px] font-medium bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400 ring-1 ring-inset ring-slate-300/60 dark:ring-slate-700/80 shrink-0">
+                        {blockMsg ? 'Via macOS · Disconnected' : 'Disconnected'}
+                      </span>
                     </button>
                   );
                 })}
