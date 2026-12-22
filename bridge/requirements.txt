@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+httpx
+vobject
+phonenumbers
+pydantic
+google-api-python-client
+google-auth-oauthlib
+msal
+Pillow
+python-multipart

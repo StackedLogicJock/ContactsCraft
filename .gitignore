@@ -1,0 +1,25 @@
+# Python / Bridge
+bridge/.venv/
+bridge/.state/
+bridge/.state/avatars/
+__pycache__/
+*.py[cod]
+*.sqlite
+*.db
+
+# Frontend / Node
+app/node_modules/
+app/dist/
+app/.vite/
+
+# Secrets & Local Env
+.env
+.env.*
+!.env.example
+bridge/.env
+bridge/credentials.json
+bridge/token.json
+
+# OS & Editor Artifacts
+.DS_Store
+capture/

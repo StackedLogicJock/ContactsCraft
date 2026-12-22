@@ -1,0 +1,164 @@
+from typing import Any, Dict, List, Literal, Optional, Union
+from uuid import UUID, uuid4
+from pydantic import BaseModel, EmailStr, Field
+
+ProviderType = Literal["macos", "icloud", "google", "m365", "local"]
+BackupProvider = Union[ProviderType, Literal["unified"]]
+BackupReason = Literal["pre_sync", "pre_merge", "pre_import", "manual"]
+SyncDirection = Literal["two_way", "pull_only", "push_only"]
+
+
+class ProviderLink(BaseModel):
+    provider: ProviderType
+    remote_id: str
+    etag: Optional[str] = None
+    last_synced_hash: Optional[str] = None
+    last_synced_avatar_hash: Optional[str] = None
+    raw_vcard: Optional[str] = None
+
+
+class AddressEntry(BaseModel):
+    label: str  # e.g., "Work", "Home"
+    street: Optional[str] = None
+    city: Optional[str] = None
+    state: Optional[str] = None
+    zip: Optional[str] = None
+    country: Optional[str] = None
+    formatted: Optional[str] = None
+
+
+class PhoneEntry(BaseModel):
+    label: str  # e.g., "Mobile", "Work"
+    number: str
+    country_code: Optional[str] = None
+
+
+class EmailEntry(BaseModel):
+    label: str  # e.g., "Work", "Home"
+    email: EmailStr
+
+
+class ContactGroup(BaseModel):
+    id: UUID = Field(default_factory=uuid4)
+    name: str
+    provider: ProviderType = "local"
+    remote_id: Optional[str] = None
+    members: List[UUID] = Field(default_factory=list)
+
+
+class CreateGroupRequest(BaseModel):
+    name: str
+    provider: ProviderType = "local"
+    member_ids: List[str] = Field(default_factory=list)
+
+
+class UpdateGroupRequest(BaseModel):
+    name: Optional[str] = None
+    provider: Optional[ProviderType] = None
+    member_ids: Optional[List[str]] = None
+
+
+class SmartFilterRule(BaseModel):
+    field: Literal[
+        "provider",
+        "tag",
+        "phone",
+        "email",
+        "company",
+        "notes",
+        "name",
+        "title",
+        "pinned",
+    ]
+    operator: Literal[
+        "is",
+        "is_not",
+        "contains",
+        "not_contains",
+        "is_empty",
+        "is_not_empty",
+    ]
+    value: str = ""
+
+
+class SmartFilter(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid4()))
+    name: str
+    match_mode: Literal["all", "any"] = "all"
+    rules: List[SmartFilterRule] = Field(default_factory=list)
+
+
+class CanonicalContact(BaseModel):
+    id: UUID = Field(default_factory=uuid4)
+    first_name: str
+    last_name: str
+    nick_name: Optional[str] = None
+    emails: List[EmailEntry] = Field(default_factory=list)
+    phones: List[PhoneEntry] = Field(default_factory=list)
+    addresses: List[AddressEntry] = Field(default_factory=list)
+    groups: List[UUID] = Field(default_factory=list)
+    tags: List[str] = Field(default_factory=list)
+    notes: Optional[str] = None
+    raw_vcard: Optional[str] = None
+    etag: Optional[str] = None
+    last_modified: Optional[float] = None
+    source_accounts: Dict[str, str] = Field(default_factory=dict)  # provider_id -> external_id
+    pinned: bool = False
+    avatar_url: Optional[str] = None
+    avatar_hash: Optional[str] = None
+    links: Dict[str, ProviderLink] = Field(default_factory=dict)
+
+
+class DuplicateCluster(BaseModel):
+    cluster_id: UUID = Field(default_factory=uuid4)
+    contacts: List[UUID]
+    confidence: float
+    reason: str
+
+
+class IgnoreDuplicateRequest(BaseModel):
+    contact_ids: List[str]
+
+
+class BackupEntry(BaseModel):
+    id: str
+    provider: BackupProvider
+    reason: BackupReason
+    filename: str
+    path: str
+    created_at: str
+    contact_count: int
+    size_bytes: int
+
+
+class RestoreBackupRequest(BaseModel):
+    provider: BackupProvider
+    filename: str
+    mode: Literal["local_only", "push_to_cloud"] = "local_only"
+
+
+class BackupSettings(BaseModel):
+    retention_count: int = 30
+    auto_backup_before_sync: bool = True
+    backup_dir: str = "~/Backups/Contacts"
+
+
+class SyncStatus(BaseModel):
+    provider_id: str
+    last_sync_token: Optional[str] = None
+    last_sync_timestamp: float
+    status: str = "idle"
+
+
+class AccountConfig(BaseModel):
+    id: str  # e.g., "google", "icloud", "m365"
+    name: str
+    type: str
+    credentials: Dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = True
+    sync_direction: Literal["two_way", "pull_only", "push_only"] = "two_way"
+    auto_sync_minutes: int = 15
+    last_error: Optional[str] = None
+    stats: Dict[str, int] = Field(
+        default_factory=lambda: {"pulled": 0, "pushed": 0, "conflicts": 0}
+    )

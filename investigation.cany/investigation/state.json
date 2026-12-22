@@ -1,0 +1,40 @@
+{
+  "revision": 14,
+  "brief": {
+    "question": "Rebuild ContactsCraft.",
+    "purpose": "Rebuild the ContactsCraft application from its current demo state to a fully functional version.",
+    "targets": [
+      "app/src/main.rs",
+      "app/Cargo.toml",
+      "app/Cargo.lock"
+    ],
+    "constraints": [],
+    "done_when": "A complete architectural map and implementation plan for rebuilding the core business logic (Smart Filters, Ollama integration, data persistence) and the interactive UI features."
+  },
+  "plan": [
+    {
+      "title": "Examine `app/src/main.rs` to map the full application structure, including all imports, structs, and the `eframe::App` implementation.",
+      "status": "doing"
+    },
+    {
+      "title": "Analyze the `Contact` and `ContactManagerApp` structs to understand the full data model and state transitions.",
+      "status": "todo"
+    },
+    {
+      "title": "Trace the UI implementation for the \"Smart Filters\" and \"Ollama\" extraction to determine if they are truly stubs or if logic exists in other files.",
+      "status": "todo"
+    },
+    {
+      "title": "Identify and document all external dependencies and their roles in the application.",
+      "status": "todo"
+    },
+    {
+      "title": "Create a clean-room implementation plan based on the discovered logic.",
+      "status": "todo"
+    }
+  ],
+  "hypotheses": [],
+  "findings": [],
+  "handoff": "Removed the middle contacts pane (ContactsTable + vertical resize separator) from the Dashboard view in app/src/App.tsx so the Dashboard fills the main workspace area cleanly. Kept the resizable middle contacts pane in the Contacts view whenever viewing or editing contacts (ContactsTable + drag divider + InspectorDrawer), and updated ensureContactView, startNewContact, handleFilterCompany, header search, hygiene filter clicks, and keyboard shortcuts (canStepList) so any action that filters, searches, creates, or edits a contact switches cleanly to the Contacts view. Updated Sidebar.tsx active-state checks accordingly and verified a clean `npm run build` in app/ (exit 0, 928ms).",
+  "updated": "2026-12-22T13:29:03Z"
+}

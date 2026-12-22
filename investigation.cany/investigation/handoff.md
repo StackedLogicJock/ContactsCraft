@@ -1,0 +1,3 @@
+# Handoff
+
+Removed the middle contacts pane (ContactsTable + vertical resize separator) from the Dashboard view in app/src/App.tsx so the Dashboard fills the main workspace area cleanly. Kept the resizable middle contacts pane in the Contacts view whenever viewing or editing contacts (ContactsTable + drag divider + InspectorDrawer), and updated ensureContactView, startNewContact, handleFilterCompany, header search, hygiene filter clicks, and keyboard shortcuts (canStepList) so any action that filters, searches, creates, or edits a contact switches cleanly to the Contacts view. Updated Sidebar.tsx active-state checks accordingly and verified a clean `npm run build` in app/ (exit 0, 928ms).
