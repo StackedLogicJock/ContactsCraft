@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  AlertCircle, Check, ChevronDown, ChevronRight, Copy, FileText, Loader2, RefreshCw, ShieldCheck,
+  AlertCircle, Check, Copy, Download, FileText, Loader2, RefreshCw, ShieldCheck,
 } from 'lucide-react';
 import { getSyncLogs } from '../api';
 import { AuditCategory, SyncLogEntry } from '../types';
@@ -38,16 +38,30 @@ const dateGroupLabel = (iso: string): string => {
   return dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 };
 
+const formatDiagnosticsText = (entries: SyncLogEntry[], filter: ActivityFilter): string => {
+  const header = [
+    `ContactsCraft Sync & Audit Diagnostics (${new Date().toISOString()})`,
+    `Filter: ${filter.toUpperCase()} | Entries: ${entries.length} | Tokens & Secrets Redacted`,
+    '---',
+  ];
+  const body = entries.map((e) => {
+    const base = `${e.timestamp} [${e.level}] [${inferCategory(e)}] [${e.provider}] (${e.action}) ${e.message}`;
+    const diffs = (e.field_changes ?? []).map(
+      (fc) => `    diff: ${fc.contact_name} · ${fc.field}: ${fc.old_value || '(empty)'} -> ${fc.new_value || '(empty)'}`,
+    );
+    return diffs.length ? [base, ...diffs].join('\n') : base;
+  });
+  return [...header, ...(body.length ? body : ['(no log entries)'])].join('\n');
+};
+
 export const SyncActivityLogPanel: React.FC<SyncActivityLogPanelProps> = ({
-  refreshKey = 0, standalone = false, onSelectContactById, onNotify,
+  refreshKey = 0, onSelectContactById, onNotify,
 }) => {
-  const [expanded, setExpanded] = useState(standalone);
   const [filter, setFilter] = useState<ActivityFilter>('all');
   const [logs, setLogs] = useState<SyncLogEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-  const isOpen = standalone || expanded;
 
   const fetchLogs = useCallback(async () => {
     setLoading(true);
@@ -63,8 +77,8 @@ export const SyncActivityLogPanel: React.FC<SyncActivityLogPanelProps> = ({
   }, []);
 
   useEffect(() => {
-    if (isOpen) void fetchLogs();
-  }, [isOpen, refreshKey, fetchLogs]);
+    void fetchLogs();
+  }, [refreshKey, fetchLogs]);
 
   const counts = useMemo(() => {
     const c = { all: logs.length, merge: 0, sync: 0, details: 0 };
@@ -103,20 +117,29 @@ export const SyncActivityLogPanel: React.FC<SyncActivityLogPanelProps> = ({
   }, [filteredLogs]);
 
   const handleCopyDiagnostics = async () => {
-    const header = [
-      `ContactsCraft Sync Diagnostics (${new Date().toISOString()})`,
-      `Filter: ${filter.toUpperCase()} | Entries: ${filteredLogs.length} | Tokens & Secrets Redacted`,
-      '---',
-    ];
-    const body = filteredLogs.map((e) => `${e.timestamp} [${e.level}] [${inferCategory(e)}] [${e.provider}] (${e.action}) ${e.message}`);
     try {
-      await navigator.clipboard.writeText([...header, ...(body.length ? body : ['(no log entries)'])].join('\n'));
+      await navigator.clipboard.writeText(formatDiagnosticsText(filteredLogs, filter));
       setCopied(true);
       onNotify('Copied sync diagnostics to clipboard');
       setTimeout(() => setCopied(false), 2000);
     } catch {
       onNotify('Clipboard access denied by browser');
     }
+  };
+
+  const handleExportDiagnostics = () => {
+    const text = formatDiagnosticsText(filteredLogs, filter);
+    const stamp = new Date().toISOString().slice(0, 10);
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `contactscraft-diagnostics-${stamp}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    onNotify(`Exported ${filteredLogs.length} diagnostics ${filteredLogs.length === 1 ? 'entry' : 'entries'}`);
   };
 
   const pills: Array<{ id: ActivityFilter; label: string; count: number }> = [
@@ -126,9 +149,49 @@ export const SyncActivityLogPanel: React.FC<SyncActivityLogPanelProps> = ({
     { id: 'details', label: 'Details', count: counts.details },
   ];
 
-  const feedBody = (
-    <div className={`${standalone ? 'p-5' : 'border-t border-slate-200 dark:border-slate-800 px-5 py-4'} space-y-3`}>
-      <div className="flex flex-wrap items-center justify-between gap-2">
+  return (
+    <div className="bg-white dark:bg-[#111827] rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-sm overflow-hidden">
+      <div className="px-5 py-3.5 border-b border-slate-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-8 h-8 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center shrink-0">
+            <FileText className="w-4 h-4" />
+          </div>
+          <div className="flex items-center gap-2 flex-wrap min-w-0">
+            <span className="text-sm font-bold text-slate-900 dark:text-slate-100">Recent Sync &amp; Audit Log</span>
+            <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30">
+              <ShieldCheck className="w-3 h-3" /> Secrets Redacted
+            </span>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void fetchLogs()}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700/80 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/70 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleCopyDiagnostics()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700/80 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+          >
+            {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+            {copied ? 'Copied' : 'Copy'}
+          </button>
+          <button
+            type="button"
+            onClick={handleExportDiagnostics}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Export Diagnostics
+          </button>
+        </div>
+      </div>
+
+      <div className="p-5 space-y-3">
         <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800">
           {pills.map((pill) => {
             const active = filter === pill.id;
@@ -149,101 +212,41 @@ export const SyncActivityLogPanel: React.FC<SyncActivityLogPanelProps> = ({
             );
           })}
         </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void fetchLogs()}
-            disabled={loading}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700/80 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/70 disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleCopyDiagnostics()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-          >
-            {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-            {copied ? 'Copied' : 'Copy Diagnostics'}
-          </button>
-        </div>
-      </div>
 
-      {loadError && (
-        <div className="text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-500/15 border border-rose-200 dark:border-rose-500/30 rounded-xl px-3 py-2 flex items-center gap-2">
-          <AlertCircle className="w-4 h-4 shrink-0" /><span>{loadError}</span>
-        </div>
-      )}
-
-      {loading && logs.length === 0 ? (
-        <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-          <Loader2 className="w-4 h-4 animate-spin" /> Loading audit log...
-        </div>
-      ) : groupedLogs.length === 0 ? (
-        <div className="py-10 text-center text-xs text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-900/40 rounded-xl border border-dashed border-slate-200 dark:border-slate-800">
-          No matching sync or contact activity recorded yet.
-        </div>
-      ) : (
-        <div className={`${standalone ? 'max-h-[calc(100vh-220px)]' : 'max-h-96'} overflow-y-auto custom-scrollbar space-y-3`}>
-          {groupedLogs.map((group) => (
-            <div key={group.label} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/40 overflow-hidden">
-              <div className="px-3.5 py-1.5 bg-slate-100/80 dark:bg-slate-900/80 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{group.label}</span>
-                <span className="text-[10px] font-medium text-slate-400 dark:text-slate-500 tabular-nums">
-                  {group.items.length} {group.items.length === 1 ? 'event' : 'events'}
-                </span>
-              </div>
-              <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                {group.items.map((entry, idx) => (
-                  <ActivityLogItem key={`${entry.timestamp}-${entry.action}-${idx}`} entry={entry} onSelectContactById={onSelectContactById} />
-                ))}
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-
-  if (standalone) {
-    return (
-      <div className="bg-white dark:bg-[#111827] rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-sm overflow-hidden">
-        {feedBody}
-      </div>
-    );
-  }
-
-  return (
-    <div className="bg-white dark:bg-[#111827] rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-sm overflow-hidden">
-      <button
-        type="button"
-        onClick={() => setExpanded((prev) => !prev)}
-        className="w-full flex items-center justify-between gap-3 px-5 py-4 text-left hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
-      >
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center shrink-0">
-            <FileText className="w-4 h-4" />
+        {loadError && (
+          <div className="text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-500/15 border border-rose-200 dark:border-rose-500/30 rounded-xl px-3 py-2 flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" /><span>{loadError}</span>
           </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-sm font-bold text-slate-900 dark:text-slate-100">Recent Sync &amp; Audit Log</span>
-              <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30">
-                <ShieldCheck className="w-3 h-3" /> Secrets Redacted
-              </span>
-            </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Expandable sync pulls/pushes, duplicate merges, photo updates, and contact field diffs.
-            </p>
+        )}
+
+        {loading && logs.length === 0 ? (
+          <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <Loader2 className="w-4 h-4 animate-spin" /> Loading audit log...
           </div>
-        </div>
-        <div className="flex items-center gap-2 shrink-0 text-slate-500 dark:text-slate-400">
-          {expanded && logs.length > 0 && (
-            <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">{logs.length}</span>
-          )}
-          {expanded ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
-        </div>
-      </button>
-      {expanded && feedBody}
+        ) : groupedLogs.length === 0 ? (
+          <div className="py-10 text-center text-xs text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-900/40 rounded-xl border border-dashed border-slate-200 dark:border-slate-800">
+            No matching sync or contact activity recorded yet.
+          </div>
+        ) : (
+          <div className="max-h-[calc(100vh-260px)] overflow-y-auto custom-scrollbar space-y-3">
+            {groupedLogs.map((group) => (
+              <div key={group.label} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/40 overflow-hidden">
+                <div className="px-3.5 py-1.5 bg-slate-100/80 dark:bg-slate-900/80 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{group.label}</span>
+                  <span className="text-[10px] font-medium text-slate-400 dark:text-slate-500 tabular-nums">
+                    {group.items.length} {group.items.length === 1 ? 'event' : 'events'}
+                  </span>
+                </div>
+                <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                  {group.items.map((entry, idx) => (
+                    <ActivityLogItem key={`${entry.timestamp}-${entry.action}-${idx}`} entry={entry} onSelectContactById={onSelectContactById} />
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 };

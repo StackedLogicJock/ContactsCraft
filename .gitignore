@@ -23,3 +23,13 @@ bridge/token.json
 # OS & Editor Artifacts
 .DS_Store
 capture/
+
+# Craft Anything Workspace Metadata
+craft.json
+feed.json
+transcript.json
+usage.json
+build-activity.log
+inbox/
+investigation.cany/
+attachments/

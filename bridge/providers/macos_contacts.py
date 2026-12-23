@@ -1,6 +1,7 @@
 import asyncio
 import sys
 import threading
+import time
 import uuid
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -90,6 +91,58 @@ class MacOSContactSaveError(RuntimeError):
         super().__init__(message)
         self.contact_id = contact_id
         self.contact_name = contact_name
+
+
+def _resolve_macos_remote_id(
+    contact: CanonicalContact, link: Optional[ProviderLink] = None
+) -> Optional[str]:
+    """Resolve the native macOS CNContact identifier, never falling back to canonical UUID."""
+    candidates: List[Optional[str]] = []
+    if link is not None and link.provider == "macos" and link.remote_id:
+        candidates.append(link.remote_id)
+    macos_link = contact.links.get("macos")
+    if macos_link is not None and macos_link.remote_id:
+        candidates.append(macos_link.remote_id)
+    if contact.source_accounts.get("macos"):
+        candidates.append(contact.source_accounts.get("macos"))
+
+    canonical_id_low = str(contact.id).strip().lower()
+    for raw in candidates:
+        cleaned = str(raw or "").strip()
+        if not cleaned:
+            continue
+        # Never pass the canonical hub UUID as a CNContact identifier.
+        if cleaned.lower() == canonical_id_low:
+            continue
+        return cleaned
+    return None
+
+
+def _is_skippable_macos_save_error(err: Any) -> Optional[str]:
+    """Return a skip reason if a CNContactStore error is read-only/mirrored/missing."""
+    if err is None:
+        return None
+    domain = ""
+    code: Optional[int] = None
+    try:
+        if hasattr(err, "domain"):
+            domain = str(err.domain() or "")
+        if hasattr(err, "code"):
+            code = int(err.code())
+    except Exception:
+        pass
+
+    text = str(err or "")
+    low = text.lower()
+    if (domain == "CNErrorDomain" and code == 206) or "code=206" in low or "record is read-only" in low:
+        return "read_only_record"
+    if (domain == "CNErrorDomain" and code == 205) or "code=205" in low or "container is read-only" in low:
+        return "read_only_container"
+    if (domain == "NSCocoaErrorDomain" and code == 134092) or "code=134092" in low or "134092" in low:
+        return "mirrored_or_faulting_container"
+    if (domain == "CNErrorDomain" and code == 200) or "code=200" in low or "record does not exist" in low:
+        return "record_not_found"
+    return None
 
 
 def _clean_label(raw: Optional[str], default: str = "Other") -> str:
@@ -235,6 +288,9 @@ class MacOSContactsProvider(BaseSyncAdapter):
 
     def __init__(self) -> None:
         self._store: Any = Contacts.CNContactStore.alloc().init() if Contacts is not None else None
+        self._writable_ids_cache_key: Optional[Tuple[Tuple[str, ...], str]] = None
+        self._writable_ids_cache_ts: float = 0.0
+        self._writable_ids_cache: Optional[Set[str]] = None
 
     @staticmethod
     def is_available() -> bool:
@@ -280,13 +336,19 @@ class MacOSContactsProvider(BaseSyncAdapter):
             return (True, "Authorized") if holder["granted"] else (False, holder["error"] or "macOS Contacts access not granted.")
         return False, "Contacts access denied. Enable access in System Settings -> Privacy & Security -> Contacts."
 
-    def _is_writable_container(self, container: Any) -> bool:
+    def _is_writable_container(
+        self,
+        container: Any,
+        skip_providers: Optional[Set[str]] = None,
+        default_container_id: Optional[str] = None,
+    ) -> bool:
         if container is None:
             return False
         cid = str(container.identifier() or "").strip()
         if not cid:
             return False
-        name_low = str(container.name() or "").strip().lower()
+        raw_name = str(container.name() or "").strip()
+        name_low = raw_name.lower()
         if any(marker in name_low for marker in _READONLY_CONTAINER_MARKERS):
             return False
         try:
@@ -295,6 +357,15 @@ class MacOSContactsProvider(BaseSyncAdapter):
             ctype = 0
         if ctype == getattr(Contacts, "CNContainerTypeUnassigned", 0):
             return False
+        # Exchange containers in macOS Contacts are commonly read-only/delegate-managed.
+        if ctype == getattr(Contacts, "CNContainerTypeExchange", 2):
+            return False
+        if skip_providers:
+            ctype_name = _container_type_name(ctype)
+            is_default = bool(default_container_id and cid == default_container_id)
+            hint = _infer_provider_hint(raw_name, ctype_name, is_default=is_default)
+            if hint and hint in skip_providers:
+                return False
         try:
             if hasattr(container, "isEnabled") and not bool(container.isEnabled()):
                 return False
@@ -307,18 +378,123 @@ class MacOSContactsProvider(BaseSyncAdapter):
             pass
         return True
 
-    def _resolve_writable_container_id(self, preferred_id: Optional[str] = None) -> str:
-        containers, err = self._store.containersMatchingPredicate_error_(None, None)
-        if err is not None:
-            raise RuntimeError(f"Failed to enumerate macOS Contacts containers: {err}")
-        writable = [c for c in (containers or []) if self._is_writable_container(c)]
-        by_id = {str(c.identifier()): c for c in writable}
-        if preferred_id and str(preferred_id).strip() in by_id:
-            return str(preferred_id).strip()
+    def _is_writable_native_container(
+        self,
+        container: Any,
+        default_container_id: Optional[str] = None,
+        skip_providers: Optional[Set[str]] = None,
+        preferred_container_id: Optional[str] = None,
+    ) -> bool:
+        if not self._is_writable_container(
+            container,
+            skip_providers=skip_providers,
+            default_container_id=default_container_id,
+        ):
+            return False
+        cid = str(container.identifier() or "").strip()
+        raw_name = str(container.name() or "").strip()
+        try:
+            ctype = int(container.type())
+        except Exception:
+            ctype = 0
+        ctype_name = _container_type_name(ctype)
+        is_default = bool(default_container_id and cid == default_container_id)
+        hint = _infer_provider_hint(raw_name, ctype_name, is_default=is_default)
+        # Always exclude Google and Exchange containers from native write enumeration
+        # to prevent CoreData NSCocoaErrorDomain Code=134092 faults on mirrored stores.
+        if hint in ("google", "m365"):
+            return False
+        if is_default or (preferred_container_id and cid == str(preferred_container_id).strip()):
+            return True
+        return hint in ("icloud", "local")
+
+    def _enumerate_writable_contact_ids(
+        self,
+        skip_providers: Optional[Set[str]] = None,
+        preferred_container_id: Optional[str] = None,
+        ttl_seconds: float = 30.0,
+    ) -> Optional[Set[str]]:
+        """Enumerate contact identifiers inside writable native containers only."""
+        if self._store is None or Contacts is None:
+            return None
+        ok, _ = self.ensure_access(request_if_needed=False)
+        if not ok:
+            return None
+        cache_key = (
+            tuple(sorted(str(p).strip().lower() for p in (skip_providers or set()) if str(p).strip())),
+            str(preferred_container_id or "").strip(),
+        )
+        now = time.monotonic()
+        if (
+            self._writable_ids_cache is not None
+            and self._writable_ids_cache_key == cache_key
+            and (now - self._writable_ids_cache_ts) < ttl_seconds
+        ):
+            return self._writable_ids_cache
+        id_key = getattr(Contacts, "CNContactIdentifierKey", None)
+        if id_key is None:
+            return None
+        try:
+            containers, err = self._store.containersMatchingPredicate_error_(None, None)
+        except Exception:
+            return None
+        if err is not None or containers is None:
+            return None
         try:
             default_id = str(self._store.defaultContainerIdentifier() or "").strip()
         except Exception:
             default_id = ""
+        writable_ids: Set[str] = set()
+        for c in containers:
+            if not self._is_writable_native_container(
+                c,
+                default_container_id=default_id,
+                skip_providers=skip_providers,
+                preferred_container_id=preferred_container_id,
+            ):
+                continue
+            cid = str(c.identifier() or "").strip()
+            if not cid:
+                continue
+            try:
+                pred = Contacts.CNContact.predicateForContactsInContainerWithIdentifier_(cid)
+                items, fetch_err = self._store.unifiedContactsMatchingPredicate_keysToFetch_error_(
+                    pred, [id_key], None
+                )
+                if fetch_err is None and items is not None:
+                    for item in items:
+                        ident = str(item.identifier() or "").strip()
+                        if ident:
+                            writable_ids.add(ident)
+            except Exception:
+                continue
+        self._writable_ids_cache_key = cache_key
+        self._writable_ids_cache_ts = now
+        self._writable_ids_cache = writable_ids
+        return writable_ids
+
+    def _resolve_writable_container_id(
+        self,
+        preferred_id: Optional[str] = None,
+        skip_providers: Optional[Set[str]] = None,
+    ) -> str:
+        containers, err = self._store.containersMatchingPredicate_error_(None, None)
+        if err is not None:
+            raise RuntimeError(f"Failed to enumerate macOS Contacts containers: {err}")
+        try:
+            default_id = str(self._store.defaultContainerIdentifier() or "").strip()
+        except Exception:
+            default_id = ""
+        writable = [
+            c
+            for c in (containers or [])
+            if self._is_writable_container(
+                c, skip_providers=skip_providers, default_container_id=default_id
+            )
+        ]
+        by_id = {str(c.identifier()): c for c in writable}
+        if preferred_id and str(preferred_id).strip() in by_id:
+            return str(preferred_id).strip()
         if default_id and default_id in by_id:
             return default_id
         if writable:
@@ -334,15 +510,59 @@ class MacOSContactsProvider(BaseSyncAdapter):
             "No writable macOS Contacts container found (default and all containers are read-only or unavailable)."
         )
 
-    def _contact_in_writable_container(self, identifier: str) -> Optional[bool]:
+    def _inspect_contact_writability(
+        self,
+        identifier: str,
+        skip_providers: Optional[Set[str]] = None,
+    ) -> Tuple[Optional[bool], Optional[str]]:
+        """Check whether a contact belongs to a writable, non-mirrored macOS container."""
         try:
             pred = Contacts.CNContainer.predicateForContainerOfContactWithIdentifier_(identifier)
             containers, err = self._store.containersMatchingPredicate_error_(pred, None)
             if err is not None or not containers:
-                return None
-            return any(self._is_writable_container(c) for c in containers)
+                return None, None
+            try:
+                default_id = str(self._store.defaultContainerIdentifier() or "").strip()
+            except Exception:
+                default_id = ""
+
+            writable_count = 0
+            non_writable_reasons: List[str] = []
+            for c in containers:
+                if self._is_writable_container(
+                    c, skip_providers=skip_providers, default_container_id=default_id
+                ):
+                    writable_count += 1
+                    continue
+                cname = str(c.name() or "Unknown").strip()
+                try:
+                    ctype = int(c.type())
+                except Exception:
+                    ctype = 0
+                ctype_name = _container_type_name(ctype)
+                hint = _infer_provider_hint(
+                    cname, ctype_name, is_default=bool(default_id and str(c.identifier() or "") == default_id)
+                )
+                if skip_providers and hint and hint in skip_providers:
+                    non_writable_reasons.append(f"mirrored_{hint}_container")
+                elif ctype == getattr(Contacts, "CNContainerTypeExchange", 2):
+                    non_writable_reasons.append("exchange_readonly_container")
+                else:
+                    non_writable_reasons.append(f"readonly_container({cname})")
+
+            if writable_count == 0:
+                return False, non_writable_reasons[0] if non_writable_reasons else "readonly_container"
+            return True, None
         except Exception:
-            return None
+            return None, None
+
+    def _contact_in_writable_container(
+        self,
+        identifier: str,
+        skip_providers: Optional[Set[str]] = None,
+    ) -> Optional[bool]:
+        writable, _ = self._inspect_contact_writability(identifier, skip_providers=skip_providers)
+        return writable
 
     def _fetch_contact_for_mutation(self, identifier: str) -> Optional[Any]:
         clean_id = str(identifier or "").strip()
@@ -621,6 +841,9 @@ class MacOSContactsProvider(BaseSyncAdapter):
         contact: CanonicalContact,
         link: Optional[ProviderLink] = None,
         container_id: Optional[str] = None,
+        allow_create: bool = False,
+        skip_providers: Optional[Set[str]] = None,
+        writable_contact_ids: Optional[Set[str]] = None,
     ) -> PushResult:
         ok, msg = self.ensure_access(request_if_needed=True)
         if not ok or self._store is None:
@@ -628,25 +851,124 @@ class MacOSContactsProvider(BaseSyncAdapter):
 
         contact_id = str(contact.id)
         contact_name = f"{contact.first_name or ''} {contact.last_name or ''}".strip() or "Unnamed Contact"
+        remote_id = _resolve_macos_remote_id(contact, link)
         mutable, is_update = None, False
 
-        if link and link.remote_id:
-            existing = self._fetch_contact_for_mutation(link.remote_id)
+        if not remote_id:
+            if not allow_create:
+                log_event(
+                    "INFO",
+                    "macos",
+                    "push",
+                    f"Skipping macOS push for '{contact_name}' (id={contact_id}): no native macOS source link and not queued for creation.",
+                    details={"contact_id": contact_id, "reason": "no_macos_link"},
+                )
+                return PushResult(
+                    remote_id="",
+                    etag=None,
+                    conflict=False,
+                    skipped=True,
+                    skip_reason="no_macos_link",
+                )
+        else:
+            effective_writable_ids = (
+                writable_contact_ids
+                if writable_contact_ids is not None
+                else self._enumerate_writable_contact_ids(
+                    skip_providers=skip_providers,
+                    preferred_container_id=container_id,
+                )
+            )
+            if effective_writable_ids is not None and remote_id not in effective_writable_ids:
+                log_event(
+                    "INFO",
+                    "macos",
+                    "push",
+                    f"Skipping macOS push for '{contact_name}' (remote_id={remote_id}): not in writable native container.",
+                    details={
+                        "contact_id": contact_id,
+                        "remote_id": remote_id,
+                        "reason": "non_writable_container",
+                    },
+                )
+                return PushResult(
+                    remote_id=remote_id,
+                    etag=link.etag if link else None,
+                    conflict=False,
+                    skipped=True,
+                    skip_reason="non_writable_container",
+                )
+            writable, ro_reason = self._inspect_contact_writability(
+                remote_id, skip_providers=skip_providers
+            )
+            if writable is False:
+                log_event(
+                    "INFO",
+                    "macos",
+                    "push",
+                    f"Skipping macOS push for '{contact_name}' (remote_id={remote_id}): {ro_reason}.",
+                    details={
+                        "contact_id": contact_id,
+                        "remote_id": remote_id,
+                        "reason": ro_reason or "readonly_container",
+                    },
+                )
+                return PushResult(
+                    remote_id=remote_id,
+                    etag=link.etag if link else None,
+                    conflict=False,
+                    skipped=True,
+                    skip_reason=ro_reason or "readonly_container",
+                )
+
+            existing = self._fetch_contact_for_mutation(remote_id)
             if existing is not None:
-                if self._contact_in_writable_container(link.remote_id) is False:
+                is_unified_flag = False
+                try:
+                    raw_unified = getattr(existing, "isUnified", None)
+                    if callable(raw_unified):
+                        is_unified_flag = bool(raw_unified())
+                    elif isinstance(raw_unified, bool):
+                        is_unified_flag = raw_unified
+                except Exception:
+                    is_unified_flag = False
+                if is_unified_flag and writable is None:
                     log_event(
-                        "WARN",
+                        "INFO",
                         "macos",
                         "push",
-                        f"Contact '{contact_name}' (id={contact_id}, remote_id={link.remote_id}) resides in a read-only container; creating writable copy.",
-                        details={"contact_id": contact_id, "remote_id": link.remote_id},
+                        f"Skipping unified macOS contact '{contact_name}' (remote_id={remote_id}) with indeterminate container writability.",
+                        details={"contact_id": contact_id, "remote_id": remote_id, "reason": "unified_readonly"},
                     )
-                else:
-                    mutable, is_update = existing.mutableCopy(), True
+                    return PushResult(
+                        remote_id=remote_id,
+                        etag=link.etag if link else None,
+                        conflict=False,
+                        skipped=True,
+                        skip_reason="unified_readonly",
+                    )
+                mutable, is_update = existing.mutableCopy(), True
+            elif not allow_create:
+                log_event(
+                    "INFO",
+                    "macos",
+                    "push",
+                    f"Skipping macOS push for '{contact_name}' (remote_id={remote_id}): native macOS record not found.",
+                    details={"contact_id": contact_id, "remote_id": remote_id, "reason": "not_found_in_macos"},
+                )
+                return PushResult(
+                    remote_id=remote_id,
+                    etag=link.etag if link else None,
+                    conflict=False,
+                    skipped=True,
+                    skip_reason="not_found_in_macos",
+                )
 
         target_container_id: Optional[str] = None
         if mutable is None:
-            target_container_id = self._resolve_writable_container_id(preferred_id=container_id)
+            target_container_id = self._resolve_writable_container_id(
+                preferred_id=container_id, skip_providers=skip_providers
+            )
             mutable = Contacts.CNMutableContact.alloc().init()
 
         self._populate_mutable_contact(mutable, contact)
@@ -669,6 +991,27 @@ class MacOSContactsProvider(BaseSyncAdapter):
         try:
             saved, err = self._store.executeSaveRequest_error_(req, None)
         except Exception as exc:
+            skip_reason = _is_skippable_macos_save_error(exc)
+            if skip_reason:
+                log_event(
+                    "INFO",
+                    "macos",
+                    "push",
+                    f"Skipping macOS Contacts {action} for '{contact_name}' (remote_id={remote_id or 'new'}): {skip_reason} ({exc})",
+                    details={
+                        "contact_id": contact_id,
+                        "remote_id": remote_id,
+                        "action": action,
+                        "reason": skip_reason,
+                    },
+                )
+                return PushResult(
+                    remote_id=remote_id or "",
+                    etag=link.etag if link else None,
+                    conflict=False,
+                    skipped=True,
+                    skip_reason=skip_reason,
+                )
             err_msg = f"macOS Contacts {action} exception for '{contact_name}' (id={contact_id}): {exc}"
             log_event(
                 "ERROR",
@@ -680,6 +1023,28 @@ class MacOSContactsProvider(BaseSyncAdapter):
             raise MacOSContactSaveError(err_msg, contact_id=contact_id, contact_name=contact_name) from exc
 
         if not saved or err is not None:
+            skip_reason = _is_skippable_macos_save_error(err)
+            if skip_reason:
+                log_event(
+                    "INFO",
+                    "macos",
+                    "push",
+                    f"Skipping macOS Contacts {action} for '{contact_name}' (remote_id={remote_id or 'new'}): {skip_reason} ({err})",
+                    details={
+                        "contact_id": contact_id,
+                        "remote_id": remote_id,
+                        "action": action,
+                        "reason": skip_reason,
+                        "error": str(err),
+                    },
+                )
+                return PushResult(
+                    remote_id=remote_id or "",
+                    etag=link.etag if link else None,
+                    conflict=False,
+                    skipped=True,
+                    skip_reason=skip_reason,
+                )
             err_msg = f"macOS Contacts {action} failed for '{contact_name}' (id={contact_id}): {err}"
             log_event(
                 "ERROR",
@@ -695,8 +1060,11 @@ class MacOSContactsProvider(BaseSyncAdapter):
             )
             raise MacOSContactSaveError(err_msg, contact_id=contact_id, contact_name=contact_name)
 
+        saved_remote_id = str(mutable.identifier())
+        if self._writable_ids_cache is not None and saved_remote_id:
+            self._writable_ids_cache.add(saved_remote_id)
         return PushResult(
-            remote_id=str(mutable.identifier()),
+            remote_id=saved_remote_id,
             etag=None,
             conflict=False,
             synced_avatar_hash=synced_avatar_hash,
@@ -910,6 +1278,7 @@ class MacOSContactsProvider(BaseSyncAdapter):
         return bool(saved)
 
     async def pull(self, credentials: Dict[str, Any], sync_token: Optional[str] = None) -> PullResult:
+        self._writable_ids_cache = None
         raw_skip = credentials.get("skip_providers") if isinstance(credentials, dict) else None
         skip_providers: Set[str] = set()
         if isinstance(raw_skip, (list, set, tuple)):
@@ -919,7 +1288,25 @@ class MacOSContactsProvider(BaseSyncAdapter):
 
     async def push(self, credentials: Dict[str, Any], contact: CanonicalContact, link: Optional[ProviderLink] = None) -> PushResult:
         container_id = credentials.get("container_id") if isinstance(credentials, dict) else None
-        return await asyncio.to_thread(self.save_contact_sync, contact, link, container_id)
+        allow_create = bool(credentials.get("_allow_create", False)) if isinstance(credentials, dict) else False
+        raw_skip = credentials.get("skip_providers") if isinstance(credentials, dict) else None
+        skip_providers: Set[str] = set()
+        if isinstance(raw_skip, (list, set, tuple)):
+            skip_providers = {str(p).strip().lower() for p in raw_skip if str(p).strip()}
+        writable_ids = await asyncio.to_thread(
+            self._enumerate_writable_contact_ids,
+            skip_providers,
+            container_id,
+        )
+        return await asyncio.to_thread(
+            self.save_contact_sync,
+            contact,
+            link,
+            container_id,
+            allow_create,
+            skip_providers,
+            writable_ids,
+        )
 
     async def delete(self, credentials: Dict[str, Any], link: ProviderLink) -> bool:
         return await asyncio.to_thread(self.delete_contact_sync, link.remote_id)

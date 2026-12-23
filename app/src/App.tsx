@@ -675,8 +675,8 @@ const App: React.FC = () => {
                 onOpenBridgeSettings={() => setShowBridgeModal(true)}
                 onImportFile={handleImportFile}
                 onOpenLinkedInImport={() => setShowLinkedInImport(true)}
+                onOpenActivity={() => setActiveView('activity')}
                 onRefreshAll={async () => { await loadAll(); }}
-                onSelectContactById={handleSelectContactById}
                 onNotify={notify}
               />
             ) : activeView === 'activity' ? (

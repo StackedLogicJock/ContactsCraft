@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
-  AlertCircle, CheckCircle2, CircleSlash, ExternalLink, Info,
+  AlertCircle, ArrowRight, CheckCircle2, CircleSlash, ExternalLink, Info,
   Loader2, Pause, Play, Plus, RefreshCw, Sparkles, Unplug, Upload,
 } from 'lucide-react';
 import { connectAccount, disconnectAccount, oauthConnectAccount, triggerSync } from '../api';
@@ -12,7 +12,7 @@ import {
   isNonEmptyBridgedContainer,
   ProviderIcon,
 } from './ProviderIcon';
-import { SyncActivityLogPanel } from './SyncActivityLogPanel';
+import { needsReconnect } from './ReconnectBanner';
 
 interface SyncSourcesViewProps {
   mode: BridgeMode;
@@ -22,8 +22,8 @@ interface SyncSourcesViewProps {
   onOpenBridgeSettings: () => void;
   onImportFile: (file: File) => Promise<void>;
   onOpenLinkedInImport: () => void;
+  onOpenActivity?: () => void;
   onRefreshAll: () => Promise<void>;
-  onSelectContactById?: (contactId: string) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -40,11 +40,10 @@ const asProvider = (val: string): ProviderId =>
   val === 'macos' || val === 'google' || val === 'icloud' || val === 'm365' ? val : 'macos';
 
 export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
-  mode, accounts, contacts, onOpenAddSource, onOpenBridgeSettings, onImportFile, onOpenLinkedInImport, onRefreshAll, onSelectContactById, onNotify,
+  mode, accounts, contacts, onOpenAddSource, onOpenBridgeSettings, onImportFile, onOpenLinkedInImport, onOpenActivity, onRefreshAll, onNotify,
 }) => {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [syncingAll, setSyncingAll] = useState(false);
-  const [logRefreshKey, setLogRefreshKey] = useState(0);
   const onMac = useMemo(() => isMacOSPlatform(), []);
 
   const countForProvider = (provider: ProviderId) => {
@@ -78,7 +77,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
       onNotify('Connected & synced macOS Contacts (iCloud / Exchange / Google)');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to connect macOS Contacts');
-    } finally { setBusyId(null); setLogRefreshKey((k) => k + 1); }
+    } finally { setBusyId(null); }
   };
 
   const handleBrowserOAuth = async (provider: 'google' | 'm365') => {
@@ -91,7 +90,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
       const msg = err instanceof Error ? err.message : 'Browser sign-in failed';
       onNotify(msg);
       if (/client_id|client id|credentials\.json/i.test(msg)) onOpenAddSource(provider);
-    } finally { setBusyId(null); setLogRefreshKey((k) => k + 1); }
+    } finally { setBusyId(null); }
   };
 
   const handleReconnect = async (acc: AccountConfig) => {
@@ -110,7 +109,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
       const msg = err instanceof Error ? err.message : 'Reconnect failed';
       onNotify(msg);
       if (/client_id|client id|credentials\.json|offline|bridge/i.test(msg)) onOpenAddSource(p);
-    } finally { setBusyId(null); setLogRefreshKey((k) => k + 1); }
+    } finally { setBusyId(null); }
   };
 
   const handleSyncSingle = async (acc: AccountConfig) => {
@@ -119,7 +118,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
       await triggerSync();
       await onRefreshAll();
       onNotify(`Synced ${PROVIDERS[asProvider(acc.type)].shortLabel}`);
-    } finally { setBusyId(null); setLogRefreshKey((k) => k + 1); }
+    } finally { setBusyId(null); }
   };
 
   const handleDisconnect = async (acc: AccountConfig) => {
@@ -140,7 +139,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
       onNotify('Synced all active sources');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Sync failed');
-    } finally { setSyncingAll(false); setLogRefreshKey((k) => k + 1); }
+    } finally { setSyncingAll(false); }
   };
 
   const sortedAccounts = [...accounts].sort((a, b) => (a.type === 'macos' ? -1 : b.type === 'macos' ? 1 : 0));
@@ -263,6 +262,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                   || Boolean(acc.last_error)
                   || acc.credentials_present === false
                   || acc.credentials_expired === true;
+                const showReconnect = needsReconnect(acc);
                 const errMessage =
                   acc.last_error
                   || (acc.credentials_present === false
@@ -270,9 +270,8 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                     : acc.credentials_expired === true
                       ? 'Session expired — reconnect to resume sync.'
                       : hasErr
-                        ? 'Connection requires re-authentication.'
+                        ? (showReconnect ? 'Connection requires re-authentication.' : 'Last sync encountered an error.')
                         : null);
-                const isCloud = p === 'google' || p === 'm365' || p === 'icloud';
                 const contactCount = countForProvider(p);
                 return (
                   <div
@@ -342,7 +341,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        {hasErr && isCloud && (
+                        {showReconnect && (
                           <button
                             type="button"
                             onClick={() => handleReconnect(acc)}
@@ -579,7 +578,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
           </section>
         )}
 
-        {/* Section 4: Import from files (CSV & vCard + LinkedIn CSV) */}
+        {/* Section 4: Import from files */}
         <section className="space-y-3">
           <div className="flex items-center gap-2">
             <span className="w-2 h-2 rounded-full bg-blue-500" />
@@ -588,56 +587,82 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
             </h2>
           </div>
 
-          <div className="bg-white dark:bg-[#111827] rounded-2xl border border-slate-200/90 dark:border-slate-800 p-5 shadow-sm flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-start gap-3.5 min-w-0 flex-1">
-              <div className="w-10 h-10 rounded-xl border border-blue-200 dark:border-blue-500/30 bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
-                <Upload className="w-5 h-5" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-sm font-bold text-slate-900 dark:text-slate-50">
-                  CSV &amp; vCard
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="bg-white dark:bg-[#111827] rounded-2xl border border-slate-200/90 dark:border-slate-800 p-5 shadow-sm flex flex-col justify-between gap-4">
+              <div className="flex items-start gap-3.5 min-w-0">
+                <div className="w-10 h-10 rounded-xl border border-blue-200 dark:border-blue-500/30 bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+                  <Upload className="w-5 h-5" />
                 </div>
-                <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5 leading-relaxed">
-                  Import contacts locally from standard <span className="font-mono">.csv</span> / <span className="font-mono">.vcf</span> files or a LinkedIn <span className="font-mono">Connections.csv</span> export with automatic deduplication.
-                </p>
+                <div className="min-w-0">
+                  <div className="text-sm font-bold text-slate-900 dark:text-slate-50">
+                    CSV &amp; vCard
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 leading-relaxed">
+                    Import contacts locally from standard <span className="font-mono">.vcf</span> or <span className="font-mono">.csv</span> files with automatic duplicate detection.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end">
+                <label className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer shadow-sm transition-colors">
+                  <Upload className="w-3.5 h-3.5" />
+                  Import .vcf / .csv
+                  <input
+                    type="file"
+                    accept=".vcf,.vcard,.csv,text/vcard,text/csv"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      await onImportFile(file);
+                    }}
+                  />
+                </label>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <label className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer shadow-sm transition-colors">
-                <Upload className="w-3.5 h-3.5" />
-                Import .vcf / .csv
-                <input
-                  type="file"
-                  accept=".vcf,.vcard,.csv,text/vcard,text/csv"
-                  className="hidden"
-                  onChange={async (e) => {
-                    const file = e.target.files?.[0];
-                    e.target.value = '';
-                    if (!file) return;
-                    await onImportFile(file);
-                    setLogRefreshKey((k) => k + 1);
-                  }}
-                />
-              </label>
+            <div className="bg-white dark:bg-[#111827] rounded-2xl border border-slate-200/90 dark:border-slate-800 p-5 shadow-sm flex flex-col justify-between gap-4">
+              <div className="flex items-start gap-3.5 min-w-0">
+                <div className="w-10 h-10 rounded-xl border border-[#0A66C2]/25 dark:border-sky-500/30 bg-[#0A66C2]/10 dark:bg-[#0A66C2]/20 text-[#0A66C2] dark:text-sky-300 flex items-center justify-center shrink-0">
+                  <LinkedInBadgeIcon className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-sm font-bold text-slate-900 dark:text-slate-50">
+                    LinkedIn Connections
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 leading-relaxed">
+                    Import your LinkedIn network safely via official <span className="font-mono">Connections.csv</span> export with automatic deduplication.
+                  </p>
+                </div>
+              </div>
 
-              <button
-                type="button"
-                onClick={onOpenLinkedInImport}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border border-[#0A66C2]/30 dark:border-sky-500/35 bg-[#0A66C2]/10 dark:bg-[#0A66C2]/20 text-[#0A66C2] dark:text-sky-300 hover:bg-[#0A66C2]/15 dark:hover:bg-[#0A66C2]/30 shadow-sm transition-colors"
-              >
-                <LinkedInBadgeIcon className="w-3.5 h-3.5" />
-                Import LinkedIn CSV
-              </button>
+              <div className="flex items-center justify-end">
+                <button
+                  type="button"
+                  onClick={onOpenLinkedInImport}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border border-[#0A66C2]/30 dark:border-sky-500/35 bg-[#0A66C2]/10 dark:bg-[#0A66C2]/20 text-[#0A66C2] dark:text-sky-300 hover:bg-[#0A66C2]/15 dark:hover:bg-[#0A66C2]/30 shadow-sm transition-colors"
+                >
+                  <LinkedInBadgeIcon className="w-3.5 h-3.5" />
+                  Import LinkedIn CSV
+                </button>
+              </div>
             </div>
           </div>
         </section>
 
-        <SyncActivityLogPanel
-          refreshKey={logRefreshKey}
-          onSelectContactById={onSelectContactById}
-          onNotify={onNotify}
-        />
+        {onOpenActivity && (
+          <div className="pt-1 flex justify-end">
+            <button
+              type="button"
+              onClick={onOpenActivity}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+            >
+              View sync &amp; audit log in Activity
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

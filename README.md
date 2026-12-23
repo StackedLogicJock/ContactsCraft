@@ -13,15 +13,15 @@
 
 ## Feature Overview
 
-- **Multi-Provider Local-First Sync** — Connect **Apple macOS Contacts** (native local containers for On My Mac, iCloud, Exchange, and Google), **Apple iCloud (CardDAV)** (`contacts.icloud.com`), **Google Contacts** (`people.googleapis.com`), and **Microsoft 365 / Outlook.com** (`graph.microsoft.com`) with per-source **Two-Way**, **One-Way Pull**, or **One-Way Push** sync directions. Mirrored macOS containers are automatically deduplicated alongside direct cloud connections.
-- **Unified Groups & Lists** — Manage a single, clean **Groups & Lists** hierarchy synced across connected providers (Apple/macOS Lists, Google Contact Labels, and Microsoft Categories) without pipelines, deal stages, or CRM clutter.
-- **Dense Workspace & Source Filtering** — Browse contacts in a sortable multi-column table or visual card layout with per-source filtering, inline column filters, A–Z jump scrubber, resizable detail inspector, Quick Parse drawer for raw signatures, `Cmd+K` / `Ctrl+K` command palette, and Light / Dark / Auto themes.
+- **Multi-Provider Local-First Sync** — Connect **Apple macOS Contacts** (native local containers for On My Mac and iCloud, with automatic read-only/mirrored container filtering), **Apple iCloud (CardDAV)** (`contacts.icloud.com`), **Google Contacts** (`people.googleapis.com`), and **Microsoft 365 / Outlook.com** (`graph.microsoft.com`) with per-source **Two-Way**, **One-Way Pull**, or **One-Way Push** sync directions, dirty-provider push tracking, and per-contact error isolation.
+- **Unified Groups & Lists** — Manage a single, clean **Groups & Lists** hierarchy synced across connected providers (Apple/macOS Lists, Google Labels, and Microsoft Categories) with zero CRM bloat.
+- **Dense Workspace with Column-Header & Sidebar Source Filters** — Browse contacts in a sortable multi-column table or visual card layout with sidebar source filters, column-header source and field filters, A–Z jump scrubber, resizable detail inspector, Quick Parse drawer for raw signatures, `Cmd+K` / `Ctrl+K` command palette, and Light / Dark / Auto themes.
 - **Duplicate Detection & Side-by-Side Merge** — Automatic E.164 phone normalization and Jaro-Winkler fuzzy matching surface duplicate clusters for side-by-side field inspection, non-destructive merging, and ignored-pair tracking.
-- **Top Reconnect Alert Banner** — Surfaces expired or disconnected provider sessions directly at the top of the workspace with one-click browser re-authentication.
+- **Auth-Only Top Reconnect Banner** — Surfaces expired, missing, or disconnected provider credentials directly at the top of the workspace (ignoring transient per-contact sync errors) with one-click browser re-authentication.
 - **Expandable Activity & Sync Diff Timeline** — Track pulls, pushes, merges, field edits, and backups in an expandable audit log showing field-level before/after diffs and quick links to affected contacts.
-- **Guided LinkedIn `Connections.csv` Import & File Export** — Step-by-step importer for LinkedIn `Connections.csv` exports alongside standard `.csv` and `.vcf` import/export with automatic deduplication.
-- **Photo Sync & Local `.vcf` Backups** — Caches and syncs contact avatars locally (`bridge/.state/avatars/`) and writes automatic RFC vCard `.vcf` snapshots per provider (`macos`, `icloud`, `google`, `m365`, and `unified`) before sync, merge, or bulk operations, with **Restore Locally Only** or **Restore & Push to Cloud** recovery modes.
-- **Secure Local Token Persistence** — Stores OAuth tokens and provider credentials locally inside `bridge/.state/` with strict `0600` file permissions and automatic refresh-token renewal across bridge restarts.
+- **Dedicated LinkedIn `Connections.csv` Import Modal & File Export** — Guided import modal specifically tailored for LinkedIn `Connections.csv` exports alongside standard `.csv` and `.vcf` import/export with automatic deduplication.
+- **Photo Sync & Local `.vcf` Snapshots** — Caches and syncs contact avatars locally (`bridge/.state/avatars/`) and writes automatic RFC vCard `.vcf` snapshots per provider (`macos`, `icloud`, `google`, `m365`, and `unified`) before sync, merge, or bulk operations, with **Restore Locally Only** or **Restore & Push to Cloud** recovery modes.
+- **Secure `0600` Local Credential Persistence** — Stores OAuth tokens and provider credentials locally inside `bridge/.state/` with strict `0600` file permissions and automatic refresh-token renewal across bridge restarts.
 
 ---
 

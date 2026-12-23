@@ -116,6 +116,8 @@ class CanonicalContact(BaseModel):
     avatar_width: Optional[int] = None
     avatar_height: Optional[int] = None
     links: Dict[str, ProviderLink] = Field(default_factory=dict)
+    dirty_providers: List[str] = Field(default_factory=list)
+    create_in_providers: List[str] = Field(default_factory=list)
 
 
 class DuplicateCluster(BaseModel):

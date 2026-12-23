@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import re
 import uuid
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import httpx
 
@@ -14,6 +14,7 @@ from bridge.avatars import (
     read_contact_original_avatar,
     save_contact_avatar_with_meta,
 )
+from bridge.logger import log_event
 
 try:
     from googleapiclient.discovery import build
@@ -37,10 +38,222 @@ PEOPLE_API_BASE = "https://people.googleapis.com/v1"
 USER_CONTACT_GROUP_TYPE = "USER_CONTACT_GROUP"
 MY_CONTACTS_RESOURCE = "contactGroups/myContacts"
 GOOGLE_OAUTH_SCOPES = ["https://www.googleapis.com/auth/contacts"]
+GOOGLE_WRITABLE_PERSON_FIELDS = (
+    "names",
+    "nicknames",
+    "emailAddresses",
+    "phoneNumbers",
+    "addresses",
+    "biographies",
+)
+_GOOGLE_ALLOWED_TYPES = {"home", "work", "mobile", "other", "main", "homefax", "workfax", "otherfax", "pager"}
 BRIDGE_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = BRIDGE_DIR.parent
 DEFAULT_GOOGLE_CREDENTIALS_PATH = BRIDGE_DIR / "credentials.json"
 DEFAULT_GOOGLE_TOKEN_PATH = BRIDGE_DIR / ".state" / "token.json"
+
+
+def normalize_google_resource_name(resource_name: Optional[str]) -> str:
+    cleaned = str(resource_name or "").strip()
+    if not cleaned:
+        return ""
+    return cleaned if cleaned.startswith("people/") else f"people/{cleaned}"
+
+
+def format_google_api_error(resp: httpx.Response, context: str = "Google People API push") -> str:
+    """Build a clear error message including Google's JSON error.message or raw response text."""
+    status_code = getattr(resp, "status_code", 0)
+    detail = ""
+    api_status = ""
+    try:
+        payload = resp.json()
+        if isinstance(payload, dict):
+            err_obj = payload.get("error")
+            if isinstance(err_obj, dict):
+                api_status = str(err_obj.get("status") or "").strip()
+                msg = str(err_obj.get("message") or "").strip()
+                details_list = err_obj.get("details")
+                extra_parts: List[str] = []
+                if isinstance(details_list, list):
+                    for item in details_list:
+                        if not isinstance(item, dict):
+                            continue
+                        for fv in item.get("fieldViolations") or []:
+                            if isinstance(fv, dict):
+                                fld = str(fv.get("field") or "").strip()
+                                desc = str(fv.get("description") or "").strip()
+                                if fld or desc:
+                                    extra_parts.append(f"{fld}: {desc}" if fld and desc else (fld or desc))
+                if msg and extra_parts:
+                    detail = f"{msg} ({'; '.join(extra_parts[:3])})"
+                elif msg:
+                    detail = msg
+            elif payload.get("error_description"):
+                detail = str(payload["error_description"]).strip()
+    except Exception:
+        pass
+
+    if not detail:
+        try:
+            raw_text = (resp.text or "").strip()
+            if raw_text:
+                detail = raw_text[:500]
+        except Exception:
+            detail = ""
+
+    status_part = f"HTTP {status_code} {api_status}".strip() if api_status else f"HTTP {status_code}"
+    if detail:
+        return f"{context} failed ({status_part}): {detail}"
+    return f"{context} failed ({status_part})"
+
+
+def _clean_google_field_type(raw_label: Optional[str]) -> Optional[str]:
+    cleaned = re.sub(r"[^a-zA-Z0-9 _-]", "", str(raw_label or "").strip()).strip().lower()
+    if not cleaned:
+        return None
+    if cleaned in _GOOGLE_ALLOWED_TYPES:
+        return cleaned
+    if cleaned == "cell":
+        return "mobile"
+    return cleaned[:32]
+
+
+def build_google_person_payload(
+    contact: CanonicalContact,
+    etag: Optional[str] = None,
+    for_create: bool = False,
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Build a sanitized Google People API Person body and exact writable updatePersonFields.
+
+    - Strips empty/invalid phone, email, address, name, nickname, and biography subfields.
+    - Never emits `metadata` or `resourceName` in the payload.
+    - Strips `etag` on createContact (`for_create=True`).
+    - Returns `(body, update_fields)` where `update_fields` contains ONLY writable fields
+      actually present in `body` (never `metadata`, `resourceName`, or `etag`).
+    """
+    body: Dict[str, Any] = {}
+
+    first = str(contact.first_name or "").strip()
+    last = str(contact.last_name or "").strip()
+    name_entry: Dict[str, str] = {}
+    if first:
+        name_entry["givenName"] = first
+    if last:
+        name_entry["familyName"] = last
+    if name_entry:
+        body["names"] = [name_entry]
+
+    nick = str(contact.nick_name or "").strip()
+    if nick:
+        body["nicknames"] = [{"value": nick}]
+
+    emails: List[Dict[str, str]] = []
+    seen_emails: Set[str] = set()
+    for e in contact.emails or []:
+        val = str(getattr(e, "email", "") or "").strip()
+        if not val or "@" not in val or len(val) > 320:
+            continue
+        key = val.lower()
+        if key in seen_emails:
+            continue
+        seen_emails.add(key)
+        entry: Dict[str, str] = {"value": val}
+        etype = _clean_google_field_type(getattr(e, "label", None))
+        if etype:
+            entry["type"] = etype
+        emails.append(entry)
+    if emails:
+        body["emailAddresses"] = emails
+
+    phones: List[Dict[str, str]] = []
+    seen_phones: Set[str] = set()
+    for p in contact.phones or []:
+        val = str(getattr(p, "number", "") or "").strip()
+        if not val or not any(ch.isdigit() for ch in val):
+            continue
+        if val in seen_phones:
+            continue
+        seen_phones.add(val)
+        entry = {"value": val}
+        ptype = _clean_google_field_type(getattr(p, "label", None))
+        if ptype:
+            entry["type"] = ptype
+        phones.append(entry)
+    if phones:
+        body["phoneNumbers"] = phones
+
+    addresses: List[Dict[str, str]] = []
+    for a in contact.addresses or []:
+        street = str(getattr(a, "street", None) or "").strip()
+        city = str(getattr(a, "city", None) or "").strip()
+        region = str(getattr(a, "state", None) or "").strip()
+        postal = str(getattr(a, "zip", None) or "").strip()
+        country = str(getattr(a, "country", None) or "").strip()
+        formatted = str(getattr(a, "formatted", None) or "").strip()
+        if not any((street, city, region, postal, country, formatted)):
+            continue
+        addr_entry: Dict[str, str] = {}
+        atype = _clean_google_field_type(getattr(a, "label", None))
+        if atype:
+            addr_entry["type"] = atype
+        if street:
+            addr_entry["streetAddress"] = street
+        if city:
+            addr_entry["city"] = city
+        if region:
+            addr_entry["region"] = region
+        if postal:
+            addr_entry["postalCode"] = postal
+        if country:
+            addr_entry["country"] = country
+        elif formatted and not any((street, city, region, postal)):
+            addr_entry["formattedValue"] = formatted
+        if any(k != "type" for k in addr_entry):
+            addresses.append(addr_entry)
+    if addresses:
+        body["addresses"] = addresses
+
+    notes = str(contact.notes or "").strip()
+    if notes:
+        body["biographies"] = [{"value": notes, "contentType": "TEXT_PLAIN"}]
+
+    # Strictly strip non-writable/create-disallowed keys
+    body.pop("resourceName", None)
+    body.pop("metadata", None)
+    if for_create:
+        body.pop("etag", None)
+    else:
+        clean_etag = str(etag or "").strip()
+        if clean_etag:
+            body["etag"] = clean_etag
+
+    update_fields = [f for f in GOOGLE_WRITABLE_PERSON_FIELDS if f in body]
+    return body, update_fields
+
+
+async def fetch_google_person_etag(
+    client: httpx.AsyncClient,
+    resource_name: str,
+    headers: Dict[str, str],
+) -> Optional[str]:
+    """Fetch the latest `etag` for a Google Person resource via `people.get`."""
+    norm_res = normalize_google_resource_name(resource_name)
+    if not norm_res:
+        return None
+    resp = await client.get(
+        f"{PEOPLE_API_BASE}/{norm_res}",
+        params={"personFields": "metadata"},
+        headers=headers,
+    )
+    if resp.status_code == 200:
+        try:
+            data = resp.json()
+            etag = str(data.get("etag") or "").strip()
+            if etag:
+                return etag
+        except Exception:
+            return None
+    return None
 
 
 def _read_env_value(key: str) -> Optional[str]:
@@ -651,7 +864,15 @@ class GooglePeopleClient:
                     params=req_params,
                 )
                 if resp.status_code != 200:
-                    raise RuntimeError(f"Google People connections failed (HTTP {resp.status_code})")
+                    err_msg = format_google_api_error(resp, "Google People connections")
+                    log_event(
+                        "ERROR",
+                        "google",
+                        "pull",
+                        err_msg,
+                        details={"status_code": resp.status_code, "response_body": (resp.text or "")[:1000]},
+                    )
+                    raise RuntimeError(err_msg)
                 data = resp.json()
                 connections.extend(data.get("connections") or [])
                 if data.get("nextSyncToken"):
@@ -685,7 +906,15 @@ class GooglePeopleClient:
                     params=params,
                 )
                 if resp.status_code != 200:
-                    raise RuntimeError(f"Google contactGroups list failed (HTTP {resp.status_code})")
+                    err_msg = format_google_api_error(resp, "Google contactGroups list")
+                    log_event(
+                        "ERROR",
+                        "google",
+                        "pull",
+                        err_msg,
+                        details={"status_code": resp.status_code, "response_body": (resp.text or "")[:1000]},
+                    )
+                    raise RuntimeError(err_msg)
                 data = resp.json()
                 for grp in data.get("contactGroups") or []:
                     if not user_only or is_user_contact_group(grp):
@@ -935,3 +1164,87 @@ class GooglePeopleClient:
             "updated_groups": updated_groups,
             "sync_labels_enabled": effective_sync,
         }
+
+    async def push_contact(
+        self,
+        contact: CanonicalContact,
+        resource_name: Optional[str] = None,
+        etag: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Push a CanonicalContact to Google People API via updateContact (PATCH) or createContact (POST)."""
+        headers = self._auth_headers()
+        norm_res = normalize_google_resource_name(resource_name or _contact_google_resource(contact))
+        existing_link = contact.links.get("google")
+        resolved_etag = str(etag or (existing_link.etag if existing_link else None) or "").strip()
+
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            if norm_res:
+                if not resolved_etag:
+                    resolved_etag = await fetch_google_person_etag(client, norm_res, headers) or ""
+                body, update_fields = build_google_person_payload(
+                    contact, etag=resolved_etag, for_create=False
+                )
+                if not update_fields:
+                    return {
+                        "resourceName": norm_res,
+                        "etag": resolved_etag or None,
+                        "skipped": True,
+                    }
+                resp = await client.patch(
+                    f"{PEOPLE_API_BASE}/{norm_res}:updateContact",
+                    params={"updatePersonFields": ",".join(update_fields)},
+                    json=body,
+                    headers=headers,
+                )
+                if resp.status_code in (400, 409, 412):
+                    fresh_etag = await fetch_google_person_etag(client, norm_res, headers)
+                    if fresh_etag and fresh_etag != resolved_etag:
+                        resolved_etag = fresh_etag
+                        body, update_fields = build_google_person_payload(
+                            contact, etag=resolved_etag, for_create=False
+                        )
+                        resp = await client.patch(
+                            f"{PEOPLE_API_BASE}/{norm_res}:updateContact",
+                            params={"updatePersonFields": ",".join(update_fields)},
+                            json=body,
+                            headers=headers,
+                        )
+            else:
+                body, _ = build_google_person_payload(contact, etag=None, for_create=True)
+                resp = await client.post(
+                    f"{PEOPLE_API_BASE}/people:createContact",
+                    json=body,
+                    headers=headers,
+                )
+
+            if resp.status_code >= 400:
+                err_msg = format_google_api_error(resp, "Google People API push")
+                log_event(
+                    "ERROR",
+                    "google",
+                    "push",
+                    err_msg,
+                    details={
+                        "contact_id": str(contact.id),
+                        "resource_name": norm_res or None,
+                        "status_code": resp.status_code,
+                        "response_body": (resp.text or "")[:1000],
+                    },
+                )
+                raise RuntimeError(err_msg)
+
+            data = resp.json()
+            returned_res = normalize_google_resource_name(data.get("resourceName") or norm_res)
+            returned_etag = data.get("etag") or resolved_etag or None
+            if returned_res:
+                from bridge.models import ProviderLink
+
+                contact.links["google"] = ProviderLink(
+                    provider="google",
+                    remote_id=returned_res,
+                    etag=returned_etag,
+                    last_synced_hash=existing_link.last_synced_hash if existing_link else None,
+                    last_synced_avatar_hash=existing_link.last_synced_avatar_hash if existing_link else None,
+                )
+                contact.source_accounts["google"] = returned_res
+            return data

@@ -14,15 +14,21 @@ const CLOUD_PROVIDER_LABELS: Record<CloudProviderId, string> = {
 const isCloudProvider = (val: string): val is CloudProviderId =>
   val === 'google' || val === 'm365' || val === 'icloud';
 
+const AUTH_ERROR_PATTERN =
+  /credentials not loaded|(?:^|\D)(?:401|403)(?:\D|$)|invalid_grant|expired|disconnected|oauth/i;
+
+export const isAuthError = (message?: string | null): boolean =>
+  Boolean(message && AUTH_ERROR_PATTERN.test(message));
+
 export const needsReconnect = (acc: AccountConfig): boolean => {
   const ptype = (acc.type || '').toLowerCase();
   if (!acc.enabled || acc.status === 'paused' || !isCloudProvider(ptype)) return false;
-  return (
-    acc.status === 'error'
-    || Boolean(acc.last_error)
+  const status = String(acc.status || '').toLowerCase();
+  const isDisconnected =
+    status === 'disconnected'
     || acc.credentials_present === false
-    || acc.credentials_expired === true
-  );
+    || acc.credentials_expired === true;
+  return isDisconnected || isAuthError(acc.last_error);
 };
 
 interface ReconnectBannerProps {

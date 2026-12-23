@@ -40,7 +40,19 @@ from bridge.avatars import (
 )
 from bridge.audit_helpers import compute_contact_field_changes, contact_display_name
 from bridge.dedupe import ContactDeduplicator, DEFAULT_BACKUP_DIR, _parse_vcard_block
-from bridge.providers.google import fetch_google_photo_bytes
+from bridge.providers.google import (
+    build_google_person_payload,
+    fetch_google_person_etag,
+    fetch_google_photo_bytes,
+    format_google_api_error,
+    normalize_google_resource_name,
+)
+from bridge.providers.m365 import (
+    GraphPerContactError,
+    canonical_to_graph_payload,
+    format_graph_api_error,
+    sanitize_graph_contact_payload,
+)
 from bridge.logger import log_event
 from bridge.models import (
     AccountConfig,
@@ -113,6 +125,8 @@ class PushResult:
     raw_vcard: Optional[str] = None
     conflict: bool = False
     synced_avatar_hash: Optional[str] = None
+    skipped: bool = False
+    skip_reason: Optional[str] = None
 
 
 def normalize_phone_e164(number: str, country_code: Optional[str] = None) -> str:
@@ -824,34 +838,12 @@ class GoogleSyncAdapter(BaseSyncAdapter):
         )
 
     def _contact_to_person_body(
-        self, contact: CanonicalContact, etag: Optional[str] = None
+        self,
+        contact: CanonicalContact,
+        etag: Optional[str] = None,
+        for_create: bool = False,
     ) -> Dict[str, Any]:
-        body: Dict[str, Any] = {
-            "names": [{"givenName": contact.first_name, "familyName": contact.last_name}],
-            "emailAddresses": [
-                {"type": e.label.lower(), "value": str(e.email)} for e in contact.emails
-            ],
-            "phoneNumbers": [
-                {"type": p.label.lower(), "value": p.number} for p in contact.phones
-            ],
-            "addresses": [
-                {
-                    "type": a.label.lower(),
-                    "streetAddress": a.street or "",
-                    "city": a.city or "",
-                    "region": a.state or "",
-                    "postalCode": a.zip or "",
-                    "country": a.country or "",
-                }
-                for a in contact.addresses
-            ],
-        }
-        if contact.nick_name:
-            body["nicknames"] = [{"value": contact.nick_name}]
-        if contact.notes:
-            body["biographies"] = [{"value": contact.notes, "contentType": "TEXT_PLAIN"}]
-        if etag:
-            body["etag"] = etag
+        body, _ = build_google_person_payload(contact, etag=etag, for_create=for_create)
         return body
 
     async def pull(
@@ -897,7 +889,18 @@ class GoogleSyncAdapter(BaseSyncAdapter):
                     deleted_ids.clear()
                     continue
                 if resp.status_code >= 300:
-                    raise RuntimeError(f"Google People API pull failed (HTTP {resp.status_code})")
+                    err_msg = format_google_api_error(resp, "Google People API pull")
+                    log_event(
+                        "ERROR",
+                        "google",
+                        "pull",
+                        err_msg,
+                        details={
+                            "status_code": resp.status_code,
+                            "response_body": (resp.text or "")[:1000],
+                        },
+                    )
+                    raise RuntimeError(err_msg)
 
                 data = resp.json()
                 for person in data.get("connections", []):
@@ -953,14 +956,29 @@ class GoogleSyncAdapter(BaseSyncAdapter):
         async with httpx.AsyncClient(timeout=15.0) as client:
             token = await self._resolve_token(client, credentials)
             headers = {"Authorization": f"Bearer {token}"}
-            body = self._contact_to_person_body(contact, etag=link.etag if link else None)
 
-            if link and link.remote_id:
+            norm_remote_id = normalize_google_resource_name(link.remote_id if link else None)
+            resolved_etag = str((link.etag if link else None) or "").strip()
+
+            if norm_remote_id:
+                if not resolved_etag:
+                    latest = await fetch_google_person_etag(client, norm_remote_id, headers)
+                    if latest:
+                        resolved_etag = latest
+                body, update_fields = build_google_person_payload(
+                    contact, etag=resolved_etag, for_create=False
+                )
+                if not update_fields:
+                    return PushResult(
+                        remote_id=norm_remote_id,
+                        etag=resolved_etag or None,
+                        skipped=True,
+                        skip_reason="no_writable_fields",
+                    )
+
                 resp = await client.patch(
-                    f"https://people.googleapis.com/v1/{link.remote_id}:updateContact",
-                    params={
-                        "updatePersonFields": "names,nicknames,emailAddresses,phoneNumbers,addresses,biographies"
-                    },
+                    f"https://people.googleapis.com/v1/{norm_remote_id}:updateContact",
+                    params={"updatePersonFields": ",".join(update_fields)},
                     json=body,
                     headers=headers,
                 )
@@ -968,16 +986,34 @@ class GoogleSyncAdapter(BaseSyncAdapter):
                     token = await self._resolve_token(client, credentials, force_refresh=True)
                     headers = {"Authorization": f"Bearer {token}"}
                     resp = await client.patch(
-                        f"https://people.googleapis.com/v1/{link.remote_id}:updateContact",
-                        params={
-                            "updatePersonFields": "names,nicknames,emailAddresses,phoneNumbers,addresses,biographies"
-                        },
+                        f"https://people.googleapis.com/v1/{norm_remote_id}:updateContact",
+                        params={"updatePersonFields": ",".join(update_fields)},
                         json=body,
                         headers=headers,
                     )
+
+                if resp.status_code in (400, 409, 412):
+                    fresh_etag = await fetch_google_person_etag(client, norm_remote_id, headers)
+                    if fresh_etag and fresh_etag != resolved_etag:
+                        resolved_etag = fresh_etag
+                        body, update_fields = build_google_person_payload(
+                            contact, etag=resolved_etag, for_create=False
+                        )
+                        resp = await client.patch(
+                            f"https://people.googleapis.com/v1/{norm_remote_id}:updateContact",
+                            params={"updatePersonFields": ",".join(update_fields)},
+                            json=body,
+                            headers=headers,
+                        )
+
                 if resp.status_code in (409, 412):
-                    return PushResult(remote_id=link.remote_id, etag=link.etag, conflict=True)
+                    return PushResult(
+                        remote_id=norm_remote_id,
+                        etag=resolved_etag or (link.etag if link else None),
+                        conflict=True,
+                    )
             else:
+                body, _ = build_google_person_payload(contact, etag=None, for_create=True)
                 resp = await client.post(
                     "https://people.googleapis.com/v1/people:createContact",
                     json=body,
@@ -993,11 +1029,26 @@ class GoogleSyncAdapter(BaseSyncAdapter):
                     )
 
             if resp.status_code >= 300:
-                raise RuntimeError(f"Google People API push failed (HTTP {resp.status_code})")
+                err_msg = format_google_api_error(resp, "Google People API push")
+                log_event(
+                    "ERROR",
+                    "google",
+                    "push",
+                    err_msg,
+                    details={
+                        "contact_id": str(contact.id),
+                        "resource_name": norm_remote_id or None,
+                        "status_code": resp.status_code,
+                        "response_body": (resp.text or "")[:1000],
+                    },
+                )
+                raise RuntimeError(err_msg)
 
             data = resp.json()
-            resource_name = data.get("resourceName") or (link.remote_id if link else "")
-            new_etag = data.get("etag")
+            resource_name = normalize_google_resource_name(
+                data.get("resourceName") or norm_remote_id
+            )
+            new_etag = data.get("etag") or resolved_etag or None
             synced_avatar_hash = link.last_synced_avatar_hash if link else None
 
             if (
@@ -1022,6 +1073,22 @@ class GoogleSyncAdapter(BaseSyncAdapter):
                             person_obj = photo_data.get("person") or {}
                             if person_obj.get("etag"):
                                 new_etag = person_obj["etag"]
+                        elif photo_resp.status_code >= 400:
+                            photo_err = format_google_api_error(
+                                photo_resp, "Google People API updateContactPhoto"
+                            )
+                            log_event(
+                                "WARN",
+                                "google",
+                                "push",
+                                photo_err,
+                                details={
+                                    "contact_id": str(contact.id),
+                                    "resource_name": resource_name,
+                                    "status_code": photo_resp.status_code,
+                                    "response_body": (photo_resp.text or "")[:500],
+                                },
+                            )
                     except Exception:
                         pass
 
@@ -1289,33 +1356,7 @@ class M365SyncAdapter(BaseSyncAdapter):
         )
 
     def _contact_to_graph_body(self, contact: CanonicalContact) -> Dict[str, Any]:
-        mobile = next(
-            (p.number for p in contact.phones if p.label.lower() in ("mobile", "cell")),
-            None,
-        )
-        business_phones = [p.number for p in contact.phones if p.label.lower() == "work"]
-        home_phones = [p.number for p in contact.phones if p.label.lower() == "home"]
-        if not mobile and not business_phones and not home_phones and contact.phones:
-            mobile = contact.phones[0].number
-
-        body: Dict[str, Any] = {
-            "givenName": contact.first_name,
-            "surname": contact.last_name,
-            "displayName": f"{contact.first_name} {contact.last_name}".strip(),
-            "emailAddresses": [
-                {"name": f"{contact.first_name} {contact.last_name}".strip(), "address": str(e.email)}
-                for e in contact.emails
-            ],
-            "businessPhones": business_phones,
-            "homePhones": home_phones,
-        }
-        if mobile:
-            body["mobilePhone"] = mobile
-        if contact.nick_name:
-            body["nickName"] = contact.nick_name
-        if contact.notes:
-            body["personalNotes"] = contact.notes
-        return body
+        return canonical_to_graph_payload(contact, include_categories=False)
 
     async def pull(
         self, credentials: Dict[str, Any], sync_token: Optional[str] = None
@@ -1343,7 +1384,9 @@ class M365SyncAdapter(BaseSyncAdapter):
                     headers = {"Authorization": f"Bearer {token}"}
                     resp = await client.get(next_url, headers=headers)
                 if resp.status_code >= 300:
-                    raise RuntimeError(f"Microsoft Graph delta pull failed (HTTP {resp.status_code})")
+                    raise RuntimeError(
+                        format_graph_api_error(resp, action="Microsoft Graph delta pull")
+                    )
                 data = resp.json()
                 for item in data.get("value", []):
                     rec = self._graph_item_to_record(item)
@@ -1385,16 +1428,18 @@ class M365SyncAdapter(BaseSyncAdapter):
     ) -> PushResult:
         token = await self._resolve_token(credentials)
         headers: Dict[str, str] = {"Authorization": f"Bearer {token}"}
-        body = self._contact_to_graph_body(contact)
+        body = sanitize_graph_contact_payload(self._contact_to_graph_body(contact))
+        display_name = contact_display_name(contact)
 
         async with httpx.AsyncClient(timeout=15.0) as client:
             if link and link.remote_id:
+                patch_headers = dict(headers)
                 if link.etag:
-                    headers["If-Match"] = link.etag
+                    patch_headers["If-Match"] = link.etag
                 resp = await client.patch(
                     f"https://graph.microsoft.com/v1.0/me/contacts/{link.remote_id}",
                     json=body,
-                    headers=headers,
+                    headers=patch_headers,
                 )
                 if resp.status_code == 401 and (
                     credentials.get("refresh_token")
@@ -1403,13 +1448,29 @@ class M365SyncAdapter(BaseSyncAdapter):
                 ):
                     token = await self._resolve_token(credentials, force_refresh=True)
                     headers["Authorization"] = f"Bearer {token}"
+                    patch_headers["Authorization"] = f"Bearer {token}"
                     resp = await client.patch(
                         f"https://graph.microsoft.com/v1.0/me/contacts/{link.remote_id}",
                         json=body,
-                        headers=headers,
+                        headers=patch_headers,
                     )
                 if resp.status_code == 412:
                     return PushResult(remote_id=link.remote_id, etag=link.etag, conflict=True)
+                if resp.status_code == 404:
+                    log_event(
+                        "WARN",
+                        "m365",
+                        "push",
+                        f"Microsoft Graph contact '{display_name}' ({link.remote_id}) returned 404; recreating via POST",
+                        details={"contact_id": str(contact.id), "stale_remote_id": link.remote_id},
+                        category="sync",
+                        affected_contacts=[{"id": str(contact.id), "name": display_name}],
+                    )
+                    resp = await client.post(
+                        "https://graph.microsoft.com/v1.0/me/contacts",
+                        json=body,
+                        headers=headers,
+                    )
             else:
                 resp = await client.post(
                     "https://graph.microsoft.com/v1.0/me/contacts",
@@ -1429,8 +1490,38 @@ class M365SyncAdapter(BaseSyncAdapter):
                         headers=headers,
                     )
 
+            if resp.status_code >= 400:
+                err_msg = format_graph_api_error(
+                    resp,
+                    action="Microsoft Graph push",
+                    contact_name=display_name,
+                )
+                is_per_contact = resp.status_code in (400, 404, 409, 413, 422)
+                log_event(
+                    "WARN" if is_per_contact else "ERROR",
+                    "m365",
+                    "push",
+                    err_msg,
+                    details={
+                        "contact_id": str(contact.id),
+                        "contact_name": display_name,
+                        "status_code": resp.status_code,
+                        "response_body": (resp.text or "")[:300],
+                    },
+                    category="sync",
+                    affected_contacts=[{"id": str(contact.id), "name": display_name}],
+                )
+                if is_per_contact:
+                    raise GraphPerContactError(err_msg)
+                raise RuntimeError(err_msg)
             if resp.status_code >= 300:
-                raise RuntimeError(f"Microsoft Graph push failed (HTTP {resp.status_code})")
+                raise RuntimeError(
+                    format_graph_api_error(
+                        resp,
+                        action="Microsoft Graph push",
+                        contact_name=display_name,
+                    )
+                )
             data = resp.json()
             remote_id = data.get("id") or (link.remote_id if link else "")
             synced_avatar_hash = link.last_synced_avatar_hash if link else None
@@ -1642,8 +1733,58 @@ class HubSyncEngine:
     def list_accounts(self) -> List[AccountConfig]:
         return list(self.accounts.values())
 
+    @staticmethod
+    def _normalize_name_for_match(
+        first: Optional[str], last: Optional[str]
+    ) -> Tuple[str, str, str]:
+        placeholders = {"", "unknown", "unnamed", "unnamed contact"}
+        f = " ".join(str(first or "").strip().lower().split())
+        l = " ".join(str(last or "").strip().lower().split())
+        if f in placeholders:
+            f = ""
+        if l in placeholders:
+            l = ""
+        full = f"{f} {l}".strip()
+        if full in placeholders:
+            return "", "", ""
+        return f, l, full
+
+    @classmethod
+    def _are_full_names_compatible(
+        cls,
+        first_a: Optional[str],
+        last_a: Optional[str],
+        first_b: Optional[str],
+        last_b: Optional[str],
+    ) -> bool:
+        """Return True if two full names represent the same person (prevents cross-person phone merges)."""
+        _, _, full_a = cls._normalize_name_for_match(first_a, last_a)
+        _, _, full_b = cls._normalize_name_for_match(first_b, last_b)
+        if not full_a or not full_b:
+            return True
+        if full_a == full_b:
+            return True
+        tokens_a = full_a.split()
+        tokens_b = full_b.split()
+        if set(tokens_a) == set(tokens_b):
+            return True
+        if len(tokens_a) == 1 and tokens_a[0] == tokens_b[0]:
+            return True
+        if len(tokens_b) == 1 and tokens_b[0] == tokens_a[0]:
+            return True
+        if len(tokens_a) >= 2 and len(tokens_b) >= 2 and tokens_a[-1] == tokens_b[-1]:
+            first_tok_a = tokens_a[0].rstrip(".")
+            first_tok_b = tokens_b[0].rstrip(".")
+            if first_tok_a == first_tok_b:
+                return True
+            if len(first_tok_a) == 1 and first_tok_b.startswith(first_tok_a):
+                return True
+            if len(first_tok_b) == 1 and first_tok_a.startswith(first_tok_b):
+                return True
+        return False
+
     def _find_matching_contact(self, rec: RemoteContactRecord) -> Optional[CanonicalContact]:
-        """Match an inbound remote record by remote_id, E.164 phone, or lowercase email."""
+        """Match an inbound remote record by remote_id, normalized email, or E.164 phone + compatible name."""
         # 1. Exact ProviderLink or source_accounts remote_id match
         for contact in self.contacts:
             link = contact.links.get(rec.provider)
@@ -1652,23 +1793,7 @@ class HubSyncEngine:
             if contact.source_accounts.get(rec.provider) == rec.remote_id:
                 return contact
 
-        # 2. Exact E.164 phone match
-        rec_phones = {
-            normalize_phone_e164(p.number, p.country_code)
-            for p in rec.phones
-            if normalize_phone_e164(p.number, p.country_code)
-        }
-        if rec_phones:
-            for contact in self.contacts:
-                hub_phones = {
-                    normalize_phone_e164(p.number, p.country_code)
-                    for p in contact.phones
-                    if normalize_phone_e164(p.number, p.country_code)
-                }
-                if rec_phones.intersection(hub_phones):
-                    return contact
-
-        # 3. Exact lowercase email match
+        # 2. Exact normalized lowercase email match
         rec_emails = {normalize_email(str(e.email)) for e in rec.emails if str(e.email).strip()}
         if rec_emails:
             for contact in self.contacts:
@@ -1676,6 +1801,26 @@ class HubSyncEngine:
                     normalize_email(str(e.email)) for e in contact.emails if str(e.email).strip()
                 }
                 if rec_emails.intersection(hub_emails):
+                    return contact
+
+        # 3. Exact E.164 phone match ONLY when full names are compatible
+        rec_phones = {
+            normalize_phone_e164(p.number, p.country_code)
+            for p in rec.phones
+            if normalize_phone_e164(p.number, p.country_code)
+        }
+        if rec_phones:
+            for contact in self.contacts:
+                if not self._are_full_names_compatible(
+                    rec.first_name, rec.last_name, contact.first_name, contact.last_name
+                ):
+                    continue
+                hub_phones = {
+                    normalize_phone_e164(p.number, p.country_code)
+                    for p in contact.phones
+                    if normalize_phone_e164(p.number, p.country_code)
+                }
+                if rec_phones.intersection(hub_phones):
                     return contact
 
         return None
@@ -1851,6 +1996,117 @@ class HubSyncEngine:
             or creds.get("sync_icloud_to_macos")
         )
         return not allow_icloud_push
+
+    def enabled_provider_types(self) -> List[str]:
+        """Return sorted unique provider types for enabled accounts."""
+        return sorted(
+            {
+                str(a.type or "").strip().lower()
+                for a in self.accounts.values()
+                if a.enabled and str(a.type or "").strip()
+            }
+        )
+
+    def mark_contact_dirty(
+        self,
+        contact: CanonicalContact,
+        providers: Optional[List[str]] = None,
+        queue_create: bool = False,
+    ) -> None:
+        """Mark a contact dirty for specific providers (or its linked/enabled providers)."""
+        targets: List[str] = []
+        if providers is not None:
+            targets = [str(p).strip().lower() for p in providers if str(p).strip()]
+        else:
+            linked = sorted(
+                {
+                    str(k).strip().lower()
+                    for k in (set(contact.links.keys()) | set(contact.source_accounts.keys()))
+                    if str(k).strip() and str(k).strip().lower() != "local"
+                }
+            )
+            if linked and not queue_create:
+                targets = linked
+            else:
+                enabled = self.enabled_provider_types()
+                targets = enabled if enabled else ["*"]
+
+        dirty = [str(p).strip().lower() for p in (contact.dirty_providers or []) if str(p).strip()]
+        for t in targets:
+            if t not in dirty:
+                dirty.append(t)
+        contact.dirty_providers = dirty
+
+        if queue_create:
+            creates = [
+                str(p).strip().lower()
+                for p in (contact.create_in_providers or [])
+                if str(p).strip()
+            ]
+            for t in targets:
+                if t not in creates:
+                    creates.append(t)
+            contact.create_in_providers = creates
+
+    def _clear_dirty_provider(
+        self,
+        contact: CanonicalContact,
+        provider_key: str,
+        active_push_providers: Optional[List[str]] = None,
+    ) -> None:
+        pkey = str(provider_key or "").strip().lower()
+        others = [
+            p
+            for p in (active_push_providers or self.enabled_provider_types())
+            if p != pkey and p != "local"
+        ]
+
+        def _remove_one(items: List[str]) -> List[str]:
+            norm = [str(x).strip().lower() for x in (items or []) if str(x).strip()]
+            had_star = "*" in norm
+            out = [x for x in norm if x not in (pkey, "*")]
+            if had_star:
+                for o in others:
+                    if o not in out and o not in contact.links:
+                        out.append(o)
+            return out
+
+        contact.dirty_providers = _remove_one(contact.dirty_providers)
+        contact.create_in_providers = _remove_one(contact.create_in_providers)
+
+    def _evaluate_push_eligibility(
+        self,
+        provider_key: str,
+        contact: CanonicalContact,
+        existing_link: Optional[ProviderLink],
+        current_hash: str,
+        active_push_providers: List[str],
+    ) -> Tuple[bool, bool]:
+        """Return (should_push, allow_create) using per-provider dirty tracking and echo suppression."""
+        pkey = str(provider_key or "").strip().lower()
+        dirty_set = {str(p).strip().lower() for p in (contact.dirty_providers or []) if str(p).strip()}
+        create_set = {
+            str(p).strip().lower() for p in (contact.create_in_providers or []) if str(p).strip()
+        }
+        is_dirty = (pkey in dirty_set) or ("*" in dirty_set)
+        is_queued_create = (pkey in create_set) or ("*" in create_set)
+
+        if not is_dirty and not is_queued_create:
+            return False, False
+
+        avatar_in_sync = (not contact.avatar_hash) or (
+            existing_link is not None
+            and existing_link.last_synced_avatar_hash == contact.avatar_hash
+        )
+        if existing_link and existing_link.last_synced_hash == current_hash and avatar_in_sync:
+            self._clear_dirty_provider(contact, pkey, active_push_providers)
+            return False, False
+
+        if existing_link is None:
+            # Never auto-create unlinked contacts unless explicitly queued to be created.
+            return is_queued_create, is_queued_create
+
+        return True, is_queued_create
 
     def _count_deletable_contacts(
         self, pull_results: Dict[str, PullResult], explicit_planned_deletions: int

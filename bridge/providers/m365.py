@@ -2,6 +2,7 @@ import datetime
 import json
 import os
 from pathlib import Path
+import re
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Set
@@ -15,6 +16,7 @@ from bridge.avatars import (
     read_contact_original_avatar,
     save_contact_avatar_with_meta,
 )
+from bridge.logger import log_event
 from bridge.models import (
     AccountConfig,
     AddressEntry,
@@ -30,6 +32,168 @@ M365_OAUTH_SCOPES = ["Contacts.ReadWrite"]
 BRIDGE_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = BRIDGE_DIR.parent
 DEFAULT_M365_CACHE_PATH = BRIDGE_DIR / ".state" / "m365_token_cache.json"
+GRAPH_READONLY_FIELDS = frozenset(
+    {
+        "id",
+        "changeKey",
+        "createdDateTime",
+        "lastModifiedDateTime",
+        "parentFolderId",
+    }
+)
+_GRAPH_PER_CONTACT_STATUS_CODES = frozenset({400, 404, 409, 413, 422})
+_FULL_BIRTHDAY_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:[T\s].*)?$")
+
+
+class GraphPerContactError(RuntimeError):
+    """Per-contact Microsoft Graph error that should be logged without aborting the push batch."""
+
+    per_contact = True
+
+
+def format_graph_api_error(
+    resp: httpx.Response,
+    action: str = "Microsoft Graph push",
+    contact_name: Optional[str] = None,
+) -> str:
+    """Extract Graph `error.code` and `error.message` (fallback `resp.text[:300]`)."""
+    detail = ""
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            err = body.get("error")
+            if isinstance(err, dict):
+                code = str(err.get("code") or "").strip()
+                message = str(err.get("message") or "").strip()
+                if code and message:
+                    detail = f"{code}: {message}"
+                elif message:
+                    detail = message
+                elif code:
+                    detail = code
+    except Exception:
+        pass
+    if not detail:
+        detail = (resp.text or "").strip()[:300]
+    subject = f" for '{contact_name}'" if contact_name else ""
+    if detail:
+        return f"{action} failed{subject} (HTTP {resp.status_code}): {detail}"
+    return f"{action} failed{subject} (HTTP {resp.status_code})"
+
+
+def _sanitize_graph_email_address(raw: Any) -> Optional[str]:
+    addr = str(raw or "").strip()
+    if not addr or any(ch.isspace() for ch in addr):
+        return None
+    if addr.count("@") != 1:
+        return None
+    local, domain = addr.split("@", 1)
+    if not local or not domain or "." not in domain:
+        return None
+    if domain.startswith(".") or domain.endswith(".") or ".." in domain:
+        return None
+    labels = domain.split(".")
+    if not all(labels) or len(labels[-1]) < 2:
+        return None
+    return addr
+
+
+def _clean_phone_list(values: Any, max_items: int = 2) -> List[str]:
+    if not isinstance(values, list):
+        return []
+    cleaned: List[str] = []
+    seen: Set[str] = set()
+    for item in values:
+        phone = str(item or "").strip()
+        if phone and phone not in seen:
+            seen.add(phone)
+            cleaned.append(phone)
+            if len(cleaned) >= max_items:
+                break
+    return cleaned
+
+
+def _validate_graph_birthday(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, datetime.datetime):
+        if 1601 <= value.year <= 9999:
+            return value.strftime("%Y-%m-%dT00:00:00Z")
+        return None
+    if isinstance(value, datetime.date):
+        if 1601 <= value.year <= 9999:
+            return value.strftime("%Y-%m-%dT00:00:00Z")
+        return None
+    raw = str(value).strip()
+    if not raw or raw.startswith("--"):
+        return None
+    match = _FULL_BIRTHDAY_RE.match(raw)
+    if not match:
+        return None
+    year_s, month_s, day_s = match.groups()
+    year_i, month_i, day_i = int(year_s), int(month_s), int(day_s)
+    if year_i < 1601:
+        return None
+    try:
+        datetime.date(year_i, month_i, day_i)
+    except ValueError:
+        return None
+    return f"{year_s}-{month_s}-{day_s}T00:00:00Z"
+
+
+def sanitize_graph_contact_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Strip read-only Graph metadata and sanitize emails, phone caps, and birthday."""
+    sanitized: Dict[str, Any] = {
+        k: v for k, v in payload.items() if k not in GRAPH_READONLY_FIELDS
+    }
+
+    if "emailAddresses" in sanitized:
+        raw_emails = sanitized.get("emailAddresses")
+        valid_emails: List[Dict[str, str]] = []
+        seen_emails: Set[str] = set()
+        fallback_name = str(sanitized.get("displayName") or "").strip()
+        if isinstance(raw_emails, list):
+            for entry in raw_emails:
+                if isinstance(entry, dict):
+                    addr = _sanitize_graph_email_address(entry.get("address"))
+                    name = str(entry.get("name") or fallback_name).strip()
+                else:
+                    addr = _sanitize_graph_email_address(entry)
+                    name = fallback_name
+                if not addr:
+                    continue
+                key = addr.lower()
+                if key in seen_emails:
+                    continue
+                seen_emails.add(key)
+                valid_emails.append({"name": name or addr, "address": addr})
+        sanitized["emailAddresses"] = valid_emails[:3]
+
+    if "businessPhones" in sanitized:
+        sanitized["businessPhones"] = _clean_phone_list(
+            sanitized.get("businessPhones"), max_items=2
+        )
+    if "homePhones" in sanitized:
+        sanitized["homePhones"] = _clean_phone_list(
+            sanitized.get("homePhones"), max_items=2
+        )
+
+    if "mobilePhone" in sanitized:
+        mobile_val = sanitized.get("mobilePhone")
+        mobile_str = str(mobile_val or "").strip() if mobile_val is not None else ""
+        if mobile_str:
+            sanitized["mobilePhone"] = mobile_str
+        else:
+            sanitized.pop("mobilePhone", None)
+
+    if "birthday" in sanitized:
+        valid_bday = _validate_graph_birthday(sanitized.get("birthday"))
+        if valid_bday:
+            sanitized["birthday"] = valid_bday
+        else:
+            sanitized.pop("birthday", None)
+
+    return sanitized
 
 
 def _read_env_value(*keys: str) -> Optional[str]:
@@ -386,58 +550,79 @@ def canonical_to_graph_payload(
     contact: CanonicalContact,
     groups: Optional[List[ContactGroup]] = None,
     excluded_tags: Optional[Set[str]] = None,
+    include_categories: bool = True,
 ) -> Dict[str, Any]:
     """Serialize a `CanonicalContact` to a Microsoft Graph contact payload, mapping `groups` to `categories`."""
-    display_name = f"{contact.first_name} {contact.last_name}".strip() or "Unnamed Contact"
-    email_addresses = [
-        {"name": display_name, "address": str(e.email)}
-        for e in contact.emails
-    ]
+    given_name = (contact.first_name or "").strip()
+    surname = (contact.last_name or "").strip()
+    display_name = f"{given_name} {surname}".strip() or "Unnamed Contact"
+    email_addresses: List[Dict[str, str]] = []
+    seen_email_keys: Set[str] = set()
+    for e in contact.emails:
+        addr = _sanitize_graph_email_address(getattr(e, "email", e))
+        if not addr:
+            continue
+        key = addr.lower()
+        if key in seen_email_keys:
+            continue
+        seen_email_keys.add(key)
+        email_addresses.append({"name": display_name, "address": addr})
+    email_addresses = email_addresses[:3]
+
     mobile_phone: Optional[str] = None
     business_phones: List[str] = []
     home_phones: List[str] = []
     for p in contact.phones:
         lbl = (p.label or "").strip().lower()
+        num = (p.number or "").strip()
+        if not num:
+            continue
         if lbl in ("mobile", "cell") and mobile_phone is None:
-            mobile_phone = p.number
+            mobile_phone = num
         elif lbl == "home":
-            home_phones.append(p.number)
+            home_phones.append(num)
         else:
-            business_phones.append(p.number)
+            business_phones.append(num)
 
     payload: Dict[str, Any] = {
-        "givenName": contact.first_name,
-        "surname": contact.last_name,
+        "givenName": given_name,
+        "surname": surname,
         "displayName": display_name,
         "emailAddresses": email_addresses,
-        "businessPhones": business_phones,
-        "homePhones": home_phones,
-        "categories": canonical_groups_to_graph_categories(
-            contact, groups=groups, excluded_names=excluded_tags
-        ),
+        "businessPhones": _clean_phone_list(business_phones, max_items=2),
+        "homePhones": _clean_phone_list(home_phones, max_items=2),
     }
+    if include_categories:
+        payload["categories"] = canonical_groups_to_graph_categories(
+            contact, groups=groups, excluded_names=excluded_tags
+        )
     if contact.nick_name is not None:
         payload["nickName"] = contact.nick_name
-    if mobile_phone is not None:
+    if mobile_phone:
         payload["mobilePhone"] = mobile_phone
     if contact.notes is not None:
         payload["personalNotes"] = contact.notes
+    valid_bday = _validate_graph_birthday(getattr(contact, "birthday", None))
+    if valid_bday:
+        payload["birthday"] = valid_bday
 
     for addr in contact.addresses:
         lbl = (addr.label or "").strip().lower()
         addr_dict = {
-            "street": addr.street or "",
-            "city": addr.city or "",
-            "state": addr.state or "",
-            "postalCode": addr.zip or "",
-            "countryOrRegion": addr.country or "",
+            "street": (addr.street or "").strip(),
+            "city": (addr.city or "").strip(),
+            "state": (addr.state or "").strip(),
+            "postalCode": (addr.zip or "").strip(),
+            "countryOrRegion": (addr.country or "").strip(),
         }
+        if not any(addr_dict.values()):
+            continue
         if lbl == "work":
             payload["businessAddress"] = addr_dict
         elif "homeAddress" not in payload:
             payload["homeAddress"] = addr_dict
 
-    return payload
+    return sanitize_graph_contact_payload(payload)
 
 
 def build_contact_groups_from_m365_categories(
@@ -744,6 +929,7 @@ class M365GraphClient:
         payload = canonical_to_graph_payload(
             contact, groups=groups, excluded_tags=excluded_tags
         )
+        display_name = str(payload.get("displayName") or "Unnamed Contact")
         existing_link = contact.links.get("m365")
         prev_avatar_hash = existing_link.last_synced_avatar_hash if existing_link else None
         target_id = remote_id or (
@@ -757,15 +943,81 @@ class M365GraphClient:
                     headers=headers,
                     json=payload,
                 )
+                if resp.status_code in (409, 412):
+                    get_resp = await client.get(
+                        f"{GRAPH_API_BASE}/me/contacts/{target_id}",
+                        headers={"Authorization": f"Bearer {access_token}"},
+                    )
+                    if get_resp.status_code == 404:
+                        resp = get_resp
+                    else:
+                        retry_headers = dict(headers)
+                        if get_resp.status_code == 200:
+                            fresh_data = get_resp.json()
+                            fresh_etag = fresh_data.get("@odata.etag")
+                            if fresh_etag:
+                                retry_headers["If-Match"] = str(fresh_etag)
+                            refreshed_etag = fresh_etag or fresh_data.get("changeKey")
+                            if refreshed_etag and existing_link is not None:
+                                existing_link.etag = str(refreshed_etag)
+                        resp = await client.patch(
+                            f"{GRAPH_API_BASE}/me/contacts/{target_id}",
+                            headers=retry_headers,
+                            json=payload,
+                        )
+                if resp.status_code == 404:
+                    log_event(
+                        "WARN",
+                        "m365",
+                        "push",
+                        f"Microsoft Graph contact '{display_name}' ({target_id}) returned 404; recreating via POST",
+                        details={"contact_id": str(contact.id), "stale_remote_id": target_id},
+                        category="sync",
+                        affected_contacts=[{"id": str(contact.id), "name": display_name}],
+                    )
+                    target_id = None
+                    resp = await client.post(
+                        f"{GRAPH_API_BASE}/me/contacts",
+                        headers=headers,
+                        json=payload,
+                    )
             else:
                 resp = await client.post(
                     f"{GRAPH_API_BASE}/me/contacts",
                     headers=headers,
                     json=payload,
                 )
+            if resp.status_code >= 400:
+                err_msg = format_graph_api_error(
+                    resp,
+                    action="Microsoft Graph push",
+                    contact_name=display_name,
+                )
+                is_per_contact = resp.status_code in _GRAPH_PER_CONTACT_STATUS_CODES
+                log_event(
+                    "WARN" if is_per_contact else "ERROR",
+                    "m365",
+                    "push",
+                    err_msg,
+                    details={
+                        "contact_id": str(contact.id),
+                        "contact_name": display_name,
+                        "status_code": resp.status_code,
+                        "response_body": (resp.text or "")[:300],
+                    },
+                    category="sync",
+                    affected_contacts=[{"id": str(contact.id), "name": display_name}],
+                )
+                if is_per_contact:
+                    raise GraphPerContactError(err_msg)
+                raise RuntimeError(err_msg)
             if not (200 <= resp.status_code < 300):
                 raise RuntimeError(
-                    f"Microsoft Graph contact upsert failed (HTTP {resp.status_code})"
+                    format_graph_api_error(
+                        resp,
+                        action="Microsoft Graph push",
+                        contact_name=display_name,
+                    )
                 )
             data = resp.json()
             new_id = str(data.get("id") or target_id or "").strip()
