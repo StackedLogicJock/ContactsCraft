@@ -20,6 +20,11 @@ bridge/.env
 bridge/credentials.json
 bridge/token.json
 
+# Contact Exports, Backups & Diagnostics
+*.vcf
+*.csv
+*diagnostics*.txt
+
 # OS & Editor Artifacts
 .DS_Store
 capture/
