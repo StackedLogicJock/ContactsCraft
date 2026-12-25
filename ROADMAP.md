@@ -17,8 +17,13 @@ ContactsCraft is a local-first, open-source contact manager, multi-provider sync
 3. **Additional Sync Providers:**
    - **Generic CardDAV & Yahoo Contacts:** Add a configurable CardDAV connector (supporting Yahoo Contacts via app-specific password, Fastmail, Nextcloud, Synology, and Radicale).
    - **Proton Contacts:** `.vcf` import/export is supported today; live sync will be evaluated if Proton exposes CardDAV in Proton Mail Bridge or a public Contacts API.
-4. **Optional AI & MCP Integration (Bring Your Own Assistant):**
+4. **Core Sync & Contact Management Enhancements:**
+   - **Selective Sync / Account Scoping:** Route specific groups or tags to specific accounts (e.g., keep `Work` in Microsoft 365 and `Personal` in iCloud/Google without cross-polluting corporate directories).
+   - **Menu Bar / System Tray & Background Sync:** Run quiet scheduled syncs (`auto_sync_minutes`) from the macOS Menu Bar or Windows System Tray with native status badges and quick actions.
+   - **Sync Dry-Run Preview & Recently Deleted (Trash):** Preview exact creates, updates, and deletions per provider before running **Sync Now**, plus a 30-day Trash view for easy recovery.
+   - **Extended vCard Fields & Local Scanning:** Add Website/Social URLs, Anniversaries/Custom dates, Related People, and local vCard QR / business-card OCR into **Smart Fill**.
+5. **Optional AI & MCP Integration (Bring Your Own Assistant):**
    - **Local MCP Server:** Expose a permission-scoped Model Context Protocol (MCP) server so users can connect their own assistant (Ollama, Gemini, Copilot, Claude, or any MCP client) to search, organize, and suggest merges safely.
    - **BYO AI Connector:** Optional integration with local runtimes (Ollama / `llama.cpp`) or user-provided LLM endpoints for messy Smart Fill parsing, natural-language filtering, and ambiguous merge explanations—keeping the base installer lightweight.
-5. **Long-Term Craft Native Alignment:**
+6. **Long-Term Craft Native Alignment:**
    - Evaluate migrating core vCard/sync/CLI automation into Rust (`craft-libs` compatible) and an optional native `egui` interface.
