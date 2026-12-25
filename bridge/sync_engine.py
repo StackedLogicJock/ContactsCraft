@@ -113,7 +113,9 @@ from bridge.models import (
     ProviderType,
 )
 
-STATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".state")
+STATE_DIR = os.environ.get("CONTACTSCRAFT_STATE_DIR") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), ".state"
+)
 HUB_STATE_PATH = os.path.join(STATE_DIR, "hub_state.json")
 MASS_DELETE_THRESHOLD = 25
 

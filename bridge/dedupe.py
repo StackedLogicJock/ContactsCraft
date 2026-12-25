@@ -64,8 +64,8 @@ def _pure_jaro_winkler(s1: str, s2: str, prefix_weight: float = 0.1) -> float:
     return jaro + prefix * prefix_weight * (1.0 - jaro)
 
 IGNORED_STATE_PATH = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    ".state",
+    os.environ.get("CONTACTSCRAFT_STATE_DIR")
+    or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".state"),
     "ignored_duplicates.json",
 )
 DEFAULT_BACKUP_DIR = "~/Backups/Contacts"

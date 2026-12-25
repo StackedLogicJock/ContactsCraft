@@ -68,3 +68,49 @@ jobs:
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck packaging/macos/*.sh packaging/linux/*.sh
           fi
+
+  package-macos:
+    needs: [backend-tests, frontend-build, packaging-lint]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Build & verify macOS .dmg
+        run: |
+          ./packaging/macos/package.sh 0.1.0
+          ./packaging/macos/verify.sh
+          ./packaging/macos/dmg.sh 0.1.0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ContactsCraft-macos-dmg
+          path: dist/macos/ContactsCraft-0.1.0-macos.dmg
+
+  package-windows:
+    needs: [backend-tests, frontend-build, packaging-lint]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Build & verify Windows bundle
+        shell: pwsh
+        run: |
+          ./packaging/windows/package.ps1 -Version 0.1.0
+          ./packaging/windows/verify.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ContactsCraft-windows-zip
+          path: dist/windows/ContactsCraft-0.1.0-windows.zip

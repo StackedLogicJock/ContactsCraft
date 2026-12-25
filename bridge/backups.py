@@ -35,7 +35,9 @@ VALID_BACKUP_PROVIDERS: Tuple[str, ...] = ("macos", "icloud", "google", "m365", 
 CLOUD_PROVIDERS: Tuple[str, ...] = ("macos", "icloud", "google", "m365")
 VALID_BACKUP_REASONS: Tuple[str, ...] = ("pre_sync", "pre_merge", "pre_import", "manual")
 
-STATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".state")
+STATE_DIR = os.environ.get("CONTACTSCRAFT_STATE_DIR") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), ".state"
+)
 BACKUP_SETTINGS_PATH = os.path.join(STATE_DIR, "backup_settings.json")
 
 _SNAPSHOT_FILENAME_RE = re.compile(

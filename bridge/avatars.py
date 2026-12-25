@@ -11,7 +11,9 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 from PIL import Image, ImageOps
 
-STATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".state")
+STATE_DIR = os.environ.get("CONTACTSCRAFT_STATE_DIR") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), ".state"
+)
 AVATARS_DIR = os.path.join(STATE_DIR, "avatars")
 AVATARS_HISTORY_DIR = os.path.join(AVATARS_DIR, "history")
 MAX_AVATAR_DIMENSION = 256

@@ -16,8 +16,6 @@ fi
 for required_path in \
   "${PLIST}" \
   "${APP_BUNDLE}/Contents/MacOS/ContactsCraft" \
-  "${APP_BUNDLE}/Contents/Resources/app/index.html" \
-  "${APP_BUNDLE}/Contents/Resources/bridge/server.py" \
   "${APP_BUNDLE}/Contents/Resources/LICENSE-MIT" \
   "${APP_BUNDLE}/Contents/Resources/LICENSE-APACHE" \
   "${APP_BUNDLE}/Contents/Resources/NOTICE"; do

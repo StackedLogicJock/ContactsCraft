@@ -5,9 +5,10 @@ param(
 $ErrorActionPreference = "Stop"
 
 $RootDir = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$OutDir = Join-Path $RootDir "dist\windows\ContactsCraft"
-$AppOut = Join-Path $OutDir "app"
-$BridgeOut = Join-Path $OutDir "bridge"
+$OutRoot = Join-Path $RootDir "dist\windows"
+$BuildVenv = Join-Path $OutRoot ".build-venv"
+$PyiWork = Join-Path $OutRoot ".pyi-work"
+$OutDir = Join-Path $OutRoot "ContactsCraft"
 
 Write-Host "==> Building frontend (app\dist)..."
 Push-Location (Join-Path $RootDir "app")
@@ -18,51 +19,51 @@ try {
   Pop-Location
 }
 
-Write-Host "==> Staging ContactsCraft $Version in $OutDir..."
-if (Test-Path $OutDir) {
-  Remove-Item -Recurse -Force $OutDir
+Write-Host "==> Preparing Python build environment..."
+$PyiExe = Join-Path $BuildVenv "Scripts\pyinstaller.exe"
+if (-not (Test-Path $PyiExe)) {
+  python -m venv $BuildVenv
+  $PipExe = Join-Path $BuildVenv "Scripts\pip.exe"
+  & $PipExe install --quiet --upgrade pip
+  & $PipExe install --quiet -r (Join-Path $RootDir "bridge\requirements.txt") pyinstaller pywebview
 }
-New-Item -ItemType Directory -Force -Path $AppOut, $BridgeOut | Out-Null
 
-Copy-Item -Recurse -Force (Join-Path $RootDir "app\dist\*") $AppOut
+Write-Host "==> Freezing ContactsCraft.exe with PyInstaller..."
+if (Test-Path $OutDir) { Remove-Item -Recurse -Force $OutDir }
+if (Test-Path $PyiWork) { Remove-Item -Recurse -Force $PyiWork }
+New-Item -ItemType Directory -Force -Path $OutRoot | Out-Null
 
-$ExcludedDirs = @(".state", ".venv", "__pycache__", "tests")
-Get-ChildItem -Path (Join-Path $RootDir "bridge") -Force | ForEach-Object {
-  if ($ExcludedDirs -contains $_.Name) { return }
-  $dest = Join-Path $BridgeOut $_.Name
-  if ($_.PSIsContainer) {
-    Copy-Item -Recurse -Force $_.FullName $dest
-  } elseif ($_.Extension -ne ".pyc") {
-    Copy-Item -Force $_.FullName $dest
-  }
-}
+$env:PYTHONPATH = $RootDir
+& $PyiExe `
+  --noconfirm `
+  --clean `
+  --windowed `
+  --onedir `
+  --name "ContactsCraft" `
+  --distpath $OutRoot `
+  --workpath $PyiWork `
+  --specpath $PyiWork `
+  --paths $RootDir `
+  --add-data "$(Join-Path $RootDir 'app\dist');app" `
+  --hidden-import "bridge.server" `
+  --hidden-import "bridge.sync_engine" `
+  --hidden-import "bridge.providers.macos_contacts" `
+  --hidden-import "bridge.providers.google" `
+  --hidden-import "bridge.providers.m365" `
+  --hidden-import "bridge.providers.icloud" `
+  --hidden-import "uvicorn.logging" `
+  --hidden-import "uvicorn.loops.auto" `
+  --hidden-import "uvicorn.protocols.http.auto" `
+  --hidden-import "uvicorn.lifespan.on" `
+  (Join-Path $RootDir "bridge\desktop.py")
 
 Copy-Item -Force (Join-Path $RootDir "LICENSE-MIT") $OutDir
 Copy-Item -Force (Join-Path $RootDir "LICENSE-APACHE") $OutDir
 Copy-Item -Force (Join-Path $RootDir "NOTICE") $OutDir
-
-$Launcher = @'
-@echo off
-setlocal
-set "ROOT_DIR=%~dp0"
-set "STATE_HOME=%LOCALAPPDATA%\ContactsCraft"
-set "VENV_DIR=%STATE_HOME%\venv"
-if not exist "%STATE_HOME%" mkdir "%STATE_HOME%"
-
-if not exist "%VENV_DIR%\Scripts\uvicorn.exe" (
-  python -m venv "%VENV_DIR%"
-  "%VENV_DIR%\Scripts\pip.exe" install --quiet --upgrade pip
-  "%VENV_DIR%\Scripts\pip.exe" install --quiet -r "%ROOT_DIR%bridge\requirements.txt"
-)
-
-set "PYTHONPATH=%ROOT_DIR%;%PYTHONPATH%"
-set "CONTACTSCRAFT_FRONTEND_DIR=%ROOT_DIR%app"
-start "" /b "%VENV_DIR%\Scripts\uvicorn.exe" bridge.server:app --host 127.0.0.1 --port 8765
-timeout /t 2 /nobreak >nul
-start "" "http://127.0.0.1:8765"
-'@
-
-Set-Content -Path (Join-Path $OutDir "ContactsCraft.cmd") -Value $Launcher -Encoding ASCII
 Set-Content -Path (Join-Path $OutDir "VERSION.txt") -Value $Version -Encoding UTF8
 
-Write-Host "==> Packaged $OutDir"
+$ZipPath = Join-Path $OutRoot "ContactsCraft-$Version-windows.zip"
+if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
+Compress-Archive -Path $OutDir -DestinationPath $ZipPath
+
+Write-Host "==> Packaged $OutDir and $ZipPath"

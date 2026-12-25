@@ -10,9 +10,7 @@ if (-not $BundleDir) {
 }
 
 $Required = @(
-  (Join-Path $BundleDir "ContactsCraft.cmd"),
-  (Join-Path $BundleDir "app\index.html"),
-  (Join-Path $BundleDir "bridge\server.py"),
+  (Join-Path $BundleDir "ContactsCraft.exe"),
   (Join-Path $BundleDir "LICENSE-MIT"),
   (Join-Path $BundleDir "LICENSE-APACHE"),
   (Join-Path $BundleDir "NOTICE")

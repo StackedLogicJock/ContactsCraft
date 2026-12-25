@@ -10,7 +10,9 @@ from typing import Any, Deque, Dict, List, Optional
 
 from bridge.audit_helpers import sanitize_affected_contacts, sanitize_field_changes
 
-STATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".state")
+STATE_DIR = os.environ.get("CONTACTSCRAFT_STATE_DIR") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), ".state"
+)
 LOG_FILE_PATH = os.path.join(STATE_DIR, "sync.log")
 MAX_LOG_BYTES = 2 * 1024 * 1024  # 2 MB
 BACKUP_COUNT = 3
