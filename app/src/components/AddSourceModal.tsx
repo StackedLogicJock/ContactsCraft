@@ -421,14 +421,18 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
             )}
 
             <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800/80">
-              <button type="button" onClick={handleTest} disabled={testing}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/70 disabled:opacity-50">
-                {testing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <PlugZap className="w-3.5 h-3.5" />} Test Connection
-              </button>
-              <button type="submit" disabled={saving || Boolean(exclusivityMsg)}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 shadow-sm">
-                {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />} Connect Source
-              </button>
+              {(!isOAuth || (showOAuthConfig && Boolean((creds.access_token || '').trim() || (creds.refresh_token || '').trim()))) && (
+                <>
+                  <button type="button" onClick={handleTest} disabled={testing}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/70 disabled:opacity-50">
+                    {testing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <PlugZap className="w-3.5 h-3.5" />} Test Connection
+                  </button>
+                  <button type="submit" disabled={saving || Boolean(exclusivityMsg)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 shadow-sm">
+                    {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />} Connect Source
+                  </button>
+                </>
+              )}
             </div>
           </form>
         )}

@@ -3344,6 +3344,16 @@ async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
         merged_credentials = dict(sync_engine.get_credentials(target_id))
         if credentials:
             merged_credentials.update(credentials)
+        if (
+            enabled
+            and provider_key in {"google", "m365"}
+            and not merged_credentials.get("access_token")
+            and not merged_credentials.get("refresh_token")
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Please click Sign in with Browser or provide OAuth token credentials for {provider_key}.",
+            )
         saved = sync_engine.upsert_account(new_account, credentials=merged_credentials)
         if enabled and provider_key in _APPLE_MUTUALLY_EXCLUSIVE_PAIRS:
             _enforce_apple_mutual_exclusion(provider_key)

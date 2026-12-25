@@ -72,6 +72,7 @@ _SYSTEM_GROUP_RESOURCES = frozenset(
     }
 )
 GOOGLE_OAUTH_SCOPES = [
+    "openid",
     "https://www.googleapis.com/auth/contacts",
     "https://www.googleapis.com/auth/userinfo.email",
 ]
@@ -1936,6 +1937,7 @@ def start_browser_oauth(
         )
 
     effective_scopes = list(scopes or GOOGLE_OAUTH_SCOPES)
+    os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
     resolved_client_id = (client_id or "").strip() or _read_env_value("GOOGLE_CLIENT_ID")
     resolved_client_secret = (client_secret or "").strip() or _read_env_value("GOOGLE_CLIENT_SECRET")
     cred_file = Path(credentials_path) if credentials_path else DEFAULT_GOOGLE_CREDENTIALS_PATH
