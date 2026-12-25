@@ -105,6 +105,8 @@ No Python or Node.js setup required—grab the latest build directly:
   - **Linux:** `ContactsCraft-0.1.0-linux.tar.gz` — extract and run `./contactscraft`.
 - **Latest Development Builds:** Download artifacts from the latest passing run on [**GitHub Actions CI**](https://github.com/StackedLogicJock/ContactsCraft/actions/workflows/ci.yml).
 
+> **First-Time Launch Note (macOS & Windows):** Community builds are not yet signed with paid Apple Developer ID or Windows Authenticode certificates. On **macOS**, if you see *"Apple could not verify it is free of malware"*, drag `ContactsCraft.app` to **Applications**, open **System Settings → Privacy & Security**, and click **Open Anyway** (one-time). On **Windows**, click **More info → Run anyway** if SmartScreen prompts.
+
 *(Developer? See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for running from source, running tests, and building installers.)*
 
 ---
