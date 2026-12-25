@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, ArrowUpDown, ChevronLeft, ChevronRight, GitMerge, Pin, Plus, Trash2, Users, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, ArrowUpDown, ChevronLeft, ChevronRight, GitMerge, Pencil, Pin, Plus, Trash2, Users, X } from 'lucide-react';
 import { CanonicalContact, ContactGroup, ViewPreferences } from '../types';
 import { SourceFilterId } from '../smartFilterUtils';
 import {
@@ -87,6 +87,7 @@ interface ContactsTableProps {
   onCreateNew: () => void;
   onBulkAddToGroup?: (groupId: string) => void;
   onCreateGroupForSelected?: () => void;
+  onBulkEdit?: () => void;
   onBulkDelete?: () => void;
   onMergeSelected?: () => void;
   onClearChecked?: () => void;
@@ -149,7 +150,7 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
   directICloudEnabled = false, activeSourceFilter = '', onClearSourceFilter,
   columnFilters = EMPTY_COL_FILTERS, onChangeColumnFilters, onClearColumnFilters,
   onSelectContact, onToggleCheck, onToggleCheckAll, onTogglePin, onInlineUpdate, onCreateNew,
-  onBulkAddToGroup, onCreateGroupForSelected, onBulkDelete, onMergeSelected, onClearChecked,
+  onBulkAddToGroup, onCreateGroupForSelected, onBulkEdit, onBulkDelete, onMergeSelected, onClearChecked,
 }) => {
   const [sortField, setSortField] = useState<SortField>(viewPrefs.sortBy);
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>(viewPrefs.sortBy === 'updated_at' ? 'desc' : 'asc');
@@ -588,6 +589,15 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
                 ))}
                 {onCreateGroupForSelected && <option value="__create_new__">+ Create new group...</option>}
               </select>
+            )}
+            {onBulkEdit && (
+              <button
+                type="button"
+                onClick={onBulkEdit}
+                className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md text-xs font-medium bg-white dark:bg-[#111827] border border-slate-200/90 dark:border-slate-700/80 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              >
+                <Pencil className="w-3 h-3" /> Bulk Edit
+              </button>
             )}
             {checkedIds.size >= 2 && onMergeSelected && (
               <button

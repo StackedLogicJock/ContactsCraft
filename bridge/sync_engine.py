@@ -4512,6 +4512,44 @@ class HubSyncEngine:
         }
         return (lkey in create_set) or (pkey in create_set) or ("*" in create_set)
 
+    def _contact_matches_account_scope(
+        self,
+        account: AccountConfig,
+        contact: CanonicalContact,
+        group_name_by_id: Optional[Dict[str, str]] = None,
+    ) -> bool:
+        """Return True if account profile (all/work/personal) and scoped_groups allow this contact."""
+        acc_prof = str(getattr(account, "account_profile", "all") or "all").strip().lower()
+        c_prof = str(getattr(contact, "profile", "shared") or "shared").strip().lower()
+        if acc_prof == "work" and c_prof == "personal":
+            return False
+        if acc_prof == "personal" and c_prof == "work":
+            return False
+
+        raw_scope = [str(g).strip().lower() for g in (account.scoped_groups or []) if str(g).strip()]
+        if not raw_scope:
+            return True
+        scope_set = set(raw_scope)
+        name_map = group_name_by_id or {
+            str(g.id).strip().lower(): str(g.name).strip().lower()
+            for g in (getattr(self, "groups", None) or [])
+            if getattr(g, "id", None) and getattr(g, "name", None)
+        }
+        for grp in (contact.groups or []):
+            g_low = str(grp or "").strip().lower()
+            if not g_low:
+                continue
+            if g_low in scope_set:
+                return True
+            mapped_name = name_map.get(g_low)
+            if mapped_name and mapped_name in scope_set:
+                return True
+        for tag in (contact.tags or []):
+            t_low = str(tag or "").strip().lower()
+            if t_low and t_low in scope_set:
+                return True
+        return False
+
     def is_contact_unsynced(
         self,
         contact: CanonicalContact,
@@ -4537,6 +4575,8 @@ class HubSyncEngine:
             if self._is_link_read_only(existing_link):
                 continue
             if existing_link is None or not str(existing_link.remote_id or "").strip():
+                if not self._contact_matches_account_scope(acc, contact):
+                    continue
                 if self._is_unlinked_create_queued(contact, provider_key, link_key=link_key):
                     return True
                 continue
@@ -4639,6 +4679,8 @@ class HubSyncEngine:
                         continue
                     reason: Optional[str] = None
                     if existing_link is None or not str(existing_link.remote_id or "").strip():
+                        if not self._contact_matches_account_scope(acc, contact):
+                            continue
                         if self._is_unlinked_create_queued(contact, provider_key, link_key=link_key):
                             reason = "New local contact"
                     else:
@@ -4974,7 +5016,7 @@ class HubSyncEngine:
         last_name = (contact.last_name or "").strip() or None
         has_m365 = any(a.enabled and str(a.type).lower() == "m365" for a in self.accounts.values())
 
-        if not provider_ids and not (has_m365 and (emails or phones or first_name or last_name)):
+        if not provider_ids and not (emails or phones or first_name or last_name or contact.company):
             return None
 
         now_iso = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
@@ -5006,15 +5048,116 @@ class HubSyncEngine:
             display_name=display_name,
             first_name=first_name,
             last_name=last_name,
+            company=contact.company,
             emails=emails,
             phones=phones,
             provider_ids=provider_ids,
             links=links,
             deleted_provider_ids={},
             deleted_at=now_iso,
+            snapshot=contact.model_dump(mode="json"),
         )
         self.deleted_contacts.append(tombstone)
         return tombstone
+
+    TRASH_RETENTION_DAYS = 90
+
+    @staticmethod
+    def _parse_tombstone_age_days(deleted_at: str) -> int:
+        try:
+            dt = datetime.datetime.fromisoformat(str(deleted_at).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            delta = datetime.datetime.now(tz=datetime.timezone.utc) - dt
+            return max(0, int(delta.total_seconds() // 86400))
+        except Exception:
+            return 0
+
+    def prune_expired_trash(self) -> int:
+        """Remove expired (>90 days) tombstones that have no pending remote deletions."""
+        kept: List[DeletedContactTombstone] = []
+        pruned = 0
+        for t in self.deleted_contacts:
+            age = self._parse_tombstone_age_days(t.deleted_at)
+            if age > self.TRASH_RETENTION_DAYS and not t.provider_ids:
+                pruned += 1
+            else:
+                kept.append(t)
+        if pruned > 0:
+            self.deleted_contacts = kept
+        return pruned
+
+    def list_trash(self) -> List[Dict[str, Any]]:
+        """Return recoverable trashed contacts within the 90-day retention window, newest first."""
+        self.prune_expired_trash()
+        items: List[Dict[str, Any]] = []
+        for t in self.deleted_contacts:
+            age = self._parse_tombstone_age_days(t.deleted_at)
+            if age > self.TRASH_RETENTION_DAYS:
+                continue
+            items.append({
+                "contact_id": t.contact_id,
+                "display_name": t.display_name or f"{t.first_name or ''} {t.last_name or ''}".strip() or "Unnamed Contact",
+                "first_name": t.first_name or "",
+                "last_name": t.last_name or "",
+                "company": t.company,
+                "emails": list(t.emails or []),
+                "phones": list(t.phones or []),
+                "deleted_at": t.deleted_at,
+                "days_remaining": max(0, self.TRASH_RETENTION_DAYS - age),
+            })
+        items.sort(key=lambda x: str(x.get("deleted_at") or ""), reverse=True)
+        return items
+
+    def restore_from_trash(self, contact_id: str) -> Optional[CanonicalContact]:
+        """Restore a deleted contact from 90-day Trash back into the hub and queue outbound re-sync."""
+        target_id = str(contact_id or "").strip()
+        idx = next((i for i, t in enumerate(self.deleted_contacts) if t.contact_id == target_id), None)
+        if idx is None:
+            return None
+        tombstone = self.deleted_contacts.pop(idx)
+
+        if isinstance(tombstone.snapshot, dict):
+            restored = CanonicalContact.model_validate(tombstone.snapshot)
+        else:
+            restored = CanonicalContact(
+                id=uuid.UUID(tombstone.contact_id) if len(tombstone.contact_id) == 36 else uuid.uuid4(),
+                first_name=tombstone.first_name or "Unknown",
+                last_name=tombstone.last_name or "",
+                company=tombstone.company,
+                emails=[EmailEntry(label="Other", email=e) for e in (tombstone.emails or [])],
+                phones=[PhoneEntry(label="Mobile", number=p) for p in (tombstone.phones or [])],
+            )
+
+        # Clear links that were already deleted remotely so Sync re-creates them cleanly.
+        for pkey in (tombstone.deleted_provider_ids or {}).keys():
+            restored.links.pop(pkey, None)
+            restored.source_accounts.pop(pkey, None)
+
+        now_ts = datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
+        restored.updated_at = now_ts
+        restored.last_modified = now_ts
+        push_targets = [
+            str(acc.type or "").strip().lower()
+            for acc in self.active_push_accounts()
+            if self._contact_matches_account_scope(acc, restored)
+        ]
+        if push_targets:
+            self.mark_contact_dirty(restored, providers=push_targets, queue_create=True)
+
+        self.contacts.insert(0, restored)
+        return restored
+
+    def purge_trash(self, contact_id: Optional[str] = None) -> int:
+        """Permanently delete one or all items from local Trash."""
+        if contact_id is None:
+            count = len(self.deleted_contacts)
+            self.deleted_contacts = []
+            return count
+        target_id = str(contact_id).strip()
+        before = len(self.deleted_contacts)
+        self.deleted_contacts = [t for t in self.deleted_contacts if t.contact_id != target_id]
+        return before - len(self.deleted_contacts)
 
     def queue_duplicate_remote_deletions(
         self,
@@ -5909,6 +6052,9 @@ class HubSyncEngine:
                         raw_vcard=rec.raw_vcard,
                         metadata=new_meta,
                     )
+                    acc_prof = str(getattr(acc, "account_profile", "all") or "all").strip().lower()
+                    if acc_prof in ("work", "personal"):
+                        candidate.profile = acc_prof  # type: ignore[assignment]
                     candidate.last_pushed_at = pull_ts
                     candidate.source_accounts[link_key] = rec.remote_id
                     pass_name_winners[str(candidate.id)] = (
@@ -5920,6 +6066,7 @@ class HubSyncEngine:
                         str(a.id or a.type or "").strip().lower()
                         for a in self.active_push_accounts()
                         if str(a.id or a.type or "").strip().lower() != link_key
+                        and self._contact_matches_account_scope(a, candidate)
                     ]
                     if other_push_targets:
                         candidate.create_in_providers = other_push_targets
@@ -6217,6 +6364,10 @@ class HubSyncEngine:
                         provider=provider_key,
                         remote_id=str(contact.source_accounts[provider_key]).strip(),
                     )
+
+                # Selective Sync / Account Scoping: never create unlinked out-of-scope contacts in this account.
+                if existing_link is None and not self._contact_matches_account_scope(acc, contact):
+                    continue
 
                 # Echo suppression: skip outbound push only if content hash AND winning avatar are already synced
                 # and (for macOS) the stored remote_id belongs to the primary writable iCloud/Local container.

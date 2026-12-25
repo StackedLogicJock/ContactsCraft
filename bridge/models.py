@@ -8,6 +8,8 @@ GroupOriginType = Literal["local", "sync", "import"]
 BackupProvider = Union[ProviderType, Literal["unified"]]
 BackupReason = Literal["pre_sync", "pre_merge", "pre_import", "manual"]
 SyncDirection = Literal["two_way", "pull_only", "push_only", "pull", "push"]
+ContactProfile = Literal["shared", "work", "personal"]
+AccountProfile = Literal["all", "work", "personal"]
 
 
 class ProviderLink(BaseModel):
@@ -120,6 +122,7 @@ class CanonicalContact(BaseModel):
     phones: List[PhoneEntry] = Field(default_factory=list)
     addresses: List[AddressEntry] = Field(default_factory=list)
     groups: List[UUID] = Field(default_factory=list)
+    profile: ContactProfile = "shared"
     tags: List[str] = Field(
         default_factory=list,
         description="Deprecated; use unified groups instead.",
@@ -149,12 +152,14 @@ class DeletedContactTombstone(BaseModel):
     display_name: Optional[str] = None
     first_name: Optional[str] = None
     last_name: Optional[str] = None
+    company: Optional[str] = None
     emails: List[str] = Field(default_factory=list)
     phones: List[str] = Field(default_factory=list)
     provider_ids: Dict[str, str] = Field(default_factory=dict)
     links: Dict[str, ProviderLink] = Field(default_factory=dict)
     deleted_provider_ids: Dict[str, str] = Field(default_factory=dict)
     deleted_at: str
+    snapshot: Optional[Dict[str, Any]] = None
 
 
 class DuplicateCluster(BaseModel):
@@ -220,6 +225,8 @@ class AccountConfig(BaseModel):
     sync_direction: SyncDirection = "two_way"
     auto_sync_minutes: int = 15
     push_icloud_contacts: bool = False
+    account_profile: AccountProfile = "all"
+    scoped_groups: List[str] = Field(default_factory=list)
     last_error: Optional[str] = None
     status: Optional[Literal["healthy", "paused", "error"]] = None
     credentials_present: Optional[bool] = None

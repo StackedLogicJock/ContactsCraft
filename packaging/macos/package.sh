@@ -33,6 +33,9 @@ rm -rf "${APP_BUNDLE}" "${PYI_WORK}"
 mkdir -p "${OUT_DIR}"
 
 EXTRA_DATA=()
+if [[ -f "${ROOT_DIR}/assets/app-icon/hicolor/64x64/apps/contactscraft.png" ]]; then
+  EXTRA_DATA+=(--add-data "${ROOT_DIR}/assets/app-icon/hicolor/64x64/apps/contactscraft.png:assets")
+fi
 if [[ "${CONTACTSCRAFT_BUNDLE_ENV:-0}" == "1" && -s "${ROOT_DIR}/.env" ]]; then
   EXTRA_DATA+=(--add-data "${ROOT_DIR}/.env:.")
 fi
@@ -51,6 +54,8 @@ PYTHONPATH="${ROOT_DIR}" "${BUILD_VENV}/bin/pyinstaller" \
   --add-data "${ROOT_DIR}/app/dist:app" \
   ${EXTRA_DATA[@]+"${EXTRA_DATA[@]}"} \
   --hidden-import "bridge.server" \
+  --hidden-import "bridge.tray" \
+  --hidden-import "pystray" \
   --hidden-import "bridge.sync_engine" \
   --hidden-import "bridge.providers.macos_contacts" \
   --hidden-import "bridge.providers.google" \

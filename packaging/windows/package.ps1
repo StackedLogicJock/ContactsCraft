@@ -39,6 +39,11 @@ if ($env:CONTACTSCRAFT_BUNDLE_ENV -eq "1" -and (Test-Path $EnvFile) -and ((Get-I
   $ExtraArgs += "--add-data"
   $ExtraArgs += "$EnvFile;."
 }
+$WinTrayPng = Join-Path $RootDir "assets\app-icon\hicolor\64x64\apps\contactscraft.png"
+if (Test-Path $WinTrayPng) {
+  $ExtraArgs += "--add-data"
+  $ExtraArgs += "$WinTrayPng;assets"
+}
 $WinIcon = Join-Path $RootDir "assets\app-icon\contactscraft.ico"
 if (Test-Path $WinIcon) {
   $ExtraArgs += "--icon"
@@ -59,6 +64,8 @@ $env:PYTHONPATH = $RootDir
   --add-data "$(Join-Path $RootDir 'app\dist');app" `
   @ExtraArgs `
   --hidden-import "bridge.server" `
+  --hidden-import "bridge.tray" `
+  --hidden-import "pystray" `
   --hidden-import "bridge.sync_engine" `
   --hidden-import "bridge.providers.macos_contacts" `
   --hidden-import "bridge.providers.google" `

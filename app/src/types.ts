@@ -87,6 +87,7 @@ export interface CanonicalContact {
   addresses: AddressEntry[];
   groups: string[];
   group_ids?: string[];
+  profile?: 'shared' | 'work' | 'personal';
   tags?: string[];
   birthday?: string | null;
   notes?: string | null;
@@ -147,6 +148,18 @@ export interface UpdateCheckResult {
   error?: string | null;
 }
 
+export interface TrashedContact {
+  contact_id: string;
+  display_name: string;
+  first_name: string;
+  last_name: string;
+  company?: string | null;
+  emails: string[];
+  phones: string[];
+  deleted_at: string;
+  days_remaining: number;
+}
+
 export interface SyncStatus {
   provider_id: string;
   last_sync_token?: string | null;
@@ -185,6 +198,8 @@ export interface AccountConfig {
   paused?: boolean;
   sync_direction: SyncDirection;
   auto_sync_minutes?: number;
+  account_profile?: 'all' | 'work' | 'personal';
+  scoped_groups?: string[];
   last_error?: string | null;
   status?: 'healthy' | 'paused' | 'error';
   credentials_present?: boolean;

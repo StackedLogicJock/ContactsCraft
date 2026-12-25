@@ -13,6 +13,7 @@ from bridge.models import (
     AccountConfig,
     BackupSettings,
     CanonicalContact,
+    ContactGroup,
     EmailEntry,
     PhoneEntry,
     ProviderLink,
@@ -452,6 +453,143 @@ class TestSyncEngineAndDedupe(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(engine.is_remote_id_tombstoned("google", "people/g-drop"))
             self.assertFalse(engine.is_remote_id_tombstoned("google", "people/g-keep"))
             self.assertFalse(engine.is_remote_id_tombstoned("icloud", "ic-keep"))
+
+    async def test_selective_sync_account_scoping(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "hub_state.json")
+            backup_dir = os.path.join(tmpdir, "backups")
+            ignored_path = os.path.join(tmpdir, "ignored.json")
+            adapter = _FakeSyncAdapter()
+            dedupe = ContactDeduplicator(
+                backup_dir=backup_dir, ignored_state_path=ignored_path
+            )
+            work_group = ContactGroup(name="Work")
+            family_group = ContactGroup(name="Family")
+            work_contact = CanonicalContact(
+                first_name="Alex",
+                last_name="Work",
+                emails=[EmailEntry(label="Work", email="alex.work@example.com")],
+                groups=[work_group.id],
+                dirty_providers=["google"],
+                create_in_providers=["google"],
+            )
+            family_contact = CanonicalContact(
+                first_name="Sam",
+                last_name="Family",
+                emails=[EmailEntry(label="Home", email="sam.family@example.com")],
+                groups=[family_group.id],
+                dirty_providers=["google"],
+                create_in_providers=["google"],
+            )
+            engine = HubSyncEngine(
+                state_path=state_path,
+                backup_dir=backup_dir,
+                deduplicator=dedupe,
+                adapters={"google": adapter},
+                seed_contacts=[work_contact, family_contact],
+            )
+            engine.groups = [work_group, family_group]
+            engine.accounts = {
+                "google": AccountConfig(
+                    id="google",
+                    name="Google Work",
+                    type="google",
+                    enabled=True,
+                    sync_direction="two_way",
+                    scoped_groups=["Work"],
+                    credentials={"access_token": "fake"},
+                )
+            }
+            engine._credentials["google"] = {"access_token": "fake"}
+
+            self.assertTrue(engine.is_contact_unsynced(work_contact))
+            self.assertFalse(engine.is_contact_unsynced(family_contact))
+
+            await engine.sync()
+            self.assertEqual(adapter.pushed, [str(work_contact.id)])
+
+    async def test_work_and_personal_account_isolation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "hub_state.json")
+            backup_dir = os.path.join(tmpdir, "backups")
+            ignored_path = os.path.join(tmpdir, "ignored.json")
+
+            google_work = _FakeSyncAdapter()
+            google_work.remote_records["people/gw-1"] = RemoteContactRecord(
+                provider="google",
+                remote_id="people/gw-1",
+                etag="%gw-1",
+                first_name="Maya",
+                last_name="WorkColleague",
+                emails=[EmailEntry(label="Work", email="maya@company.com")],
+            )
+            m365_work = _FakeSyncAdapter()
+            m365_work.provider = "m365"
+            icloud_personal = _FakeSyncAdapter()
+            icloud_personal.provider = "icloud"
+            icloud_personal.remote_records["ic-p-1"] = RemoteContactRecord(
+                provider="icloud",
+                remote_id="ic-p-1",
+                etag='"ic-p-1"',
+                first_name="Liam",
+                last_name="FamilyFriend",
+                emails=[EmailEntry(label="Home", email="liam@home.org")],
+            )
+
+            dedupe = ContactDeduplicator(
+                backup_dir=backup_dir, ignored_state_path=ignored_path
+            )
+            engine = HubSyncEngine(
+                state_path=state_path,
+                backup_dir=backup_dir,
+                deduplicator=dedupe,
+                adapters={
+                    "google": google_work,
+                    "m365": m365_work,
+                    "icloud": icloud_personal,
+                },
+                seed_contacts=[],
+            )
+            engine.accounts = {
+                "google": AccountConfig(
+                    id="google",
+                    name="Google (Work)",
+                    type="google",
+                    enabled=True,
+                    sync_direction="two_way",
+                    account_profile="work",
+                ),
+                "m365": AccountConfig(
+                    id="m365",
+                    name="Microsoft 365 (Work)",
+                    type="m365",
+                    enabled=True,
+                    sync_direction="two_way",
+                    account_profile="work",
+                ),
+                "icloud": AccountConfig(
+                    id="icloud",
+                    name="Apple iCloud (Personal)",
+                    type="icloud",
+                    enabled=True,
+                    sync_direction="two_way",
+                    account_profile="personal",
+                ),
+            }
+            for k in engine.accounts:
+                engine._credentials[k] = {"access_token": "fake"}
+
+            # First sync pulls Maya (Work) from Google and Liam (Personal) from iCloud.
+            await engine.sync()
+            by_first = {c.first_name: c for c in engine.contacts}
+            self.assertEqual(by_first["Maya"].profile, "work")
+            self.assertEqual(by_first["Liam"].profile, "personal")
+
+            # Maya (Work) is pushed ONLY to m365 (Work), NEVER to icloud (Personal).
+            self.assertEqual(m365_work.pushed, [str(by_first["Maya"].id)])
+            self.assertEqual(icloud_personal.pushed, [])
+            # Liam (Personal) is NEVER pushed to google (Work) or m365 (Work).
+            self.assertEqual(google_work.pushed, [])
 
 
 if __name__ == "__main__":

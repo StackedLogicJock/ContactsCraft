@@ -3,7 +3,7 @@ import {
   BackupProvider, BackupReason, BackupSettings, CanonicalContact, ContactGroup, CreateGroupRequest,
   DuplicateCluster, EmailEntry, HygieneIssue, IgnoreDuplicateResponse, ImportContactsResponse, MergeExactResponse,
   OAuthStartResponse, OAuthStatusResponse, ParsedContactPatch, PhoneEntry, ProviderId, RestoreBackupRequest,
-  RestoreBackupResponse, SmartFilter, SyncResponse, UpdateGroupRequest,
+  RestoreBackupResponse, SmartFilter, SyncResponse, TrashedContact, UpdateGroupRequest,
 } from './types';
 import { buildContactsVcf } from './exportUtils';
 import { DEMO_CONTACTS, DEMO_GROUPS } from './demoData';
@@ -18,6 +18,7 @@ const KEYS = {
   backupSettings: 'contactscraft.local.backup_settings',
   activity: 'contactscraft.local.activity',
   ignoredDups: 'contactscraft.local.ignored_dups',
+  trash: 'contactscraft.local.trash',
 } as const;
 
 const readJson = <T>(key: string, fallback: T): T => {
@@ -64,6 +65,12 @@ let snapshotsCache: Record<string, CanonicalContact[]> = readJson<Record<string,
 let settingsCache: BackupSettings = readJson<BackupSettings>(KEYS.backupSettings, DEFAULT_BACKUP_SETTINGS);
 let activityCache: ActivityEvent[] = readJson<ActivityEvent[]>(KEYS.activity, []);
 let ignoredDupKeys: Set<string> = new Set(readJson<string[]>(KEYS.ignoredDups, []));
+interface LocalTrashRecord {
+  contact: CanonicalContact;
+  deleted_at: string;
+}
+let trashCache: LocalTrashRecord[] = readJson<LocalTrashRecord[]>(KEYS.trash, []);
+const saveTrash = () => writeJson(KEYS.trash, trashCache);
 
 const saveContacts = () => writeJson(KEYS.contacts, contactsCache);
 const saveGroups = () => writeJson(KEYS.groups, groupsCache);
@@ -509,8 +516,60 @@ export const localStore = {
     saveContacts();
     groupsCache = groupsCache.map((g) => ({ ...g, members: g.members.filter((id) => id !== contactId) }));
     saveGroups();
-    if (target) pushActivity('delete', `Deleted ${target.first_name} ${target.last_name}`.trim(), 1);
+    if (target) {
+      trashCache = [{ contact: structuredClone(target), deleted_at: new Date().toISOString() }, ...trashCache];
+      saveTrash();
+      pushActivity('delete', `Deleted ${target.first_name} ${target.last_name}`.trim(), 1);
+    }
     return { status: 'deleted' };
+  },
+
+  getTrash: (): TrashedContact[] => {
+    const now = Date.now();
+    const maxMs = 90 * 86400 * 1000;
+    trashCache = trashCache.filter((item) => now - new Date(item.deleted_at).getTime() <= maxMs);
+    saveTrash();
+    return trashCache.map((item) => {
+      const ageDays = Math.max(0, Math.floor((now - new Date(item.deleted_at).getTime()) / 86400000));
+      const c = item.contact;
+      return {
+        contact_id: c.id,
+        display_name: `${c.first_name || ''} ${c.last_name || ''}`.trim() || c.company || 'Unnamed Contact',
+        first_name: c.first_name || '',
+        last_name: c.last_name || '',
+        company: c.company ?? null,
+        emails: c.emails.map((e) => e.email),
+        phones: c.phones.map((p) => p.number),
+        deleted_at: item.deleted_at,
+        days_remaining: Math.max(0, 90 - ageDays),
+      };
+    });
+  },
+
+  restoreTrashContact: (contactId: string): CanonicalContact => {
+    const idx = trashCache.findIndex((item) => item.contact.id === contactId);
+    if (idx === -1) throw new Error('Trashed contact not found');
+    const [entry] = trashCache.splice(idx, 1);
+    saveTrash();
+    const restored = { ...entry.contact, last_modified: Date.now() / 1000 };
+    contactsCache = [restored, ...contactsCache];
+    saveContacts();
+    pushActivity('restore', `Restored ${restored.first_name} ${restored.last_name}`.trim(), 1);
+    return structuredClone(restored);
+  },
+
+  purgeTrashContact: (contactId: string): { status: string; removed_count: number } => {
+    const before = trashCache.length;
+    trashCache = trashCache.filter((item) => item.contact.id !== contactId);
+    saveTrash();
+    return { status: 'purged', removed_count: before - trashCache.length };
+  },
+
+  emptyTrash: (): { status: string; removed_count: number } => {
+    const count = trashCache.length;
+    trashCache = [];
+    saveTrash();
+    return { status: 'emptied', removed_count: count };
   },
 
   getGroups: (): ContactGroup[] => structuredClone(groupsCache),
@@ -621,6 +680,113 @@ export const localStore = {
     saveGroups();
     pushActivity('group', `Added ${count} contacts to group`, count);
     return { status: 'tagged', count };
+  },
+
+  bulkUpdateContacts: (payload: {
+    contact_ids: string[];
+    company?: string | null;
+    title?: string | null;
+    profile?: 'shared' | 'work' | 'personal' | null;
+    pinned?: boolean | null;
+    notes?: string | null;
+    notes_mode?: 'keep' | 'append' | 'replace' | 'clear';
+    add_group_ids?: string[];
+    remove_group_ids?: string[];
+  }): { status: string; updated_count: number } => {
+    const idSet = new Set(payload.contact_ids);
+    if (idSet.size >= 2 && contactsCache.length > 0) createSnapshot('unified', 'manual');
+    const addGids = payload.add_group_ids ?? [];
+    const removeGidSet = new Set(payload.remove_group_ids ?? []);
+    const nowTs = Date.now() / 1000;
+    let updatedCount = 0;
+
+    contactsCache = contactsCache.map((c) => {
+      if (!idSet.has(c.id)) return c;
+      let changed = false;
+      const next = { ...c };
+
+      if (payload.company !== undefined && payload.company !== null) {
+        const val = payload.company.trim() || undefined;
+        if (next.company !== val) {
+          next.company = val;
+          changed = true;
+        }
+      }
+      if (payload.title !== undefined && payload.title !== null) {
+        const val = payload.title.trim() || undefined;
+        if (next.title !== val) {
+          next.title = val;
+          changed = true;
+        }
+      }
+      if (payload.profile) {
+        if (next.profile !== payload.profile) {
+          next.profile = payload.profile;
+          changed = true;
+        }
+      }
+      if (payload.pinned !== undefined && payload.pinned !== null) {
+        if (Boolean(next.pinned) !== payload.pinned) {
+          next.pinned = payload.pinned;
+          changed = true;
+        }
+      }
+      if (payload.notes_mode === 'clear') {
+        if (next.notes) {
+          next.notes = undefined;
+          changed = true;
+        }
+      } else if (payload.notes_mode === 'replace') {
+        const val = (payload.notes ?? '').trim() || undefined;
+        if (next.notes !== val) {
+          next.notes = val;
+          changed = true;
+        }
+      } else if (payload.notes_mode === 'append') {
+        const addition = (payload.notes ?? '').trim();
+        if (addition) {
+          const existing = (next.notes ?? '').trim();
+          next.notes = existing ? `${existing}\n${addition}` : addition;
+          changed = true;
+        }
+      }
+      if (addGids.length > 0 || removeGidSet.size > 0) {
+        const prevGroups = next.groups ?? [];
+        const nextGroups = prevGroups.filter((gid) => !removeGidSet.has(gid));
+        for (const gid of addGids) {
+          if (!nextGroups.includes(gid)) nextGroups.push(gid);
+        }
+        if (nextGroups.length !== prevGroups.length || nextGroups.some((g, i) => g !== prevGroups[i])) {
+          next.groups = nextGroups;
+          changed = true;
+        }
+      }
+      if (!changed) return c;
+      next.last_modified = nowTs;
+      updatedCount += 1;
+      return next;
+    });
+
+    if (addGids.length > 0 || removeGidSet.size > 0) {
+      const addGidSet = new Set(addGids);
+      groupsCache = groupsCache.map((g) => {
+        let members = g.members;
+        if (removeGidSet.has(g.id)) {
+          members = members.filter((mid) => !idSet.has(mid));
+        }
+        if (addGidSet.has(g.id)) {
+          members = Array.from(new Set([...members, ...payload.contact_ids]));
+        }
+        return members === g.members ? g : { ...g, members };
+      });
+      saveGroups();
+    }
+
+    if (updatedCount > 0) {
+      saveContacts();
+      pushActivity('details', `Bulk edited ${updatedCount} ${updatedCount === 1 ? 'contact' : 'contacts'}`, updatedCount);
+    }
+    return { status: 'updated', updated_count: updatedCount };
   },
 
   getDuplicates: (): DuplicateCluster[] => computeDuplicates(),

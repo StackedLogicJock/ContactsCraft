@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, AlertTriangle, CheckCircle2, X } from 'lucide-react';
 import {
-  bulkTagContacts, checkHealth, createContact, deleteContact, deleteGroup, deleteSmartFilter,
+  bulkTagContacts, bulkUpdateContacts, checkHealth, createContact, deleteContact, deleteGroup, deleteSmartFilter,
   getAccounts, getActivity, getBackups, getBridgeMode, getContacts, getDuplicates, getGroups, getHygieneFixes, getSmartFilters,
-  getSyncStatus, importContactsFile, oauthConnectAccount, restoreBackup, triggerSync, updateContact, uploadContactAvatar,
+  getSyncStatus, getTrash, importContactsFile, oauthConnectAccount, restoreBackup, triggerSync, updateContact, uploadContactAvatar,
 } from './api';
 import {
   AccountConfig, ActivityEvent, BackupEntry, BridgeMode, CanonicalContact, ContactGroup,
@@ -33,6 +33,7 @@ import { DashboardView, SmartFilterId } from './components/DashboardView';
 import { SyncSourcesView } from './components/SyncSourcesView';
 import { isMacOSPlatform } from './components/AccountSetupHelpers';
 import { BackupsView } from './components/BackupsView';
+import { TrashView } from './components/TrashView';
 import { AddSourceModal } from './components/AddSourceModal';
 import { InspectorDrawer } from './components/InspectorDrawer';
 import { DedupeModal, DedupeModalTab } from './components/DedupeModal';
@@ -43,6 +44,7 @@ import { ConfirmDeleteGroupModal } from './components/ConfirmDeleteGroupModal';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
 import { BridgeStatusModal } from './components/BridgeStatusModal';
 import { LinkedInImportModal } from './components/LinkedInImportModal';
+import { BulkEditModal } from './components/BulkEditModal';
 import { ReconnectBanner } from './components/ReconnectBanner';
 import { SyncActivityLogPanel } from './components/SyncActivityLogPanel';
 
@@ -137,6 +139,7 @@ const App: React.FC = () => {
   const [accounts, setAccounts] = useState<AccountConfig[]>([]);
   const [activity, setActivity] = useState<ActivityEvent[]>([]);
   const [backups, setBackups] = useState<BackupEntry[]>([]);
+  const [trashCount, setTrashCount] = useState(0);
   const [activeView, setActiveView] = useState<WorkspaceView>('dashboard');
   const [smartFilter, setSmartFilter] = useState<SmartFilterId>('all');
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
@@ -169,6 +172,7 @@ const App: React.FC = () => {
   const [helpTab, setHelpTab] = useState<HelpTab>('sync');
   const [showBridgeModal, setShowBridgeModal] = useState(false);
   const [showLinkedInImport, setShowLinkedInImport] = useState(false);
+  const [showBulkEdit, setShowBulkEdit] = useState(false);
   const [addSourceOpen, setAddSourceOpen] = useState(false);
   const [addSourceProvider, setAddSourceProvider] = useState<ProviderId | null>(null);
   const [reconnectingId, setReconnectingId] = useState<string | null>(null);
@@ -240,9 +244,9 @@ const App: React.FC = () => {
       setBridgePlatform(health.health.platform);
     }
     const results = await Promise.allSettled([
-      getContacts(), getGroups(), getSmartFilters(), getDuplicates(), getAccounts(), getActivity(), getBackups(), getSyncStatus(), getHygieneFixes(),
+      getContacts(), getGroups(), getSmartFilters(), getDuplicates(), getAccounts(), getActivity(), getBackups(), getSyncStatus(), getHygieneFixes(), getTrash(),
     ]);
-    const [cRes, gRes, sfRes, dRes, aRes, actRes, bksRes, syncStatusRes, fixRes] = results;
+    const [cRes, gRes, sfRes, dRes, aRes, actRes, bksRes, syncStatusRes, fixRes, trashRes] = results;
     const firstErr = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
     if (firstErr) {
       notify(firstErr.reason instanceof Error ? firstErr.reason.message : 'Failed to load some bridge data');
@@ -253,6 +257,7 @@ const App: React.FC = () => {
     if (sfRes.status === 'fulfilled') setCustomFilters(sfRes.value);
     if (dRes.status === 'fulfilled') setDuplicates(dRes.value);
     if (fixRes.status === 'fulfilled') setHygieneFixCount(fixRes.value.length);
+    if (trashRes.status === 'fulfilled') setTrashCount(trashRes.value.length);
     if (aRes.status === 'fulfilled') setAccounts(aRes.value);
     if (actRes.status === 'fulfilled') setActivity(actRes.value);
     const bks = bksRes.status === 'fulfilled' ? bksRes.value : [];
@@ -775,6 +780,7 @@ const App: React.FC = () => {
       }
     },
     onCreateGroupForSelected: () => setGroupModal({ open: true, editing: null, initialMembers: Array.from(checkedIds) }),
+    onBulkEdit: () => setShowBulkEdit(true),
     onBulkDelete: handleBulkDelete,
     onMergeSelected: () => {
       setManualMergeIds(Array.from(checkedIds));
@@ -875,6 +881,7 @@ const App: React.FC = () => {
           noCompanyCount={hygiene.noCompany}
           hasConnectedProviders={activeProviders.length > 0}
           backupCount={backups.length}
+          trashCount={trashCount}
           onSelectView={(v) => {
             setActiveView(v);
             setSmartFilter('all');
@@ -919,6 +926,7 @@ const App: React.FC = () => {
                 isMacOS={isMacOS}
                 accounts={accounts}
                 contacts={contacts}
+                groups={groups}
                 pendingChanges={pendingChanges}
                 syncingTarget={syncingTarget}
                 autoSyncEdits={autoSyncEdits}
@@ -953,6 +961,11 @@ const App: React.FC = () => {
             ) : activeView === 'backups' ? (
               <BackupsView
                 contacts={contacts}
+                onRefreshAll={async () => { await loadAll(); }}
+                onNotify={notify}
+              />
+            ) : activeView === 'trash' ? (
+              <TrashView
                 onRefreshAll={async () => { await loadAll(); }}
                 onNotify={notify}
               />
@@ -1163,6 +1176,26 @@ const App: React.FC = () => {
         open={showLinkedInImport}
         onClose={() => setShowLinkedInImport(false)}
         onImportFile={runImportFile}
+      />
+
+      <BulkEditModal
+        open={showBulkEdit}
+        selectedIds={Array.from(checkedIds)}
+        groups={groups}
+        onClose={() => setShowBulkEdit(false)}
+        onApply={async (payload) => {
+          const r = await bulkUpdateContacts(payload);
+          setCheckedIds(new Set());
+          const refreshed = await loadAll();
+          markLocalMutation();
+          setSelectedContact((prev) => {
+            if (!prev) return prev;
+            return refreshed.contacts.find((c) => c.id === prev.id) ?? prev;
+          });
+          setActivityRefreshKey((k) => k + 1);
+          const count = typeof r.updated_count === 'number' ? r.updated_count : payload.contact_ids.length;
+          notify(`Updated ${count} ${count === 1 ? 'contact' : 'contacts'}`, { tone: 'success' });
+        }}
       />
 
       {toast && (

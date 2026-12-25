@@ -3,7 +3,7 @@ import {
   BackupReason, BackupSettings, BridgeMode, CanonicalContact, ContactGroup, CreateGroupRequest,
   DuplicateCluster, EtagConflictError, HealthResponse, HygieneIssue, IgnoreDuplicateResponse,
   ImportContactsResponse, MergeExactResponse, OAuthStartResponse, OAuthStatusResponse, ParsedContactPatch, ParseRawResponse, ProviderId,
-  PendingChangesResponse, RestoreBackupRequest, RestoreBackupResponse, SmartFilter, SyncLogEntry, SyncResponse, SyncStatusSummary, UpdateCheckResult, UpdateGroupRequest,
+  PendingChangesResponse, RestoreBackupRequest, RestoreBackupResponse, SmartFilter, SyncLogEntry, SyncResponse, SyncStatusSummary, TrashedContact, UpdateCheckResult, UpdateGroupRequest,
 } from './types';
 import { localStore, parseSignatureLocally } from './localStore';
 import { APP_VERSION } from './version';
@@ -254,6 +254,27 @@ export const uploadContactAvatar = (contactId: string, file: File): Promise<Cano
 export const deleteContact = (contactId: string): Promise<{ status: string }> =>
   withFallback(() => apiFetch<{ status: string }>(`/contacts/${encodeURIComponent(contactId)}`, { method: 'DELETE' }), () => localStore.deleteContact(contactId));
 
+export const getTrash = (): Promise<TrashedContact[]> =>
+  withFallback(() => apiFetch<TrashedContact[]>('/trash'), localStore.getTrash);
+
+export const restoreTrashContact = (contactId: string): Promise<CanonicalContact> =>
+  withFallback(
+    () => apiFetch<CanonicalContact>(`/trash/${encodeURIComponent(contactId)}/restore`, { method: 'POST' }),
+    () => localStore.restoreTrashContact(contactId),
+  );
+
+export const purgeTrashContact = (contactId: string): Promise<{ status: string; removed_count: number }> =>
+  withFallback(
+    () => apiFetch<{ status: string; removed_count: number }>(`/trash/${encodeURIComponent(contactId)}`, { method: 'DELETE' }),
+    () => localStore.purgeTrashContact(contactId),
+  );
+
+export const emptyTrash = (): Promise<{ status: string; removed_count: number }> =>
+  withFallback(
+    () => apiFetch<{ status: string; removed_count: number }>('/trash', { method: 'DELETE' }),
+    localStore.emptyTrash,
+  );
+
 export const getGroups = (): Promise<ContactGroup[]> =>
   withFallback(() => apiFetch<ContactGroup[]>('/groups'), localStore.getGroups);
 
@@ -288,6 +309,25 @@ export const createSmartFilter = (filter: SmartFilter): Promise<SmartFilter> =>
 
 export const deleteSmartFilter = (filterId: string): Promise<{ status: string; id: string }> =>
   withFallback(() => apiFetch<{ status: string; id: string }>(`/smart-filters/${encodeURIComponent(filterId)}`, { method: 'DELETE' }), () => localStore.deleteSmartFilter(filterId));
+
+export interface BulkUpdatePayload {
+  contact_ids: string[];
+  company?: string | null;
+  title?: string | null;
+  profile?: 'shared' | 'work' | 'personal' | null;
+  pinned?: boolean | null;
+  notes?: string | null;
+  notes_mode?: 'keep' | 'append' | 'replace' | 'clear';
+  add_group_ids?: string[];
+  remove_group_ids?: string[];
+}
+
+export const bulkUpdateContacts = (
+  payload: BulkUpdatePayload,
+): Promise<{ status: string; updated_count: number }> =>
+  withFallback(() => apiFetch<{ status: string; updated_count: number }>('/contacts/bulk-update', {
+    method: 'POST', body: JSON.stringify(payload),
+  }), () => localStore.bulkUpdateContacts(payload));
 
 export const bulkTagContacts = (
   contactIds: string[],

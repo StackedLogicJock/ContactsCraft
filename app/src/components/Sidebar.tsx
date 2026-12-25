@@ -9,7 +9,7 @@ import { SmartFilterId } from './DashboardView';
 import { ProviderIcon } from './ProviderIcon';
 import { APP_VERSION } from '../version';
 
-export type WorkspaceView = 'dashboard' | 'contacts' | 'sync_sources' | 'activity' | 'backups';
+export type WorkspaceView = 'dashboard' | 'contacts' | 'sync_sources' | 'activity' | 'backups' | 'trash';
 
 const SOURCE_NAV_ITEMS: {
   id: Exclude<SourceFilterId, ''>;
@@ -74,6 +74,7 @@ interface SidebarProps {
   noCompanyCount: number;
   hasConnectedProviders: boolean;
   backupCount: number;
+  trashCount?: number;
   groups: ContactGroup[];
   onSelectView: (view: WorkspaceView) => void;
   onSelectSmartFilter: (filter: SmartFilterId) => void;
@@ -116,7 +117,7 @@ const actionBtnCls = (danger = false) =>
 export const Sidebar: React.FC<SidebarProps> = ({
   activeView, smartFilter, activeSourceFilter, sourceCounts, activeProviders = [], activeGroupId, activeCustomFilterId, customFilters, customFilterCounts,
   groupMemberCounts, totalContacts, pinnedCount, duplicateCount, missingPhoneCount, missingEmailCount,
-  noCompanyCount, hasConnectedProviders, backupCount, groups, onSelectView, onSelectSmartFilter,
+  noCompanyCount, hasConnectedProviders, backupCount, trashCount = 0, groups, onSelectView, onSelectSmartFilter,
   onSelectSourceFilter, onSelectCustomFilter, onCreateSmartFilter, onEditSmartFilter, onDeleteSmartFilter,
   onSelectGroup, onCreateGroup, onEditGroup, onDeleteGroup, onOpenDuplicates, onOpenHelp, onOpenAbout,
 }) => {
@@ -156,6 +157,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button type="button" onClick={() => onSelectView('backups')} className={navCls(activeView === 'backups')}>
             <span className="flex items-center gap-2"><Archive className={iconCls(activeView === 'backups')} /> Backups</span>
             <span className={pillCls(activeView === 'backups')}>{backupCount}</span>
+          </button>
+          <button type="button" onClick={() => onSelectView('trash')} className={navCls(activeView === 'trash')}>
+            <span className="flex items-center gap-2"><Trash2 className={iconCls(activeView === 'trash')} /> Trash (90d)</span>
+            {trashCount > 0 && <span className={pillCls(activeView === 'trash')}>{trashCount}</span>}
           </button>
         </div>
 

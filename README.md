@@ -34,19 +34,23 @@
 Most people have contacts fragmented across work email, personal Gmail, iCloud, and an old phone backup—with half-updated phone numbers, duplicate cards, and mismatched lists. **ContactsCraft** brings every account together into **one unified source of truth** right on your computer:
 
 - **Unify Every Account into One Master List** — Bring together up to 5 accounts each from **Google Contacts**, **Microsoft 365 / Outlook.com**, and **Apple iCloud** (plus **Local macOS Contacts**) without switching tabs or losing track of where someone lives.
+- **Keep Work &amp; Personal Strictly Separate** — Tag any mix of accounts and contacts as **Work**, **Personal**, or **Shared**, and scope syncs to specific **Groups &amp; Lists** so corporate directories never leak into personal address books (or vice versa).
 - **Edit Once, Stay Updated Everywhere** — Update a phone number, job title, photo, or group once and let ContactsCraft keep your connected accounts in sync—with **Two-Way**, **Download Only**, or **Upload Only** control per account.
+- **Preview Before You Sync &amp; 90-Day Trash** — Inspect exact creates, updates, and deletions per provider in the **Sync Dry-Run Preview** before committing changes, and recover deleted contacts for up to **90 days** in **Trash**.
 - **Eliminate Duplicates &amp; Messy Formatting** — Automatically find exact and look-alike duplicates, preview merged results side-by-side, batch-merge exact matches in one click, and standardize phone numbers across your entire address book.
-- **Never Lose a Contact Again** — Every sync and merge is protected by automatic local `.vcf` snapshots, a mass-deletion safety guard, a field-level Activity diff timeline, and one-click restore.
+- **Never Lose a Contact Again** — Every sync, merge, and bulk edit is protected by automatic local `.vcf` snapshots, a mass-deletion safety guard, a field-level Activity diff timeline, and one-click restore.
 - **100% Private by Design** — Unlike cloud contact services, ContactsCraft runs directly on your machine. Your contacts, photos, and backups never pass through third-party servers.
 
 ---
 
 ## Power-User Tools Included
 
-- **Unified Groups & Lists** — Organize your contacts once and keep groups synced across Apple Lists, Google Labels, and Microsoft Categories.
-- **Smart Fill & Guided Imports** — Paste raw email signatures or text into **Smart Fill** to extract fields, or import `.vcf`, `.csv`, and LinkedIn `Connections.csv` files.
-- **Customizable Table & Density** — Sortable/filterable/resizable columns, **Comfy** and **Compact** row spacing, A–Z jump bar, and saved **Smart Filters**.
-- **Keyboard-First & Themeable** — Instant search (`⌘K` / `/`), quick-create (`n`), and **Light / Dark / Auto** themes.
+- **Bulk Field Editing** — Select multiple contacts and batch-update Company, Title, Workspace Separation, Pin status, Groups, or Notes in one action—with an automatic `.vcf` backup saved before changes apply.
+- **Menu Bar / System Tray &amp; Quiet Background Sync** — Keep ContactsCraft running quietly in your macOS Menu Bar or Windows/Linux System Tray with per-account scheduled background sync and one-click **Sync Now**.
+- **Unified Groups &amp; Lists** — Organize your contacts once and keep groups synced across Apple Lists, Google Labels, and Microsoft Categories.
+- **Smart Fill &amp; Guided Imports** — Paste raw email signatures or text into **Smart Fill** to extract fields, or import `.vcf`, `.csv`, and LinkedIn `Connections.csv` files.
+- **Customizable Table &amp; Density** — Sortable/filterable/resizable columns, **Comfy** and **Compact** row spacing, A–Z jump bar, and saved **Smart Filters**.
+- **Keyboard-First &amp; Themeable** — Instant search (`⌘K` / `/`), quick-create (`n`), and **Light / Dark / Auto** themes.
 
 ---
 
@@ -86,9 +90,13 @@ Most multi-account contact sync tools and personal CRM apps lock basic features 
 | **Pricing & Licensing** | **100% Free** (`MIT OR Apache-2.0`), no subscriptions or feature paywalls | Recurring monthly/annual subscription or paid per-version license |
 | **Data Privacy** | **Local-only** — contacts, photos, and `.vcf` backups stay on your machine | Often routed through or stored on vendor cloud servers |
 | **Multi-Account Sync** | Up to **5 accounts each** for Google, Microsoft 365, and iCloud + Local macOS | Often capped on free tiers or locked to one platform |
-| **Merge & Fix** | **Included** — exact & fuzzy matching, field-level preview, batch Merge All, hygiene cleanup | Often gated behind paid tiers or manual-only |
-| **Groups, Filters & Views** | Unified Groups/Labels/Categories, Smart Filters, customizable columns, Comfy/Compact density | Varies; full customization usually requires paid plan |
-| **Backups & Audit Trail** | Automatic pre-sync/pre-merge `.vcf` snapshots, 1-click restore, field-level Activity diff timeline | Limited export or paid-tier undo history |
+| **Work / Personal Isolation &amp; Scoping** | **Included** — Work/Personal/Shared profiles &amp; per-account group scoping | Rarely supported; accounts often mix together |
+| **Bulk Editing** | **Included** — Batch-edit Company, Title, Profile, Pin, Groups &amp; Notes with auto-backup | Often limited or missing on web/desktop clients |
+| **Merge &amp; Fix** | **Included** — exact &amp; fuzzy matching, field-level preview, batch Merge All, hygiene cleanup | Often gated behind paid tiers or manual-only |
+| **Dry-Run Preview &amp; Trash** | **Included** — Preview exact creates/updates/deletes before sync + **90-day Trash** | Rare; changes usually apply blindly |
+| **Menu Bar / Tray Background Sync** | **Included** — Cross-platform Menu Bar / System Tray with scheduled background sync | Often paid or single-OS only |
+| **Groups, Filters &amp; Views** | Unified Groups/Labels/Categories, Smart Filters, customizable columns, Comfy/Compact density | Varies; full customization usually requires paid plan |
+| **Backups &amp; Audit Trail** | Automatic pre-sync/pre-merge/pre-bulk-edit `.vcf` snapshots, 1-click restore, field-level Activity diff timeline | Limited export or paid-tier undo history |
 | **Platforms** | **macOS, Windows & Linux** desktop builds | Often macOS-only or web-only |
 | **Cloud Enrichment / Mobile App** | **Not included by design** (no third-party scraping; phones update via iCloud/Google/M365 sync) | Often bundled on paid SaaS plans |
 

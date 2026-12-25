@@ -1,10 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import {
-  AlertCircle, ArrowRight, CheckCircle2, CircleSlash, Download, ExternalLink, Info,
+  AlertCircle, ArrowRight, CheckCircle2, CircleSlash, Download, ExternalLink, Filter, Info,
   Loader2, Pause, Pencil, Plus, RefreshCw, Sparkles, Unplug, Upload,
 } from 'lucide-react';
 import { connectAccount, disconnectAccount, oauthConnectAccount, triggerSync } from '../api';
-import { AccountConfig, BridgeMode, CanonicalContact, ProviderId, SyncDirection, SyncingTarget } from '../types';
+import { AccountConfig, BridgeMode, CanonicalContact, ContactGroup, ProviderId, SyncDirection, SyncingTarget } from '../types';
 import { isMacOSPlatform, PROVIDERS } from './AccountSetupHelpers';
 import {
   CopilotPromptModal,
@@ -25,6 +25,7 @@ interface SyncSourcesViewProps {
   isMacOS?: boolean;
   accounts: AccountConfig[];
   contacts: CanonicalContact[];
+  groups?: ContactGroup[];
   pendingChanges?: number;
   syncingTarget: SyncingTarget;
   autoSyncEdits: boolean;
@@ -70,12 +71,13 @@ const asProvider = (val: string): ProviderId =>
   val === 'macos' || val === 'google' || val === 'icloud' || val === 'm365' ? val : 'macos';
 
 export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
-  mode, isMacOS, accounts, contacts, pendingChanges = 0, syncingTarget, autoSyncEdits, onToggleAutoSyncEdits,
+  mode, isMacOS, accounts, contacts, groups = [], pendingChanges = 0, syncingTarget, autoSyncEdits, onToggleAutoSyncEdits,
   onSyncAll, onSyncProvider, onOpenAddSource, onOpenBridgeSettings, onImportFile, onOpenLinkedInImport, onOpenActivity, onRefreshAll, onNotify,
 }) => {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [copilotModalOpen, setCopilotModalOpen] = useState(false);
   const [switchConfirm, setSwitchConfirm] = useState<AppleSwitchConfirmation | null>(null);
+  const [scopeEditorId, setScopeEditorId] = useState<string | null>(null);
   const [switchingProvider, setSwitchingProvider] = useState(false);
   const onMac = useMemo(() => isMacOS ?? isMacOSPlatform(), [isMacOS]);
   const isAnySyncing = syncingTarget !== null;
@@ -549,6 +551,45 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                           <option value="pull_only">Download Only (One-way pull)</option>
                           <option value="push_only">Upload Only (One-way push)</option>
                         </select>
+                        <select
+                          value={acc.account_profile ?? 'all'}
+                          disabled={busy}
+                          title="Keep Work and Personal contacts isolated across accounts"
+                          onChange={(e) => {
+                            const nextProf = e.target.value as 'all' | 'work' | 'personal';
+                            const label = nextProf === 'all' ? 'Shared (All)' : nextProf === 'work' ? 'Work only' : 'Personal only';
+                            updateAccount(acc, { account_profile: nextProf }, `${PROVIDERS[p].shortLabel} set to ${label}`);
+                          }}
+                          className={`text-xs font-semibold border rounded-lg px-2.5 py-1.5 transition ${
+                            acc.account_profile === 'work'
+                              ? 'bg-indigo-50 dark:bg-indigo-500/15 border-indigo-200 dark:border-indigo-500/40 text-indigo-700 dark:text-indigo-200'
+                              : acc.account_profile === 'personal'
+                                ? 'bg-teal-50 dark:bg-teal-500/15 border-teal-200 dark:border-teal-500/40 text-teal-700 dark:text-teal-200'
+                                : 'bg-slate-50 dark:bg-slate-900/70 border-slate-200 dark:border-slate-700/80 text-slate-700 dark:text-slate-200'
+                          }`}
+                        >
+                          <option value="all">Profile: All</option>
+                          <option value="work">Profile: Work</option>
+                          <option value="personal">Profile: Personal</option>
+                        </select>
+                        {(groups.length > 0 || (acc.scoped_groups?.length ?? 0) > 0) && (
+                          <button
+                            type="button"
+                            onClick={() => setScopeEditorId((prev) => (prev === acc.id ? null : acc.id))}
+                            disabled={busy}
+                            title="Choose which contact groups sync to this account"
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition ${
+                              (acc.scoped_groups?.length ?? 0) > 0
+                                ? 'border-indigo-300 dark:border-indigo-500/40 bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-200'
+                                : 'border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            <Filter className="w-3.5 h-3.5" />
+                            {(acc.scoped_groups?.length ?? 0) > 0
+                              ? `Scope: ${acc.scoped_groups!.slice(0, 2).join(', ')}${acc.scoped_groups!.length > 2 ? ` +${acc.scoped_groups!.length - 2}` : ''}`
+                              : 'Scope: All'}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => handleSyncSingle(acc)}
@@ -581,6 +622,59 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                         </button>
                       </div>
                     </div>
+
+                    {scopeEditorId === acc.id && (
+                      <div className="rounded-xl border border-indigo-200/80 dark:border-indigo-500/30 bg-indigo-50/40 dark:bg-indigo-500/10 p-3 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                            Account Scoping — choose which groups push to {acc.name || PROVIDERS[p].shortLabel}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => updateAccount(acc, { scoped_groups: [] }, `Scoped ${PROVIDERS[p].shortLabel} to all contacts`)}
+                            disabled={busy || (acc.scoped_groups?.length ?? 0) === 0}
+                            className="text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 hover:underline disabled:opacity-40"
+                          >
+                            Reset to All Contacts
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {groups.map((grp) => {
+                            const current = acc.scoped_groups ?? [];
+                            const active = current.some((g) => g.toLowerCase() === grp.name.toLowerCase() || g === grp.id);
+                            return (
+                              <button
+                                key={grp.id}
+                                type="button"
+                                disabled={busy}
+                                onClick={() => {
+                                  const next = active
+                                    ? current.filter((g) => g.toLowerCase() !== grp.name.toLowerCase() && g !== grp.id)
+                                    : [...current, grp.name];
+                                  updateAccount(
+                                    acc,
+                                    { scoped_groups: next },
+                                    next.length > 0
+                                      ? `Scoped ${PROVIDERS[p].shortLabel} to ${next.join(', ')}`
+                                      : `Scoped ${PROVIDERS[p].shortLabel} to all contacts`,
+                                  );
+                                }}
+                                className={`px-2.5 py-1 rounded-full text-xs font-medium border transition ${
+                                  active
+                                    ? 'bg-indigo-600 text-white border-indigo-600'
+                                    : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                                }`}
+                              >
+                                {grp.name}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                          When groups are selected, only contacts in those groups will be created in this account (already-linked contacts stay untouched).
+                        </p>
+                      </div>
+                    )}
 
                     {APPLE_TRADEOFF_COPY[p] && (
                       <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
@@ -715,6 +809,59 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                         </button>
                       </div>
                     </div>
+
+                    {scopeEditorId === acc.id && (
+                      <div className="rounded-xl border border-indigo-200/80 dark:border-indigo-500/30 bg-indigo-50/40 dark:bg-indigo-500/10 p-3 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                            Account Scoping — choose which groups push to {acc.name || PROVIDERS[p].shortLabel}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => updateAccount(acc, { scoped_groups: [] }, `Scoped ${PROVIDERS[p].shortLabel} to all contacts`)}
+                            disabled={busy || (acc.scoped_groups?.length ?? 0) === 0}
+                            className="text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 hover:underline disabled:opacity-40"
+                          >
+                            Reset to All Contacts
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {groups.map((grp) => {
+                            const current = acc.scoped_groups ?? [];
+                            const active = current.some((g) => g.toLowerCase() === grp.name.toLowerCase() || g === grp.id);
+                            return (
+                              <button
+                                key={grp.id}
+                                type="button"
+                                disabled={busy}
+                                onClick={() => {
+                                  const next = active
+                                    ? current.filter((g) => g.toLowerCase() !== grp.name.toLowerCase() && g !== grp.id)
+                                    : [...current, grp.name];
+                                  updateAccount(
+                                    acc,
+                                    { scoped_groups: next },
+                                    next.length > 0
+                                      ? `Scoped ${PROVIDERS[p].shortLabel} to ${next.join(', ')}`
+                                      : `Scoped ${PROVIDERS[p].shortLabel} to all contacts`,
+                                  );
+                                }}
+                                className={`px-2.5 py-1 rounded-full text-xs font-medium border transition ${
+                                  active
+                                    ? 'bg-indigo-600 text-white border-indigo-600'
+                                    : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                                }`}
+                              >
+                                {grp.name}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                          When groups are selected, only contacts in those groups will be created in this account (already-linked contacts stay untouched).
+                        </p>
+                      </div>
+                    )}
                   </div>
                 );
               })}

@@ -348,6 +348,41 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             />
           </div>
 
+          {/* Workspace Profile (Work / Personal / Shared) */}
+          <div className="border-t border-slate-100 dark:border-slate-800/80 pt-4 space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Workspace Separation</span>
+              <span className="text-[10px] text-slate-400 dark:text-slate-500">Controls which accounts sync this contact</span>
+            </div>
+            <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-900/60 p-0.5">
+              {([
+                ['shared', 'Shared (All)'],
+                ['work', 'Work'],
+                ['personal', 'Personal'],
+              ] as const).map(([val, label]) => {
+                const active = (draft.profile ?? 'shared') === val;
+                return (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => setDraft({ ...draft, profile: val })}
+                    className={`px-2.5 py-1 rounded-md text-xs font-semibold transition ${
+                      active
+                        ? val === 'work'
+                          ? 'bg-indigo-600 text-white shadow-xs'
+                          : val === 'personal'
+                            ? 'bg-teal-600 text-white shadow-xs'
+                            : 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Groups & Lists */}
           {groups.length > 0 && (
             <div className="border-t border-slate-100 dark:border-slate-800/80 pt-4 space-y-2">

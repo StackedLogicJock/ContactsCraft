@@ -939,6 +939,213 @@ class TestFastAPIWithoutMacOS(unittest.TestCase):
             self.assertFalse(same.json()["update_available"])
             self.assertEqual(same.json()["latest_version"], "0.2.0")
 
+    def test_ninety_day_trash_restore_and_purge_via_api(self):
+        import datetime
+        import bridge.server as server_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "hub_state.json")
+            backup_dir = os.path.join(tmpdir, "backups")
+            ignored_path = os.path.join(tmpdir, "ignored.json")
+            c1 = CanonicalContact(
+                first_name="Elena",
+                last_name="Rostova",
+                company="Northstar Systems",
+                emails=[EmailEntry(label="Work", email="elena@example.com")],
+                phones=[PhoneEntry(label="Mobile", number="+14155550192")],
+            )
+            c2 = CanonicalContact(
+                first_name="Marcus",
+                last_name="Vance",
+                company="CloudForge",
+                emails=[EmailEntry(label="Work", email="marcus@example.com")],
+            )
+            isolated_engine = HubSyncEngine(
+                state_path=state_path,
+                backup_dir=backup_dir,
+                deduplicator=ContactDeduplicator(
+                    backup_dir=backup_dir, ignored_state_path=ignored_path
+                ),
+                adapters={},
+                seed_contacts=[c1, c2],
+            )
+
+            with patch.object(server_mod, "sync_engine", isolated_engine), patch.object(
+                server_mod, "log_event"
+            ), patch(
+                "bridge.logger.log_event"
+            ), patch.object(
+                server_mod, "_record_activity"
+            ):
+                client = TestClient(server_mod.app)
+
+                # Delete both contacts -> move into 90-day Trash
+                self.assertEqual(client.delete(f"/contacts/{c1.id}").status_code, 200)
+                self.assertEqual(client.delete(f"/contacts/{c2.id}").status_code, 200)
+                self.assertEqual(len(isolated_engine.contacts), 0)
+
+                trash = client.get("/trash")
+                self.assertEqual(trash.status_code, 200)
+                items = trash.json()
+                self.assertEqual(len(items), 2)
+                self.assertGreaterEqual(items[0]["days_remaining"], 89)
+                self.assertLessEqual(items[0]["days_remaining"], 90)
+
+                # Restore c1
+                r_res = client.post(f"/trash/{c1.id}/restore")
+                self.assertEqual(r_res.status_code, 200, r_res.text)
+                self.assertEqual(r_res.json()["company"], "Northstar Systems")
+                self.assertEqual(len(isolated_engine.contacts), 1)
+                self.assertEqual(len(client.get("/trash").json()), 1)
+
+                # Permanently purge c2
+                p_res = client.delete(f"/trash/{c2.id}")
+                self.assertEqual(p_res.status_code, 200)
+                self.assertEqual(client.get("/trash").json(), [])
+
+                # Expired (>90 days) tombstone without pending remote_ids is pruned
+                c3 = CanonicalContact(first_name="Old", last_name="Record")
+                tomb = isolated_engine.queue_contact_deletion(c3)
+                tomb.deleted_at = (
+                    datetime.datetime.now(tz=datetime.timezone.utc)
+                    - datetime.timedelta(days=95)
+                ).isoformat()
+                self.assertEqual(client.get("/trash").json(), [])
+                self.assertEqual(len(isolated_engine.deleted_contacts), 0)
+
+    def test_background_sync_endpoints_and_due_accounts(self):
+        import time
+        import bridge.server as server_mod
+        from bridge.tray import _resolve_tray_icon_image
+
+        img = _resolve_tray_icon_image()
+        self.assertEqual(img.size, (64, 64))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "hub_state.json")
+            backup_dir = os.path.join(tmpdir, "backups")
+            ignored_path = os.path.join(tmpdir, "ignored.json")
+            isolated_engine = HubSyncEngine(
+                state_path=state_path,
+                backup_dir=backup_dir,
+                deduplicator=ContactDeduplicator(
+                    backup_dir=backup_dir, ignored_state_path=ignored_path
+                ),
+                adapters={},
+                seed_contacts=[],
+            )
+            isolated_engine.accounts["google"] = AccountConfig(
+                id="google",
+                name="Google Test",
+                type="google",
+                enabled=True,
+                auto_sync_minutes=10,
+            )
+            isolated_engine._credentials["google"] = {"access_token": "fake"}
+
+            with patch.object(server_mod, "sync_engine", isolated_engine), patch.dict(
+                server_mod._last_bg_sync_by_account,
+                {"google": time.time() - 700},
+                clear=True,
+            ):
+                client = TestClient(server_mod.app)
+                r1 = client.get("/sync/background")
+                self.assertEqual(r1.status_code, 200)
+                self.assertTrue(r1.json()["enabled"])
+                self.assertEqual(r1.json()["due_accounts"], ["google"])
+
+                r2 = client.post("/sync/background", json={"enabled": False})
+                self.assertEqual(r2.status_code, 200)
+                self.assertFalse(r2.json()["enabled"])
+                self.assertEqual(client.get("/sync/background").json()["due_accounts"], [])
+
+                client.post("/sync/background", json={"enabled": True})
+
+    def test_bulk_update_contacts_endpoint(self):
+        import bridge.server as server_mod
+        from bridge.models import ContactGroup
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "hub_state.json")
+            backup_dir = os.path.join(tmpdir, "backups")
+            ignored_path = os.path.join(tmpdir, "ignored.json")
+            c1 = CanonicalContact(
+                first_name="Ada",
+                last_name="Lovelace",
+                company="Old Co",
+                notes="Initial note",
+                profile="shared",
+            )
+            c2 = CanonicalContact(
+                first_name="Grace",
+                last_name="Hopper",
+                company="Other Co",
+                profile="personal",
+            )
+            c3 = CanonicalContact(
+                first_name="Untouched",
+                last_name="Person",
+                company="Keep Co",
+                profile="personal",
+            )
+            g_add = ContactGroup(name="Engineering", members=[])
+            g_rem = ContactGroup(name="Legacy", members=[c1.id, c2.id])
+            c1.groups = [g_rem.id]
+            c2.groups = [g_rem.id]
+
+            isolated_engine = HubSyncEngine(
+                state_path=state_path,
+                backup_dir=backup_dir,
+                deduplicator=ContactDeduplicator(
+                    backup_dir=backup_dir, ignored_state_path=ignored_path
+                ),
+                adapters={},
+                seed_contacts=[c1, c2, c3],
+            )
+
+            with patch.object(server_mod, "sync_engine", isolated_engine), patch.object(
+                server_mod, "groups_db", [g_add, g_rem]
+            ), patch.object(
+                server_mod, "create_provider_snapshot",
+                return_value=MagicMock(provider="unified", filename="pre_bulk.vcf"),
+            ):
+                client = TestClient(server_mod.app)
+                res = client.post(
+                    "/contacts/bulk-update",
+                    json={
+                        "contact_ids": [str(c1.id), str(c2.id)],
+                        "company": "Northstar Labs",
+                        "title": "Principal Engineer",
+                        "profile": "work",
+                        "pinned": True,
+                        "notes_mode": "append",
+                        "notes": "Q4 Summit",
+                        "add_group_ids": [str(g_add.id)],
+                        "remove_group_ids": [str(g_rem.id)],
+                    },
+                )
+                self.assertEqual(res.status_code, 200, res.text)
+                self.assertEqual(res.json()["updated_count"], 2)
+
+                self.assertEqual(c1.company, "Northstar Labs")
+                self.assertEqual(c1.title, "Principal Engineer")
+                self.assertEqual(c1.profile, "work")
+                self.assertTrue(c1.pinned)
+                self.assertEqual(c1.notes, "Initial note\nQ4 Summit")
+                self.assertEqual(c1.groups, [g_add.id])
+
+                self.assertEqual(c2.company, "Northstar Labs")
+                self.assertEqual(c2.notes, "Q4 Summit")
+                self.assertEqual(c2.groups, [g_add.id])
+
+                self.assertEqual(set(g_add.members), {c1.id, c2.id})
+                self.assertEqual(g_rem.members, [])
+
+                # Untouched contact remains unchanged
+                self.assertEqual(c3.company, "Keep Co")
+                self.assertEqual(c3.profile, "personal")
+                self.assertFalse(c3.pinned)
+
 
 if __name__ == "__main__":
     unittest.main()

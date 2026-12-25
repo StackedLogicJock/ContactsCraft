@@ -8,7 +8,9 @@ import os
 import re
 import sys
 import tempfile
-from typing import Any, Dict, List, Optional, Set, Tuple
+import time
+from contextlib import asynccontextmanager
+from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 from uuid import UUID, uuid4
 
 import httpx
@@ -67,6 +69,7 @@ from bridge.models import (
     BridgedContainer,
     CanonicalContact,
     ContactGroup,
+    ContactProfile,
     CreateGroupRequest,
     DuplicateCluster,
     EmailEntry,
@@ -100,7 +103,83 @@ from bridge.sync_engine import (
     normalize_phone_e164,
 )
 
-app = FastAPI(title="ContactsCraft Bridge")
+_background_sync_enabled: bool = True
+_background_sync_task: Optional[asyncio.Task] = None
+_last_bg_sync_by_account: Dict[str, float] = {}
+
+
+def _due_background_accounts(now_ts: Optional[float] = None) -> List[AccountConfig]:
+    """Return active accounts whose auto_sync_minutes interval has elapsed."""
+    if not _background_sync_enabled:
+        return []
+    now = now_ts if now_ts is not None else time.time()
+    due: List[AccountConfig] = []
+    for acc in sync_engine.accounts.values():
+        if not acc.enabled or acc.paused:
+            continue
+        interval_min = int(acc.auto_sync_minutes or 0)
+        if interval_min <= 0:
+            continue
+        ptype = str(acc.type or "").strip().lower()
+        if ptype != "macos" and not sync_engine.get_credentials(acc.id):
+            continue
+        last_ts = _last_bg_sync_by_account.get(acc.id)
+        if last_ts is None:
+            last_ts = float(sync_engine.last_synced or now)
+            _last_bg_sync_by_account[acc.id] = last_ts
+        if (now - last_ts) >= interval_min * 60:
+            due.append(acc)
+    return due
+
+
+async def _background_sync_loop() -> None:
+    """Quietly run scheduled syncs in the background without overlapping manual syncs."""
+    global _is_syncing
+    while True:
+        try:
+            await asyncio.sleep(60.0)
+            if not _background_sync_enabled:
+                continue
+            due = _due_background_accounts()
+            if not due:
+                continue
+            sync_lock = _get_sync_lock()
+            if _is_syncing or sync_lock.locked():
+                continue
+            async with sync_lock:
+                _is_syncing = True
+                try:
+                    for acc in due:
+                        _last_bg_sync_by_account[acc.id] = time.time()
+                        await sync_engine.sync(provider_filter=acc.id)
+                except Exception as exc:
+                    log_event("WARN", "hub", "background_sync", f"Quiet background sync skipped/failed: {exc}")
+                finally:
+                    _is_syncing = False
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            await asyncio.sleep(60.0)
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    global _background_sync_task
+    if os.environ.get("CONTACTSCRAFT_DISABLE_BG_SYNC") != "1":
+        _background_sync_task = asyncio.create_task(_background_sync_loop())
+    try:
+        yield
+    finally:
+        if _background_sync_task is not None:
+            _background_sync_task.cancel()
+            try:
+                await _background_sync_task
+            except asyncio.CancelledError:
+                pass
+            _background_sync_task = None
+
+
+app = FastAPI(title="ContactsCraft Bridge", lifespan=_lifespan)
 deduplicator = ContactDeduplicator()
 
 # CORS for frontend
@@ -431,6 +510,8 @@ _ACCOUNT_META_KEYS = {
     "sync_direction",
     "auto_sync_minutes",
     "push_icloud_contacts",
+    "account_profile",
+    "scoped_groups",
     "last_error",
     "stats",
     "credentials",
@@ -442,6 +523,18 @@ _ACCOUNT_META_KEYS = {
 
 class BulkDeleteRequest(BaseModel):
     contact_ids: List[UUID]
+
+
+class BulkUpdateRequest(BaseModel):
+    contact_ids: List[UUID]
+    company: Optional[str] = None
+    title: Optional[str] = None
+    profile: Optional[ContactProfile] = None
+    pinned: Optional[bool] = None
+    notes: Optional[str] = None
+    notes_mode: Literal["keep", "append", "replace", "clear"] = "keep"
+    add_group_ids: List[UUID] = Field(default_factory=list)
+    remove_group_ids: List[UUID] = Field(default_factory=list)
 
 
 class CreateBackupRequest(BaseModel):
@@ -1445,6 +1538,42 @@ async def delete_contact(contact_id: UUID):
     return {"status": "deleted", "deleted_count": deleted}
 
 
+@app.get("/trash")
+async def get_trash():
+    """List recently deleted contacts within the 90-day recovery window."""
+    return sync_engine.list_trash()
+
+
+@app.post("/trash/{contact_id}/restore", response_model=CanonicalContact)
+async def restore_trash_contact(contact_id: str):
+    """Restore a deleted contact from 90-day Trash back into the local hub."""
+    restored = sync_engine.restore_from_trash(contact_id)
+    if restored is None:
+        raise HTTPException(status_code=404, detail="Trashed contact not found")
+    sync_engine.save_state()
+    name = contact_display_name(restored)
+    _record_activity("restore", f"Restored {name} from 90-day Trash", counts={"restored": 1})
+    return restored
+
+
+@app.delete("/trash/{contact_id}")
+async def purge_trash_contact(contact_id: str):
+    """Permanently remove a contact from local Trash."""
+    removed = sync_engine.purge_trash(contact_id)
+    if removed == 0:
+        raise HTTPException(status_code=404, detail="Trashed contact not found")
+    sync_engine.save_state()
+    return {"status": "purged", "removed_count": removed}
+
+
+@app.delete("/trash")
+async def empty_trash():
+    """Permanently empty all items from local Trash."""
+    removed = sync_engine.purge_trash(None)
+    sync_engine.save_state()
+    return {"status": "emptied", "removed_count": removed}
+
+
 @app.post("/contacts/bulk-delete")
 async def bulk_delete_contacts(
     payload: BulkDeleteRequest,
@@ -1468,6 +1597,135 @@ async def bulk_delete_contacts(
     deleted = sync_engine.delete_contacts(unique_ids)
     sync_engine.save_state()
     return {"status": "deleted", "deleted_count": deleted}
+
+
+@app.post("/contacts/bulk-update")
+async def bulk_update_contacts(payload: BulkUpdateRequest):
+    unique_ids = set(payload.contact_ids)
+    if not unique_ids:
+        raise HTTPException(status_code=400, detail="contact_ids is required")
+
+    has_field_change = (
+        payload.company is not None
+        or payload.title is not None
+        or payload.profile is not None
+        or payload.pinned is not None
+        or payload.notes_mode != "keep"
+        or bool(payload.add_group_ids)
+        or bool(payload.remove_group_ids)
+    )
+    if not has_field_change:
+        return {"status": "updated", "updated_count": 0}
+
+    if len(unique_ids) >= 2 and sync_engine.contacts:
+        backup_entry = create_provider_snapshot("unified", sync_engine.contacts, reason="manual")
+        _record_activity(
+            "backup",
+            f"Pre-bulk-edit backup saved ({backup_entry.filename})",
+            counts={"contacts": len(sync_engine.contacts)},
+            details={
+                "provider": backup_entry.provider,
+                "filename": backup_entry.filename,
+                "trigger": "bulk_update",
+            },
+        )
+
+    valid_group_ids = {g.id for g in groups_db}
+    add_gids = [gid for gid in payload.add_group_ids if gid in valid_group_ids]
+    remove_gid_set = {gid for gid in payload.remove_group_ids if gid in valid_group_ids}
+    now_ts = datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
+
+    updated_count = 0
+    affected_contacts: List[Dict[str, str]] = []
+
+    for contact in sync_engine.contacts:
+        if contact.id not in unique_ids:
+            continue
+        changed = False
+
+        if payload.company is not None:
+            new_company = payload.company.strip() or None
+            if contact.company != new_company:
+                contact.company = new_company
+                changed = True
+
+        if payload.title is not None:
+            new_title = payload.title.strip() or None
+            if contact.title != new_title:
+                contact.title = new_title
+                changed = True
+
+        if payload.profile is not None and contact.profile != payload.profile:
+            contact.profile = payload.profile
+            changed = True
+
+        if payload.pinned is not None and contact.pinned != payload.pinned:
+            contact.pinned = payload.pinned
+            changed = True
+
+        if payload.notes_mode == "clear":
+            if contact.notes:
+                contact.notes = None
+                changed = True
+        elif payload.notes_mode == "replace":
+            new_notes = (payload.notes or "").strip() or None
+            if contact.notes != new_notes:
+                contact.notes = new_notes
+                changed = True
+        elif payload.notes_mode == "append":
+            addition = (payload.notes or "").strip()
+            if addition:
+                existing_notes = (contact.notes or "").strip()
+                contact.notes = f"{existing_notes}\n{addition}" if existing_notes else addition
+                changed = True
+
+        if add_gids or remove_gid_set:
+            current_groups = list(contact.groups or [])
+            new_groups = [gid for gid in current_groups if gid not in remove_gid_set]
+            for gid in add_gids:
+                if gid not in new_groups:
+                    new_groups.append(gid)
+            if new_groups != current_groups:
+                contact.groups = new_groups
+                changed = True
+
+        if changed:
+            contact.updated_at = now_ts
+            contact.last_modified = now_ts
+            updated_count += 1
+            if len(affected_contacts) < 25:
+                affected_contacts.append({"id": str(contact.id), "name": contact_display_name(contact)})
+
+    if add_gids or remove_gid_set:
+        add_gid_set = set(add_gids)
+        for grp in groups_db:
+            if grp.id in add_gid_set:
+                existing_members = set(grp.members)
+                for cid in unique_ids:
+                    if cid not in existing_members:
+                        grp.members.append(cid)
+                        existing_members.add(cid)
+            if grp.id in remove_gid_set:
+                grp.members = [mid for mid in grp.members if mid not in unique_ids]
+
+    if updated_count > 0:
+        sync_engine.save_state()
+        _record_activity(
+            "details",
+            f"Bulk edited {updated_count} {'contact' if updated_count == 1 else 'contacts'}",
+            counts={"contacts": updated_count},
+            details={"trigger": "bulk_update"},
+        )
+        log_event(
+            "INFO",
+            "unified",
+            "edit",
+            f"Bulk edited {updated_count} {'contact' if updated_count == 1 else 'contacts'}",
+            category="details",
+            affected_contacts=affected_contacts,
+        )
+
+    return {"status": "updated", "updated_count": updated_count}
 
 
 @app.post("/contacts/import")
@@ -3477,6 +3735,16 @@ async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
 
     auto_sync_minutes = config.get("auto_sync_minutes", 15)
     push_icloud_contacts = bool(config.get("push_icloud_contacts", False))
+    existing_acct = sync_engine.accounts.get(target_id)
+    raw_prof = str(config.get("account_profile") or (existing_acct.account_profile if existing_acct else "all")).strip().lower()
+    account_profile = raw_prof if raw_prof in ("all", "work", "personal") else "all"
+    raw_scoped = config.get("scoped_groups")
+    if isinstance(raw_scoped, list):
+        scoped_groups = [str(g).strip() for g in raw_scoped if str(g).strip()]
+    elif existing_acct is not None:
+        scoped_groups = list(existing_acct.scoped_groups or [])
+    else:
+        scoped_groups = []
     default_name = "macOS Contacts" if provider_key == "macos" else provider_key
     name = config.get("name", default_name)
     last_error = None if not enabled else config.get("last_error")
@@ -3546,6 +3814,8 @@ async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
         sync_direction=sync_direction,
         auto_sync_minutes=auto_sync_minutes,
         push_icloud_contacts=push_icloud_contacts,
+        account_profile=account_profile,
+        scoped_groups=scoped_groups,
         last_error=last_error,
         status="paused" if paused_flag else None,
         stats=stats,
@@ -3620,6 +3890,21 @@ async def get_sync_status():
         "active_push_providers": summary["active_push_providers"],
         "last_synced": summary["last_synced"],
     }
+
+
+@app.get("/sync/background")
+async def get_background_sync():
+    return {
+        "enabled": _background_sync_enabled,
+        "due_accounts": [a.id for a in _due_background_accounts()],
+    }
+
+
+@app.post("/sync/background")
+async def set_background_sync(payload: Dict[str, Any] = Body(default={})):
+    global _background_sync_enabled
+    _background_sync_enabled = bool(payload.get("enabled", True))
+    return {"enabled": _background_sync_enabled}
 
 
 @app.get("/sync/pending")

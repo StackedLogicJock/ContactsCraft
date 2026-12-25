@@ -120,7 +120,7 @@ export const PendingChangesPopover: React.FC<PendingChangesPopoverProps> = ({
           <div className="px-3.5 py-2.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                Pending Changes
+                Sync Dry-Run Preview
               </span>
               <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200 tabular-nums">
                 {pendingChanges}
@@ -135,6 +135,35 @@ export const PendingChangesPopover: React.FC<PendingChangesPopoverProps> = ({
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
+
+          {items.length > 0 && !loading && !error && (
+            <div className="px-3.5 py-2 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 flex flex-wrap items-center gap-2 text-[11px] font-semibold tabular-nums">
+              {(() => {
+                const creates = items.filter((i) => /new/i.test(i.reason || '')).length;
+                const deletes = items.filter((i) => /delet/i.test(i.reason || '')).length;
+                const updates = Math.max(0, items.length - creates - deletes);
+                return (
+                  <>
+                    {creates > 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                        +{creates} Create
+                      </span>
+                    )}
+                    {updates > 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300">
+                        ~{updates} Update
+                      </span>
+                    )}
+                    {deletes > 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300">
+                        -{deletes} Delete
+                      </span>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
+          )}
 
           <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80">
             {loading ? (
