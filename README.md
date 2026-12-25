@@ -97,15 +97,14 @@ Most multi-account contact sync tools and personal CRM apps lock basic features 
 ## Getting Started
 
 ### Download Desktop Installers (macOS, Windows & Linux)
-No Python or Node.js setup required—grab the latest build directly:
+No Python or Node.js setup required—download the latest release directly:
 
-- **GitHub Releases (Recommended):** [**Download Latest Release**](https://github.com/StackedLogicJock/ContactsCraft/releases/latest)
-  - **macOS:** `ContactsCraft-0.1.0-macos.dmg` — open, drag `ContactsCraft.app` to Applications, and grant **Contacts** permission when prompted.
-  - **Windows:** `ContactsCraft-0.1.0-windows.zip` — extract and double-click `ContactsCraft.exe`.
-  - **Linux:** `ContactsCraft-0.1.0-linux.tar.gz` — extract and run `./contactscraft`.
-- **Latest Development Builds:** Download artifacts from the latest passing run on [**GitHub Actions CI**](https://github.com/StackedLogicJock/ContactsCraft/actions/workflows/ci.yml).
+- [**Download Latest Release**](https://github.com/StackedLogicJock/ContactsCraft/releases/latest)
+  - **macOS (`*-macos.dmg`):** Open the disk image, drag `ContactsCraft.app` to **Applications**, and grant **Contacts** permission when prompted.
+  - **Windows (`*-windows.zip`):** Extract the zip and double-click `ContactsCraft.exe`.
+  - **Linux (`*-linux.tar.gz`):** Extract the archive and run `./contactscraft`.
 
-> **First-Time Launch Note:** **macOS** releases (`v0.1.6+`) are signed and Apple-notarized with a Developer ID certificate. **Windows** builds are not yet signed with a paid Authenticode certificate—click **More info → Run anyway** if Windows SmartScreen prompts on first launch.
+> **First-Time Launch Note:** **macOS** releases are signed and Apple-notarized with a Developer ID certificate. **Windows** builds are not yet signed with a paid Authenticode certificate—click **More info → Run anyway** if Windows SmartScreen prompts on first launch.
 
 *(Developer? See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for running from source, running tests, and building installers.)*
 
