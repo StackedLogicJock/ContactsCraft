@@ -45,6 +45,11 @@ const NAME_FORMATS: { value: ViewPreferences['nameFormat']; label: string }[] = 
   { value: 'last_first', label: 'Last, First' },
 ];
 
+const DENSITY_OPTIONS: { value: 'comfy' | 'compact'; label: string }[] = [
+  { value: 'comfy', label: 'Comfy' },
+  { value: 'compact', label: 'Compact' },
+];
+
 const SORT_OPTIONS: { value: ViewPreferences['sortBy']; label: string }[] = [
   { value: 'name', label: 'Name' },
   { value: 'company', label: 'Company' },
@@ -62,16 +67,15 @@ const secondaryBtnCls =
 
 export const HeaderBar: React.FC<HeaderBarProps> = ({
   isContactsView = true,
-  searchQuery, onSearchChange, searchInputRef, mode, syncing, pendingChanges = 0, duplicateCount, visibleCount = 0,
+  searchQuery, onSearchChange, searchInputRef, mode: _mode, syncing, pendingChanges = 0, duplicateCount, visibleCount = 0,
   viewPrefs, onChangeViewPrefs, visibleColumns = DEFAULT_VISIBLE_COLUMNS, onToggleColumn, onResetColumns,
   hasCustomColumnWidths = false, onResetColumnWidths,
   theme, onChangeTheme,
-  onSyncNow, onOpenBridgeSettings, onOpenDuplicates, onOpenSmartFilter, onOpenCommandPalette,
+  onSyncNow, onOpenBridgeSettings: _onOpenBridgeSettings, onOpenDuplicates, onOpenSmartFilter, onOpenCommandPalette,
   onExportCsv, onExportVcf, onOpenHelp, onNewContact,
 }) => {
   const [openMenu, setOpenMenu] = useState<'prefs' | 'export' | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
-  const isLive = mode === 'live';
 
   useEffect(() => {
     if (!openMenu) return;
@@ -137,16 +141,6 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
       </div>
 
       <div className="flex items-center gap-1.5 shrink-0">
-        <button
-          type="button"
-          onClick={onOpenBridgeSettings}
-          title={isLive ? 'Connected to local ContactsCraft Bridge — click to configure' : 'Running on Local Workspace storage — click to connect local bridge'}
-          className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-xs font-medium bg-slate-50/90 text-slate-700 border border-slate-200/80 hover:bg-slate-100 hover:border-slate-300 dark:bg-slate-900 dark:text-slate-200 dark:border-slate-700/80 dark:hover:bg-slate-800 dark:hover:border-slate-600 transition-colors shrink-0"
-        >
-          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${isLive ? 'bg-emerald-500' : 'bg-blue-500'}`} />
-          <span>{isLive ? 'Live Bridge' : 'Local Workspace'}</span>
-        </button>
-
         {duplicateCount > 0 && (
           <button
             type="button"
@@ -256,6 +250,30 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                     })}
                   </div>
                 </div>
+                {isContactsView && (
+                  <div>
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-1.5">Row Spacing</div>
+                    <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-slate-100/90 border border-slate-200/60 dark:bg-slate-900 dark:border-slate-700/80">
+                      {DENSITY_OPTIONS.map((opt) => {
+                        const active = (viewPrefs.density ?? 'comfy') === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => onChangeViewPrefs({ ...viewPrefs, density: opt.value })}
+                            className={`py-1 rounded-md text-xs font-medium transition-all ${
+                              active
+                                ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/80 dark:bg-slate-700 dark:text-white dark:ring-slate-600'
+                                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
                 <div>
                   <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-1">Sort Order</div>
                   <div className="space-y-0.5">

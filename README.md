@@ -64,6 +64,7 @@ Standalone packages are built automatically via GitHub Actions (no Python or Nod
 
 ## Project & Community
 
+- **User Guide:** [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 - **Architecture, Dev Setup & Tests:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - **Roadmap:** [ROADMAP.md](ROADMAP.md)
 - **Licenses & Attributions:** Dual-licensed under [LICENSE-MIT](LICENSE-MIT) or [LICENSE-APACHE](LICENSE-APACHE); see [NOTICE](NOTICE).

@@ -1,20 +1,28 @@
-import React, { useState } from 'react';
-import { ArrowLeftRight, BookOpen, Cloud, Keyboard, ShieldCheck, X } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { ArrowLeftRight, BookOpen, Check, Cloud, Copy, Info, Keyboard, ShieldCheck, X } from 'lucide-react';
 import { isMacOSPlatform } from './AccountSetupHelpers';
+import { APP_VERSION } from '../version';
+
+export type HelpTab = 'sync' | 'cloud' | 'safety' | 'about';
 
 interface HelpModalProps {
   open: boolean;
+  initialTab?: HelpTab;
   isMacOS?: boolean;
+  diagnosticsInfo?: {
+    totalContacts: number;
+    connectedSources: number;
+    isOffline: boolean;
+  };
   onClose: () => void;
   onOpenAccounts: () => void;
 }
 
-type HelpTab = 'sync' | 'cloud' | 'safety';
-
 const TABS: { id: HelpTab; label: string; icon: React.ReactNode }[] = [
-  { id: 'sync', label: 'Sync Modes & Hub Architecture', icon: <ArrowLeftRight className="w-3.5 h-3.5" /> },
-  { id: 'cloud', label: 'Cloud Account Setup Checklists', icon: <Cloud className="w-3.5 h-3.5" /> },
-  { id: 'safety', label: 'Backups, ETag & Shortcuts', icon: <Keyboard className="w-3.5 h-3.5" /> },
+  { id: 'sync', label: 'How Sync Works', icon: <ArrowLeftRight className="w-3.5 h-3.5" /> },
+  { id: 'cloud', label: 'Connecting Accounts', icon: <Cloud className="w-3.5 h-3.5" /> },
+  { id: 'safety', label: 'Backups, Safety & Shortcuts', icon: <Keyboard className="w-3.5 h-3.5" /> },
+  { id: 'about', label: 'About', icon: <Info className="w-3.5 h-3.5" /> },
 ];
 
 const SHORTCUTS: [string, string][] = [
@@ -23,11 +31,54 @@ const SHORTCUTS: [string, string][] = [
   ['Esc', 'Close active modal, help dialog, or inspector drawer'],
 ];
 
-export const HelpModal: React.FC<HelpModalProps> = ({ open, isMacOS, onClose, onOpenAccounts }) => {
-  const [tab, setTab] = useState<HelpTab>('sync');
+function detectPlatformLabel(onMac: boolean): string {
+  if (onMac) return 'macOS';
+  if (typeof navigator !== 'undefined') {
+    const ua = navigator.userAgent.toLowerCase();
+    if (ua.includes('win')) return 'Windows';
+    if (ua.includes('linux')) return 'Linux';
+  }
+  return 'Desktop / Web';
+}
+
+export const HelpModal: React.FC<HelpModalProps> = ({
+  open,
+  initialTab = 'sync',
+  isMacOS,
+  diagnosticsInfo,
+  onClose,
+  onOpenAccounts,
+}) => {
+  const [tab, setTab] = useState<HelpTab>(initialTab);
+  const [copiedDiag, setCopiedDiag] = useState(false);
   const onMac = isMacOS ?? isMacOSPlatform();
+  const platformLabel = detectPlatformLabel(onMac);
+
+  useEffect(() => {
+    if (open) {
+      setTab(initialTab);
+      setCopiedDiag(false);
+    }
+  }, [open, initialTab]);
 
   if (!open) return null;
+
+  const handleCopyDiagnostics = async () => {
+    const lines = [
+      `ContactsCraft v${APP_VERSION}`,
+      `Platform: ${platformLabel}`,
+      `Storage Mode: ${diagnosticsInfo?.isOffline ? 'Browser Offline' : 'Local Hub'}`,
+      `Connected Sources: ${diagnosticsInfo?.connectedSources ?? 0}`,
+      `Contacts in Hub: ${diagnosticsInfo?.totalContacts ?? 0}`,
+    ];
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      setCopiedDiag(true);
+      window.setTimeout(() => setCopiedDiag(false), 2000);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts.
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/50 dark:bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
@@ -69,47 +120,42 @@ export const HelpModal: React.FC<HelpModalProps> = ({ open, isMacOS, onClose, on
             <>
               <div className="rounded-xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/60 dark:bg-emerald-500/15 p-4 space-y-1.5">
                 <h3 className="text-sm font-bold text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
-                  <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" /> Why Your Contacts Stay on 127.0.0.1
+                  <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" /> Your Contacts Stay Private on Your Computer
                 </h3>
                 <p className="text-emerald-900/90 dark:text-emerald-100/90">
-                  ContactsCraft runs a private local hub on <span className="font-mono">http://127.0.0.1:8765</span>{' '}
-                  (and optional local Ollama signature parsing on <span className="font-mono">127.0.0.1:11434</span>).
-                  Your credentials, address book, and <span className="font-mono">.vcf</span> backups never touch any
-                  third-party SaaS relay — traffic goes directly from your computer to Apple, Google, or Microsoft.
+                  ContactsCraft runs privately on your own computer with no third-party server or cloud relay. Your
+                  contacts, photos, and backups go directly between your computer and Apple, Google, or Microsoft.
                 </p>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 p-3.5 space-y-1">
-                  <div className="font-bold text-slate-900 dark:text-slate-100">Two-Way Sync</div>
+                  <div className="font-bold text-slate-900 dark:text-slate-100">Two-Way Sync (Both ways)</div>
                   <p className="text-slate-600 dark:text-slate-400">
-                    Pulls remote edits into your canonical hub and pushes local changes back to the provider with ETag
-                    conflict verification.
+                    Keeps everything in sync in both directions: changes from your cloud account appear here, and edits
+                    you make here are saved back to your cloud account.
                   </p>
                 </div>
                 <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 p-3.5 space-y-1">
-                  <div className="font-bold text-slate-900 dark:text-slate-100">One-Way Pull (Read Only)</div>
+                  <div className="font-bold text-slate-900 dark:text-slate-100">Download Only (One-way pull)</div>
                   <p className="text-slate-600 dark:text-slate-400">
-                    Imports contacts from the cloud provider into ContactsCraft without ever modifying or deleting
-                    records on the remote server.
+                    Imports contacts from that account into ContactsCraft without ever changing or deleting anything in
+                    the cloud account. Great for first-time setup or read-only sources.
                   </p>
                 </div>
                 <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 p-3.5 space-y-1">
-                  <div className="font-bold text-slate-900 dark:text-slate-100">One-Way Push (Mirror Out)</div>
+                  <div className="font-bold text-slate-900 dark:text-slate-100">Upload Only (One-way push)</div>
                   <p className="text-slate-600 dark:text-slate-400">
-                    Publishes your clean, deduplicated local hub outward to a target provider while ignoring upstream
-                    edits from that provider.
+                    Sends your clean, organized contacts outward to that account without pulling changes back from it.
                   </p>
                 </div>
               </div>
 
               <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-900/60 p-4 space-y-1.5">
-                <h4 className="font-bold text-slate-900 dark:text-slate-100">Echo Suppression & Provider Links</h4>
+                <h4 className="font-bold text-slate-900 dark:text-slate-100">Smart Duplicate &amp; Loop Protection</h4>
                 <p className="text-slate-600 dark:text-slate-400">
-                  Each canonical contact stores a per-provider link (<span className="font-mono">remote_id</span>,{' '}
-                  <span className="font-mono">etag</span>, and <span className="font-mono">last_synced_hash</span>).
-                  Before pushing, the hub compares content hashes so changes pulled from iCloud or Google are not
-                  echoed back in infinite sync loops.
+                  ContactsCraft remembers what each account last synced so edits from iCloud, Google, or Microsoft 365
+                  are not bounced back and forth or duplicated on repeat syncs.
                 </p>
               </div>
 
@@ -124,11 +170,10 @@ export const HelpModal: React.FC<HelpModalProps> = ({ open, isMacOS, onClose, on
                     </span>
                   </div>
                   <div className="px-4 py-3 bg-blue-50/50 dark:bg-blue-950/25 border-b border-slate-200 dark:border-slate-700/80 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
-                    <strong>Direct Cloud Connectors</strong> (Google, Microsoft 365, Apple iCloud CardDAV) are{' '}
-                    <strong>recommended</strong> for full two-way sync, high-resolution photos, and native labels/categories.{' '}
-                    <strong>Local macOS Contacts</strong> is an <strong>optional macOS fallback</strong> for zero-setup iCloud /{' '}
-                    &ldquo;On My Mac&rdquo; cards or pulling from IT-restricted corporate Exchange / Google Workspace accounts where
-                    third-party OAuth is blocked.
+                    <strong>Direct Cloud Connectors</strong> (Google, Microsoft 365, Apple iCloud) are{' '}
+                    <strong>recommended</strong> for full two-way sync, high-resolution photos, and groups/labels.{' '}
+                    <strong>Local macOS Contacts</strong> is an optional Mac fallback for iCloud / &ldquo;On My Mac&rdquo;
+                    cards or pulling from work accounts where direct cloud sign-in is restricted.
                   </div>
                   <div className="overflow-x-auto">
                     <table className="w-full text-left border-collapse text-xs">
@@ -167,13 +212,10 @@ export const HelpModal: React.FC<HelpModalProps> = ({ open, isMacOS, onClose, on
                             Google &amp; Exchange Sync
                           </td>
                           <td className="py-2.5 px-3 align-top">
-                            Full two-way sync across <span className="font-mono text-[11px]">Two-Way</span>,{' '}
-                            <span className="font-mono text-[11px]">One-Way Pull</span>, and{' '}
-                            <span className="font-mono text-[11px]">One-Way Push</span>.
+                            Full two-way sync across Two-Way, Download Only, and Upload Only.
                           </td>
                           <td className="py-2.5 px-3 align-top">
-                            Pull-only fallback for mirrored Google/Exchange accounts (including IT-locked OAuth accounts) because Apple&apos;s{' '}
-                            <span className="font-mono text-[11px]">Contacts.framework</span> blocks cross-container writes.
+                            Download-only for Google/Exchange accounts in Apple Contacts; connect their cloud sources directly for two-way sync.
                           </td>
                         </tr>
                         <tr>
@@ -209,29 +251,28 @@ export const HelpModal: React.FC<HelpModalProps> = ({ open, isMacOS, onClose, on
           {tab === 'cloud' && (
             <div className="space-y-3.5">
               <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 p-4 space-y-1.5">
-                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">1. Apple iCloud CardDAV</h3>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">1. Apple iCloud</h3>
                 <ol className="list-decimal list-inside space-y-1 text-slate-600 dark:text-slate-400">
-                  <li>Sign in at <span className="font-mono text-slate-800 dark:text-slate-200">account.apple.com</span> and verify Two-Factor Authentication is enabled.</li>
+                  <li>Sign in at <span className="font-mono text-slate-800 dark:text-slate-200">account.apple.com</span> and make sure Two-Factor Authentication is turned on.</li>
                   <li>Go to <strong>Sign-In and Security → App-Specific Passwords</strong> and create a password for ContactsCraft.</li>
-                  <li>Enter your Apple ID, the 16-character <span className="font-mono">xxxx-xxxx-xxxx-xxxx</span> password, and <span className="font-mono">https://contacts.icloud.com</span>.</li>
+                  <li>In <strong>Sync Sources → Add Source → Apple iCloud</strong>, enter your Apple ID and that 16-character password.</li>
                 </ol>
               </div>
 
               <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 p-4 space-y-1.5">
                 <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">2. Google Contacts</h3>
                 <ol className="list-decimal list-inside space-y-1 text-slate-600 dark:text-slate-400">
-                  <li>Open <strong>Sync Sources → Add Source</strong> and click <strong>Sign in with Google</strong>.</li>
-                  <li>Approve read/write access to your Google Contacts in the browser window.</li>
-                  <li><em>Advanced / custom OAuth:</em> If you supply your own Google Cloud Desktop OAuth <span className="font-mono">credentials.json</span>, place it in <span className="font-mono">bridge/.state/</span> before signing in.</li>
+                  <li>Open <strong>Sync Sources → Add Source</strong> and click <strong>Sign in with Browser</strong>.</li>
+                  <li>Choose your Google account and approve Contacts access in the browser window.</li>
+                  <li>Repeat to add up to 5 Google accounts (each appears with its own email address).</li>
                 </ol>
               </div>
 
               <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 p-4 space-y-1.5">
                 <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">3. Microsoft 365 / Outlook.com</h3>
                 <ol className="list-decimal list-inside space-y-1 text-slate-600 dark:text-slate-400">
-                  <li>Open <strong>Sync Sources → Add Source</strong> and click <strong>Sign in with Microsoft</strong>.</li>
-                  <li>Approve <span className="font-mono">Contacts.ReadWrite</span> permission for your Microsoft account.</li>
-                  <li><em>Advanced / custom Entra app:</em> If using your own Entra app registration, configure your Client ID / Tenant ID before signing in.</li>
+                  <li>Open <strong>Sync Sources → Add Source</strong> and click <strong>Sign in with Browser</strong>.</li>
+                  <li>Sign in with your Microsoft account and approve Contacts access.</li>
                 </ol>
               </div>
 
@@ -250,21 +291,18 @@ export const HelpModal: React.FC<HelpModalProps> = ({ open, isMacOS, onClose, on
           {tab === 'safety' && (
             <div className="space-y-4">
               <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 p-4 space-y-1.5">
-                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">Automatic .vcf Backups & Restore</h3>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">Automatic Backups &amp; Restore</h3>
                 <p className="text-slate-600 dark:text-slate-400">
-                  Before destructive merges, bulk deletes, or sync writes, the local bridge writes timestamped vCard
-                  snapshots to <span className="font-mono text-slate-800 dark:text-slate-200">~/Backups/Contacts</span>. Restore any
-                  snapshot in one click from <strong>Backups</strong> in the left sidebar.
+                  Before syncs, merges, or bulk edits, ContactsCraft automatically saves a timestamped <span className="font-mono">.vcf</span> backup
+                  snapshot on your computer. You can download or restore any snapshot anytime from <strong>Backups</strong> in the left sidebar—restoring recovers contacts locally first, and cloud accounts only update when you run Sync.
                 </p>
               </div>
 
               <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 p-4 space-y-1.5">
-                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">ETag Conflict Protection & Mass-Delete Guard</h3>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">Conflict &amp; Mass-Delete Protection</h3>
                 <p className="text-slate-600 dark:text-slate-400">
-                  Every synced record tracks an ETag. If a contact changed remotely while you edited it locally, the
-                  bridge returns <span className="font-mono text-slate-800 dark:text-slate-200">HTTP 409</span> so you can load the latest
-                  version or explicitly force overwrite. Mass deletions above the safety threshold are blocked unless
-                  explicitly confirmed.
+                  If a contact is edited in two places at once, ContactsCraft protects your data from accidental overwrites.
+                  Large batches of deletions above the safety threshold are also paused automatically unless you explicitly confirm them.
                 </p>
               </div>
 
@@ -282,6 +320,63 @@ export const HelpModal: React.FC<HelpModalProps> = ({ open, isMacOS, onClose, on
                     </div>
                   ))}
                 </div>
+              </div>
+            </div>
+          )}
+
+          {tab === 'about' && (
+            <div className="space-y-4">
+              <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 p-4 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">ContactsCraft</h3>
+                    <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-500/30">
+                      v{APP_VERSION}
+                    </span>
+                  </div>
+                  <p className="text-slate-600 dark:text-slate-400 mt-0.5">
+                    Local-first contact manager, multi-provider sync hub, deduplication workspace, and backup tool.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCopyDiagnostics}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition"
+                  title="Copy version and system summary (no personal contact data)"
+                >
+                  {copiedDiag ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedDiag ? 'Copied!' : 'Copy Diagnostics'}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 p-3.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">Version</div>
+                  <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 mt-0.5">v{APP_VERSION}</div>
+                </div>
+                <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 p-3.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">Platform</div>
+                  <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 mt-0.5">{platformLabel}</div>
+                </div>
+                <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 p-3.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">License</div>
+                  <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 mt-0.5">MIT OR Apache-2.0</div>
+                </div>
+                <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 p-3.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">Privacy</div>
+                  <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 mt-0.5">Local-only · No telemetry</div>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 p-4 space-y-1.5">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">Documentation, Licensing &amp; Privacy</h3>
+                <p className="text-slate-600 dark:text-slate-400">
+                  ContactsCraft is open-source software dual-licensed under <span className="font-mono">MIT</span> or <span className="font-mono">Apache-2.0</span>.
+                  All contacts, backups, and sync records remain on your device—diagnostics copied above include only version, platform, and counts, never contact details or credentials.
+                </p>
+                <p className="text-slate-500 dark:text-slate-400 pt-1">
+                  Repository docs: <span className="font-mono">docs/USER_GUIDE.md</span> · <span className="font-mono">PRIVACY.md</span> · <span className="font-mono">SECURITY.md</span> · <span className="font-mono">NOTICE</span>
+                </p>
               </div>
             </div>
           )}

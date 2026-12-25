@@ -7,6 +7,7 @@ import { ContactGroup, ProviderId, SmartFilter } from '../types';
 import { SourceFilterCounts, SourceFilterId } from '../smartFilterUtils';
 import { SmartFilterId } from './DashboardView';
 import { ProviderIcon } from './ProviderIcon';
+import { APP_VERSION } from '../version';
 
 export type WorkspaceView = 'dashboard' | 'contacts' | 'sync_sources' | 'activity' | 'backups';
 
@@ -87,6 +88,7 @@ interface SidebarProps {
   onDeleteGroup: (id: string) => void;
   onOpenDuplicates: () => void;
   onOpenHelp: () => void;
+  onOpenAbout: () => void;
 }
 
 const navCls = (active: boolean) =>
@@ -116,7 +118,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   groupMemberCounts, totalContacts, pinnedCount, duplicateCount, missingPhoneCount, missingEmailCount,
   noCompanyCount, hasConnectedProviders, backupCount, groups, onSelectView, onSelectSmartFilter,
   onSelectSourceFilter, onSelectCustomFilter, onCreateSmartFilter, onEditSmartFilter, onDeleteSmartFilter,
-  onSelectGroup, onCreateGroup, onEditGroup, onDeleteGroup, onOpenDuplicates, onOpenHelp,
+  onSelectGroup, onCreateGroup, onEditGroup, onDeleteGroup, onOpenDuplicates, onOpenHelp, onOpenAbout,
 }) => {
   const isAllContactsActive = activeView === 'contacts' && smartFilter === 'all' && !activeSourceFilter && !activeGroupId && !activeCustomFilterId;
   const isDashboardActive = activeView === 'dashboard';
@@ -357,9 +359,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
-      <div className="p-2.5 border-t border-slate-200/70 dark:border-slate-800">
-        <button type="button" onClick={onOpenHelp} className={navCls(false)}>
-          <span className="flex items-center gap-2"><HelpCircle className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500" /> Help & Docs</span>
+      <div className="p-2.5 border-t border-slate-200/70 dark:border-slate-800 flex items-center justify-between gap-1">
+        <button type="button" onClick={onOpenHelp} className={`${navCls(false)} flex-1`}>
+          <span className="flex items-center gap-2"><HelpCircle className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500" /> Help &amp; Docs</span>
+        </button>
+        <button
+          type="button"
+          onClick={onOpenAbout}
+          title={`About ContactsCraft v${APP_VERSION}`}
+          className="px-2 h-8 rounded-lg text-[11px] font-medium text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/50 dark:hover:bg-slate-800/60 tabular-nums transition-colors shrink-0"
+        >
+          v{APP_VERSION}
         </button>
       </div>
     </aside>

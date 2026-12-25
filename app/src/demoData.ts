@@ -13,6 +13,41 @@ export const DEMO_GROUPS: ContactGroup[] = [
   { id: 'grp-inv', name: 'Investors', members: ['c-105'] },
 ];
 
+const makeDemoPortrait = (
+  bgFrom: string,
+  bgTo: string,
+  skin: string,
+  hair: string,
+  shirt: string,
+  hairStyle: 'long' | 'short' | 'bun',
+): string => {
+  const hairBack =
+    hairStyle === 'long'
+      ? `<path d="M26 42c0-15 11-26 22-26s22 11 22 26v22H26V42z" fill="${hair}"/>`
+      : hairStyle === 'bun'
+        ? `<circle cx="48" cy="14" r="9" fill="${hair}"/><path d="M28 40c0-13 9-22 20-22s20 9 20 22v10H28V40z" fill="${hair}"/>`
+        : '';
+  const hairFront =
+    hairStyle === 'short'
+      ? `<path d="M30 37c0-12 8-20 18-20s18 8 18 20c-4-6-10-9-18-9s-14 3-18 9z" fill="${hair}"/>`
+      : `<path d="M29 36c2-11 10-18 19-18s17 7 19 18c-5-5-11-8-19-8s-14 3-19 8z" fill="${hair}"/>`;
+  const svg = [
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">',
+    `<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${bgFrom}"/><stop offset="100%" stop-color="${bgTo}"/></linearGradient></defs>`,
+    '<rect width="96" height="96" rx="22" fill="url(#g)"/>',
+    hairBack,
+    `<path d="M18 96c2-19 14-28 30-28s28 9 30 28H18z" fill="${shirt}"/>`,
+    `<rect x="42" y="54" width="12" height="16" rx="6" fill="${skin}"/>`,
+    `<circle cx="48" cy="41" r="17" fill="${skin}"/>`,
+    hairFront,
+    '<circle cx="42" cy="42" r="1.8" fill="#1e293b"/>',
+    '<circle cx="54" cy="42" r="1.8" fill="#1e293b"/>',
+    '<path d="M43 49c2.5 2.5 7.5 2.5 10 0" fill="none" stroke="#1e293b" stroke-width="2" stroke-linecap="round"/>',
+    '</svg>',
+  ].join('');
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+};
+
 export const DEMO_CONTACTS: CanonicalContact[] = [
   {
     id: 'c-101',
@@ -27,6 +62,7 @@ export const DEMO_CONTACTS: CanonicalContact[] = [
     notes: 'Met at SaaS Summit. Prefers Signal or email.',
     etag: 'etag-101-v3',
     last_modified: Date.now() / 1000 - 3600,
+    avatar_url: makeDemoPortrait('#6366f1', '#3b82f6', '#f4c7a1', '#3b2820', '#1e293b', 'long'),
     source_accounts: { icloud: 'ic-991', google: 'g-442' },
     links: {
       icloud: { provider: 'icloud', remote_id: 'ic-991', etag: 'etag-101-v3' },
@@ -47,6 +83,7 @@ export const DEMO_CONTACTS: CanonicalContact[] = [
     notes: 'CardDAV sync testing partner.',
     etag: 'etag-102-v1',
     last_modified: Date.now() / 1000 - 7200,
+    avatar_url: makeDemoPortrait('#0ea5e9', '#14b8a6', '#e0a97d', '#1f2937', '#0f766e', 'short'),
     source_accounts: { google: 'g-778', m365: 'ms-120' },
     links: {
       google: { provider: 'google', remote_id: 'g-778', etag: 'etag-102-v1' },
@@ -85,6 +122,7 @@ export const DEMO_CONTACTS: CanonicalContact[] = [
     notes: 'Advising on local Ollama entity extraction.',
     etag: 'etag-104-v1',
     last_modified: Date.now() / 1000 - 14400,
+    avatar_url: makeDemoPortrait('#ec4899', '#8b5cf6', '#c6865c', '#18181b', '#4338ca', 'bun'),
     source_accounts: { icloud: 'ic-305' },
     links: { icloud: { provider: 'icloud', remote_id: 'ic-305', etag: 'etag-104-v1' } },
   },

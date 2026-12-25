@@ -165,7 +165,7 @@ export interface AccountConfig {
   add_new?: boolean;
 }
 
-export interface ViewPreferences { nameFormat: 'first_last' | 'last_first'; sortBy: 'name' | 'company' | 'updated_at'; }
+export interface ViewPreferences { nameFormat: 'first_last' | 'last_first'; sortBy: 'name' | 'company' | 'updated_at'; density?: 'comfy' | 'compact'; }
 export interface AccountTestResult {
   ok: boolean;
   provider: string;

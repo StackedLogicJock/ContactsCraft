@@ -681,6 +681,8 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
                   : isChecked
                     ? 'bg-slate-50 dark:bg-slate-900'
                     : 'bg-white dark:bg-[#111827] group-hover:bg-slate-50 dark:group-hover:bg-slate-800';
+                const isCompact = viewPrefs.density === 'compact';
+                const rowPy = isCompact ? 'py-1' : 'py-2';
                 return (
                   <tr
                     key={contact.id}
@@ -695,7 +697,7 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
                     }`}
                   >
                     <td
-                      className={`${pinLeftCols ? 'sticky left-0 z-10' : ''} w-9 min-w-[36px] py-2 pl-3 pr-1.5 border-b border-slate-100/90 dark:border-slate-800/80 transition-colors ${stickyRowBg} ${
+                      className={`${pinLeftCols ? 'sticky left-0 z-10' : ''} w-9 min-w-[36px] ${rowPy} pl-3 pr-1.5 border-b border-slate-100/90 dark:border-slate-800/80 transition-colors ${stickyRowBg} ${
                         isSelected ? 'shadow-[inset_2px_0_0_#2563EB]' : ''
                       }`}
                       onClick={(e) => e.stopPropagation()}
@@ -711,7 +713,7 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
                       />
                     </td>
                     <td
-                      className={`${pinLeftCols ? 'sticky left-9 z-10' : ''} py-2 px-2 min-w-0 border-b border-r border-slate-100/90 dark:border-slate-800/80 border-r-slate-100 dark:border-r-slate-800/80 transition-colors ${stickyRowBg}`}
+                      className={`${pinLeftCols ? 'sticky left-9 z-10' : ''} ${rowPy} px-2 min-w-0 border-b border-r border-slate-100/90 dark:border-slate-800/80 border-r-slate-100 dark:border-r-slate-800/80 transition-colors ${stickyRowBg}`}
                       onClick={
                         onInlineUpdate
                           ? (e) => {
@@ -775,13 +777,17 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
                               </button>
                             )}
                           </div>
-                          {!showingTitleColumn && (
-                            <div className="text-[11px] leading-tight mt-0.5 truncate text-slate-400 dark:text-slate-500">
-                              {extraColumns.length > 0
-                                ? (contact.title || '—')
-                                : (contact.company || primaryEmail || primaryPhone || 'No details')}
-                            </div>
-                          )}
+                          {(() => {
+                            const subtitleText = extraColumns.length > 0
+                              ? (contact.title || '')
+                              : (contact.company || primaryEmail || primaryPhone || '');
+                            if (isCompact || showingTitleColumn || !subtitleText) return null;
+                            return (
+                              <div className="text-[11px] leading-tight mt-0.5 truncate text-slate-400 dark:text-slate-500">
+                                {subtitleText}
+                              </div>
+                            );
+                          })()}
                         </div>
                       </div>
                     </td>
@@ -789,6 +795,7 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
                       <ContactExtraCell
                         key={col}
                         col={col}
+                        compact={isCompact}
                         contact={contact}
                         groups={groups}
                         directICloudEnabled={directICloudEnabled}

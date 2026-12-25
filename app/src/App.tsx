@@ -36,7 +36,7 @@ import { BackupsView } from './components/BackupsView';
 import { AddSourceModal } from './components/AddSourceModal';
 import { InspectorDrawer } from './components/InspectorDrawer';
 import { DedupeModal } from './components/DedupeModal';
-import { HelpModal } from './components/HelpModal';
+import { HelpModal, HelpTab } from './components/HelpModal';
 import { SmartFilterModal } from './components/SmartFilterModal';
 import { CreateGroupModal } from './components/CreateGroupModal';
 import { ConfirmDeleteGroupModal } from './components/ConfirmDeleteGroupModal';
@@ -164,6 +164,7 @@ const App: React.FC = () => {
   const [showDuplicates, setShowDuplicates] = useState(false);
   const [manualMergeIds, setManualMergeIds] = useState<string[] | null>(null);
   const [showHelp, setShowHelp] = useState(false);
+  const [helpTab, setHelpTab] = useState<HelpTab>('sync');
   const [showBridgeModal, setShowBridgeModal] = useState(false);
   const [showLinkedInImport, setShowLinkedInImport] = useState(false);
   const [addSourceOpen, setAddSourceOpen] = useState(false);
@@ -898,7 +899,8 @@ const App: React.FC = () => {
           onEditGroup={(grp) => setGroupModal({ open: true, editing: grp })}
           onDeleteGroup={handleDeleteGroup}
           onOpenDuplicates={() => { setManualMergeIds(null); setShowDuplicates(true); }}
-          onOpenHelp={() => setShowHelp(true)}
+          onOpenHelp={() => { setHelpTab('sync'); setShowHelp(true); }}
+          onOpenAbout={() => { setHelpTab('about'); setShowHelp(true); }}
         />
 
         <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
@@ -1131,7 +1133,13 @@ const App: React.FC = () => {
 
       <HelpModal
         open={showHelp}
+        initialTab={helpTab}
         isMacOS={isMacOS}
+        diagnosticsInfo={{
+          totalContacts: contacts.length,
+          connectedSources: activeProviders.length,
+          isOffline: mode !== 'live',
+        }}
         onClose={() => setShowHelp(false)}
         onOpenAccounts={() => { setShowHelp(false); setActiveView('sync_sources'); }}
       />

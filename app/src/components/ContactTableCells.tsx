@@ -15,6 +15,7 @@ import { ProviderBadges } from './InspectorHelpers';
 
 interface ContactExtraCellProps {
   col: Exclude<ColumnId, 'name'>;
+  compact?: boolean;
   contact: CanonicalContact;
   groups: ContactGroup[];
   directICloudEnabled: boolean;
@@ -33,6 +34,7 @@ const CELL_BORDER = 'border-b border-slate-100/90 dark:border-slate-800/80';
 
 export const ContactExtraCell: React.FC<ContactExtraCellProps> = ({
   col,
+  compact = false,
   contact,
   groups,
   directICloudEnabled,
@@ -45,6 +47,7 @@ export const ContactExtraCell: React.FC<ContactExtraCellProps> = ({
   onCommitInlineEdit,
   onCancelInlineEdit,
 }) => {
+  const pyCls = compact ? 'py-1' : 'py-2';
   const canEdit = Boolean(onStartInlineEdit && onCommitInlineEdit && onCancelInlineEdit);
 
   const renderEditableTd = (
@@ -111,8 +114,8 @@ export const ContactExtraCell: React.FC<ContactExtraCellProps> = ({
         company,
         'Company',
         'Company',
-        'py-2 px-2 text-xs text-slate-700 dark:text-slate-300 align-middle',
-        <span className="line-clamp-2 break-words whitespace-normal leading-snug">
+        `${pyCls} px-2 text-xs text-slate-700 dark:text-slate-300 align-middle`,
+        <span className={compact ? 'block truncate whitespace-nowrap' : 'line-clamp-2 break-words whitespace-normal leading-snug'}>
           {company || dash}
         </span>,
         undefined,
@@ -127,7 +130,7 @@ export const ContactExtraCell: React.FC<ContactExtraCellProps> = ({
         primaryEmail,
         'Email',
         'name@company.com',
-        'py-2 px-2 text-xs text-slate-600 dark:text-slate-400 align-middle',
+        `${pyCls} px-2 text-xs text-slate-600 dark:text-slate-400 align-middle`,
         <span className="block truncate">{primaryEmail || dash}</span>,
         undefined,
         primaryEmail || undefined,
@@ -141,7 +144,7 @@ export const ContactExtraCell: React.FC<ContactExtraCellProps> = ({
         primaryPhone,
         'Phone',
         '+1 555 0100',
-        'py-2 px-2 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap align-middle',
+        `${pyCls} px-2 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap align-middle`,
         <span className="block truncate">{primaryPhone || dash}</span>,
         'font-mono text-[11px]',
         primaryPhone || undefined,
@@ -151,13 +154,13 @@ export const ContactExtraCell: React.FC<ContactExtraCellProps> = ({
     case 'groups': {
       const entries = getContactGroupEntries(contact, groups);
       if (entries.length === 0) {
-        return <td className={`${CELL_BORDER} py-2 px-2 text-xs align-middle`}>{dash}</td>;
+        return <td className={`${CELL_BORDER} ${pyCls} px-2 text-xs align-middle`}>{dash}</td>;
       }
       const visible = entries.slice(0, 3);
       const overflow = entries.length - visible.length;
       const allNames = entries.map((e) => e.name).join(', ');
       return (
-        <td className={`${CELL_BORDER} py-2 px-2 align-middle`} title={allNames}>
+        <td className={`${CELL_BORDER} ${pyCls} px-2 align-middle`} title={allNames}>
           <div className="flex flex-wrap items-center gap-1">
             {visible.map((entry) => {
               const isFiltered = activeGroupFilterIds.includes(entry.id);
@@ -200,7 +203,7 @@ export const ContactExtraCell: React.FC<ContactExtraCellProps> = ({
         city,
         'City',
         'City',
-        'py-2 px-2 text-xs text-slate-700 dark:text-slate-300 align-middle',
+        `${pyCls} px-2 text-xs text-slate-700 dark:text-slate-300 align-middle`,
         <span className="block truncate">{city || dash}</span>,
         undefined,
         city || undefined,
@@ -210,7 +213,7 @@ export const ContactExtraCell: React.FC<ContactExtraCellProps> = ({
     case 'region': {
       const region = getContactRegion(contact);
       return (
-        <td className={`${CELL_BORDER} py-2 px-2 text-xs text-slate-600 dark:text-slate-400 truncate align-middle`} title={region || undefined}>
+        <td className={`${CELL_BORDER} ${pyCls} px-2 text-xs text-slate-600 dark:text-slate-400 truncate align-middle`} title={region || undefined}>
           {region || dash}
         </td>
       );
@@ -219,7 +222,7 @@ export const ContactExtraCell: React.FC<ContactExtraCellProps> = ({
     case 'country': {
       const country = getContactCountry(contact);
       return (
-        <td className={`${CELL_BORDER} py-2 px-2 text-xs text-slate-600 dark:text-slate-400 truncate align-middle`} title={country || undefined}>
+        <td className={`${CELL_BORDER} ${pyCls} px-2 text-xs text-slate-600 dark:text-slate-400 truncate align-middle`} title={country || undefined}>
           {country || dash}
         </td>
       );
@@ -228,7 +231,7 @@ export const ContactExtraCell: React.FC<ContactExtraCellProps> = ({
     case 'address': {
       const address = getContactAddressSummary(contact);
       return (
-        <td className={`${CELL_BORDER} py-2 px-2 text-xs text-slate-600 dark:text-slate-400 align-middle`} title={address || undefined}>
+        <td className={`${CELL_BORDER} ${pyCls} px-2 text-xs text-slate-600 dark:text-slate-400 align-middle`} title={address || undefined}>
           <span className="line-clamp-2 break-words whitespace-normal leading-snug">{address || dash}</span>
         </td>
       );
@@ -241,8 +244,8 @@ export const ContactExtraCell: React.FC<ContactExtraCellProps> = ({
         title,
         'Job Title',
         'Job title',
-        'py-2 px-2 text-xs text-slate-700 dark:text-slate-300 align-middle',
-        <span className="line-clamp-2 break-words whitespace-normal leading-snug">
+        `${pyCls} px-2 text-xs text-slate-700 dark:text-slate-300 align-middle`,
+        <span className={compact ? 'block truncate whitespace-nowrap' : 'line-clamp-2 break-words whitespace-normal leading-snug'}>
           {title || dash}
         </span>,
         undefined,
@@ -253,7 +256,7 @@ export const ContactExtraCell: React.FC<ContactExtraCellProps> = ({
     case 'birthday': {
       const birthday = (contact.birthday ?? '').trim();
       return (
-        <td className={`${CELL_BORDER} py-2 px-2 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap tabular-nums align-middle`}>
+        <td className={`${CELL_BORDER} ${pyCls} px-2 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap tabular-nums align-middle`}>
           {birthday || dash}
         </td>
       );
@@ -263,7 +266,7 @@ export const ContactExtraCell: React.FC<ContactExtraCellProps> = ({
       const preview = (contact.notes ?? '').replace(/\s+/g, ' ').trim();
       return (
         <td
-          className={`${CELL_BORDER} py-2 px-2 text-xs text-slate-500 dark:text-slate-400 align-middle`}
+          className={`${CELL_BORDER} ${pyCls} px-2 text-xs text-slate-500 dark:text-slate-400 align-middle`}
           title={contact.notes?.trim() || undefined}
         >
           <span className="line-clamp-2 break-words whitespace-normal leading-snug">{preview || dash}</span>
@@ -275,7 +278,7 @@ export const ContactExtraCell: React.FC<ContactExtraCellProps> = ({
       const label = formatCompactUpdated(contact);
       return (
         <td
-          className={`${CELL_BORDER} py-2 px-2 text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap tabular-nums align-middle`}
+          className={`${CELL_BORDER} ${pyCls} px-2 text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap tabular-nums align-middle`}
           title={formatFullUpdatedTooltip(contact)}
         >
           {label || dash}
@@ -285,8 +288,8 @@ export const ContactExtraCell: React.FC<ContactExtraCellProps> = ({
 
     case 'sources':
       return (
-        <td className={`${CELL_BORDER} py-2 pl-2 pr-3 text-right whitespace-nowrap align-middle overflow-hidden`}>
-          <div className="flex justify-end overflow-hidden">
+        <td className={`${CELL_BORDER} ${pyCls} pl-2 pr-3 text-right whitespace-nowrap align-middle overflow-hidden`}>
+          <div className={`flex justify-end overflow-hidden ${compact ? '[&>div]:flex-nowrap' : ''}`}>
             <ProviderBadges contact={contact} compact directICloudEnabled={directICloudEnabled} />
           </div>
         </td>

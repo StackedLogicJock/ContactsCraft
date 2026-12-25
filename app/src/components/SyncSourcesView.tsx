@@ -50,7 +50,7 @@ const PROVIDER_ICON_CLS: Record<ProviderId, string> = {
 const ALL_PROVIDERS: ProviderId[] = ['macos', 'google', 'm365', 'icloud'];
 
 const APPLE_TRADEOFF_COPY: Partial<Record<ProviderId, string>> = {
-  macos: 'Syncs iCloud and "On My Mac" contacts from Apple Contacts. Google and Exchange accounts here are pull-only—connect their cloud sources below to enable two-way sync and push.',
+  macos: 'Syncs iCloud and "On My Mac" contacts from Apple Contacts. Google and Exchange accounts here are pull-only—connect their cloud sources to enable two-way sync and push.',
   icloud: 'Recommended for Apple iCloud: direct sync for two-way updates, photos, and groups.',
 };
 
@@ -450,24 +450,26 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                         </div>
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-sm font-bold text-slate-900 dark:text-slate-50">
-                              {acc.name || PROVIDERS[p].title}
+                            <span className="inline-flex items-center gap-1 min-w-0">
+                              <span className="text-sm font-bold text-slate-900 dark:text-slate-50 truncate">
+                                {acc.name || PROVIDERS[p].title}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                title="Rename account"
+                                aria-label={`Rename ${acc.name || PROVIDERS[p].title}`}
+                                onClick={() => {
+                                  const nextName = window.prompt('Account name:', acc.name || PROVIDERS[p].title);
+                                  if (nextName && nextName.trim() && nextName.trim() !== acc.name) {
+                                    void updateAccount(acc, { name: nextName.trim() }, 'Account renamed');
+                                  }
+                                }}
+                                className="p-1 rounded shrink-0 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
                             </span>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              title="Rename account"
-                              aria-label={`Rename ${acc.name || PROVIDERS[p].title}`}
-                              onClick={() => {
-                                const nextName = window.prompt('Account name:', acc.name || PROVIDERS[p].title);
-                                if (nextName && nextName.trim() && nextName.trim() !== acc.name) {
-                                  void updateAccount(acc, { name: nextName.trim() }, 'Account renamed');
-                                }
-                              }}
-                              className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                            >
-                              <Pencil className="w-3 h-3" />
-                            </button>
                             {hasErr ? (
                               <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-500/30">
                                 <AlertCircle className="w-3 h-3" /> Sync Error
