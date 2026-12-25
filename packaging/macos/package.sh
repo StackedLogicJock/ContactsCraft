@@ -78,6 +78,9 @@ if [[ "${SIGN_IDENTITY}" != "-" ]]; then
   SIGN_ARGS+=(--options runtime --timestamp)
 fi
 
+echo "==> Stripping extended attributes from ${APP_BUNDLE}..."
+xattr -cr "${APP_BUNDLE}"
+
 echo "==> Signing ${APP_BUNDLE} inside-out (identity=${SIGN_IDENTITY})..."
 if [[ -d "${CONTENTS_DIR}/Frameworks" ]]; then
   while IFS= read -r -d '' bin; do
