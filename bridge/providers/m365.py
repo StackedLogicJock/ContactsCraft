@@ -357,7 +357,7 @@ def start_browser_oauth(
         token_cache=token_cache,
     )
 
-    interactive_kwargs: Dict[str, Any] = {"scopes": effective_scopes}
+    interactive_kwargs: Dict[str, Any] = {"scopes": effective_scopes, "timeout": 120}
     if port is not None:
         interactive_kwargs["port"] = port
 
