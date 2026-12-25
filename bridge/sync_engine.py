@@ -5016,6 +5016,48 @@ class HubSyncEngine:
         self.deleted_contacts.append(tombstone)
         return tombstone
 
+    def queue_duplicate_remote_deletions(
+        self,
+        merged: CanonicalContact,
+        dropped_members: Iterable[CanonicalContact],
+    ) -> int:
+        """Queue remote deletion tombstones for secondary remote_ids dropped during a merge."""
+        queued = 0
+        for other in dropped_members:
+            if str(other.id) == str(merged.id):
+                continue
+            dup_links: Dict[str, ProviderLink] = {}
+            dup_sources: Dict[str, str] = {}
+
+            for prov, link in (other.links or {}).items():
+                pkey = str(prov or "").strip().lower()
+                rid = self._normalize_remote_id(pkey, link.remote_id)
+                if not pkey or not rid:
+                    continue
+                kept_link = merged.links.get(prov) or merged.links.get(pkey)
+                kept_rid = self._normalize_remote_id(pkey, kept_link.remote_id if kept_link else merged.source_accounts.get(prov))
+                if kept_rid and rid != kept_rid:
+                    dup_links[pkey] = link.model_copy(deep=True)
+                    dup_sources[pkey] = link.remote_id
+
+            for prov, raw_rid in (other.source_accounts or {}).items():
+                pkey = str(prov or "").strip().lower()
+                rid = self._normalize_remote_id(pkey, raw_rid)
+                if not pkey or not rid or pkey in dup_sources:
+                    continue
+                kept_link = merged.links.get(prov) or merged.links.get(pkey)
+                kept_rid = self._normalize_remote_id(pkey, kept_link.remote_id if kept_link else merged.source_accounts.get(prov))
+                if kept_rid and rid != kept_rid:
+                    dup_sources[pkey] = raw_rid
+
+            if dup_links or dup_sources:
+                stub = other.model_copy(deep=True)
+                stub.links = dup_links
+                stub.source_accounts = dup_sources
+                if self.queue_contact_deletion(stub) is not None:
+                    queued += 1
+        return queued
+
     def delete_contacts(self, contact_ids: Iterable[Any]) -> int:
         """Delete local contacts and queue deletion tombstones for all linked remote records."""
         target_ids: Set[str] = {str(cid) for cid in contact_ids if cid is not None}

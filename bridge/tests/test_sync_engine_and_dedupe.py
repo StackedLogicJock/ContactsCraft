@@ -413,6 +413,46 @@ class TestSyncEngineAndDedupe(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(changed_fmt)
             self.assertEqual(formatted.phones[0].number, "+16045511943")
 
+    def test_merge_queues_tombstone_for_dropped_duplicate_remote_id(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "hub_state.json")
+            backup_dir = os.path.join(tmpdir, "backups")
+            ignored_path = os.path.join(tmpdir, "ignored.json")
+            dedupe = ContactDeduplicator(
+                backup_dir=backup_dir, ignored_state_path=ignored_path
+            )
+            c1 = CanonicalContact(
+                first_name="Jordan",
+                last_name="Lee",
+                emails=[EmailEntry(label="Work", email="jordan@example.com")],
+                source_accounts={"google": "people/g-keep"},
+                links={"google": ProviderLink(provider="google", remote_id="people/g-keep")},
+            )
+            c2 = CanonicalContact(
+                first_name="Jordan",
+                last_name="Lee",
+                emails=[EmailEntry(label="Work", email="jordan@example.com")],
+                source_accounts={"google": "people/g-drop", "icloud": "ic-keep"},
+                links={
+                    "google": ProviderLink(provider="google", remote_id="people/g-drop"),
+                    "icloud": ProviderLink(provider="icloud", remote_id="ic-keep"),
+                },
+            )
+            engine = HubSyncEngine(
+                state_path=state_path,
+                backup_dir=backup_dir,
+                deduplicator=dedupe,
+                adapters={},
+                seed_contacts=[c1, c2],
+            )
+            merged = dedupe.merge_contacts([c1, c2], primary_id=c1.id)
+            queued = engine.queue_duplicate_remote_deletions(merged, [c2])
+
+            self.assertEqual(queued, 1)
+            self.assertTrue(engine.is_remote_id_tombstoned("google", "people/g-drop"))
+            self.assertFalse(engine.is_remote_id_tombstoned("google", "people/g-keep"))
+            self.assertFalse(engine.is_remote_id_tombstoned("icloud", "ic-keep"))
+
 
 if __name__ == "__main__":
     unittest.main()

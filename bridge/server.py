@@ -2545,6 +2545,9 @@ async def merge_duplicate_cluster(req: MergeDuplicatesRequest):
         elif c.id not in removed_ids:
             new_contacts.append(c)
     sync_engine.contacts = new_contacts
+    sync_engine.queue_duplicate_remote_deletions(
+        merged, [m for m in members if m.id != merged.id]
+    )
     sync_engine.save_state()
 
     merged_name = contact_display_name(merged)
@@ -2639,6 +2642,9 @@ async def merge_exact_duplicates():
         merged.updated_at = now_ts
         merged.last_modified = now_ts
         replacements[merged.id] = merged
+        sync_engine.queue_duplicate_remote_deletions(
+            merged, [m for m in members if m.id != merged.id]
+        )
         for m in members:
             if m.id != merged.id:
                 removed_ids.add(m.id)
