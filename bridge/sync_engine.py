@@ -864,6 +864,19 @@ class ICloudSyncAdapter(BaseSyncAdapter):
                 resp = await client.put(
                     target_url, content=vcard_payload.encode("utf-8"), headers=create_headers
                 )
+            if resp.status_code == 412 and link is not None:
+                # Refresh current ETag once and retry PUT so stale CardDAV ETags don't loop
+                get_resp = await client.get(target_url)
+                if get_resp.status_code == 200:
+                    fresh_etag = get_resp.headers.get("etag")
+                    if fresh_etag:
+                        retry_headers = {
+                            "Content-Type": "text/vcard; charset=utf-8",
+                            "If-Match": fresh_etag,
+                        }
+                        resp = await client.put(
+                            target_url, content=vcard_payload.encode("utf-8"), headers=retry_headers
+                        )
             if resp.status_code == 412:
                 return PushResult(
                     remote_id=target_url,
@@ -6113,13 +6126,19 @@ class HubSyncEngine:
                 if a.sync_direction in ("two_way", "push_only", "push") and str(a.type or "").strip()
             ]
             push_pass_started_ts = datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
-            _permanent_ro_reasons = {"skipped_read_only", "read_only_record", "read_only_container"}
+            _permanent_ro_reasons = {
+                "skipped_read_only",
+                "read_only_record",
+                "read_only_container",
+                "icloud_http_403",
+            }
             _ro_skip_reasons = {
                 "skipped_read_only",
                 "read_only_record",
                 "read_only_container",
                 "mirrored_or_faulting_container",
                 "no_writable_fields",
+                "icloud_http_403",
             }
 
             pending_push_items: List[Tuple[CanonicalContact, str, Optional[ProviderLink]]] = []
