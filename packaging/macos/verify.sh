@@ -29,4 +29,5 @@ done
 /usr/libexec/PlistBuddy -c "Print :NSContactsUsageDescription" "${PLIST}" >/dev/null
 
 codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
+"${APP_BUNDLE}/Contents/MacOS/ContactsCraft" --check
 echo "==> Verified ${APP_BUNDLE}"

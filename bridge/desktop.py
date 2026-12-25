@@ -48,6 +48,10 @@ def _wait_for_server(url: str, timeout_seconds: float = 15.0) -> None:
 
 def main() -> None:
     _configure_environment()
+    if "--check" in sys.argv[1:]:
+        import bridge.server  # noqa: F401
+        print("ContactsCraft bundle check OK")
+        return
 
     import uvicorn
     from bridge.server import app

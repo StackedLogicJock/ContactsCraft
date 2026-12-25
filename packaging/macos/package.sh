@@ -67,10 +67,24 @@ sed \
   "${ROOT_DIR}/packaging/macos/Info.plist.in" > "${CONTENTS_DIR}/Info.plist"
 
 SIGN_IDENTITY="${APPLE_SIGN_IDENTITY:--}"
-echo "==> Signing ${APP_BUNDLE} (identity=${SIGN_IDENTITY})..."
-codesign --force --deep --options runtime \
+SIGN_ARGS=(--force --sign "${SIGN_IDENTITY}")
+if [[ "${SIGN_IDENTITY}" != "-" ]]; then
+  SIGN_ARGS+=(--options runtime --timestamp)
+fi
+
+echo "==> Signing ${APP_BUNDLE} inside-out (identity=${SIGN_IDENTITY})..."
+if [[ -d "${CONTENTS_DIR}/Frameworks" ]]; then
+  while IFS= read -r -d '' bin; do
+    codesign "${SIGN_ARGS[@]}" "${bin}"
+  done < <(find "${CONTENTS_DIR}/Frameworks" -type f \( -name "*.dylib" -o -name "*.so" -o -perm -111 \) -print0)
+
+  while IFS= read -r -d '' fw; do
+    codesign "${SIGN_ARGS[@]}" "${fw}"
+  done < <(find "${CONTENTS_DIR}/Frameworks" -maxdepth 2 -type d -name "*.framework" -print0)
+fi
+
+codesign "${SIGN_ARGS[@]}" \
   --entitlements "${ROOT_DIR}/packaging/macos/entitlements.plist" \
-  --sign "${SIGN_IDENTITY}" \
   "${APP_BUNDLE}"
 
 echo "==> Packaged ${APP_BUNDLE}"
