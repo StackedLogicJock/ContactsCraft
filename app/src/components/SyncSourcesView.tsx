@@ -444,7 +444,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                     }`}
                   >
                     <div className="flex flex-wrap items-start justify-between gap-4">
-                      <div className="flex items-start gap-3.5 min-w-0 flex-1">
+                      <div className="flex items-start gap-3.5 min-w-[240px] flex-1">
                         <div className={`w-11 h-11 rounded-xl border flex items-center justify-center shrink-0 ${PROVIDER_ICON_CLS[p]}`}>
                           <ProviderIcon provider={p} className="w-6 h-6" />
                         </div>
@@ -518,7 +518,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
                         {showReconnect && (
                           <button
                             type="button"

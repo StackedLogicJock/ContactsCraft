@@ -221,6 +221,8 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
   }, [tableWidth, activeColumns, syncHScroll]);
 
   const canScrollH = hScroll.total > hScroll.client + 2;
+  const pinLeftCols = containerWidth === 0 || containerWidth >= 560;
+  const pinRightActionsCol = containerWidth === 0 || containerWidth >= 680;
   const maxScrollLeft = Math.max(1, hScroll.total - hScroll.client);
   const thumbWidthPct = canScrollH
     ? Math.max(12, Math.min(100, (hScroll.client / Math.max(1, hScroll.total)) * 100))
@@ -637,7 +639,7 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
             </colgroup>
             <thead className="sticky top-0 z-20 bg-[#F8FAFC] dark:bg-[#0B0F17]">
               <tr className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
-                <th className="sticky left-0 z-30 py-2 pl-3 pr-1.5 w-9 min-w-[36px] bg-[#F8FAFC] dark:bg-[#0B0F17] border-b border-slate-200/80 dark:border-slate-800">
+                <th className={`${pinLeftCols ? 'sticky left-0 z-30' : ''} py-2 pl-3 pr-1.5 w-9 min-w-[36px] bg-[#F8FAFC] dark:bg-[#0B0F17] border-b border-slate-200/80 dark:border-slate-800`}>
                   <input
                     type="checkbox"
                     checked={allChecked}
@@ -648,14 +650,14 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
                 </th>
                 <th
                   ref={(el) => { headerRefs.current.name = el; }}
-                  className="sticky left-9 z-30 group/th py-2 px-2 bg-[#F8FAFC] dark:bg-[#0B0F17] border-b border-r border-slate-200/80 dark:border-slate-800 whitespace-nowrap"
+                  className={`${pinLeftCols ? 'sticky left-9 z-30' : 'relative'} group/th py-2 px-2 bg-[#F8FAFC] dark:bg-[#0B0F17] border-b border-r border-slate-200/80 dark:border-slate-800 whitespace-nowrap`}
                 >
                   {renderTextColHeader('name', 'Name')}
                   {renderResizeHandle('name', 'Name')}
                 </th>
                 {extraColumns.map((col) => renderExtraHeader(col))}
                 {onToggleColumn && (
-                  <th className="sticky right-0 z-30 py-2 pl-2 pr-3 text-right whitespace-nowrap bg-[#F8FAFC] dark:bg-[#0B0F17] border-b border-l border-slate-200/80 dark:border-slate-800">
+                  <th className={`${pinRightActionsCol ? 'sticky right-0 z-30' : ''} py-2 pl-2 pr-3 text-right whitespace-nowrap bg-[#F8FAFC] dark:bg-[#0B0F17] border-b border-l border-slate-200/80 dark:border-slate-800`}>
                     <ColumnsPickerButton
                       visibleColumns={visibleColumns}
                       onToggleColumn={onToggleColumn}
@@ -693,7 +695,7 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
                     }`}
                   >
                     <td
-                      className={`sticky left-0 z-10 w-9 min-w-[36px] py-2 pl-3 pr-1.5 border-b border-slate-100/90 dark:border-slate-800/80 transition-colors ${stickyRowBg} ${
+                      className={`${pinLeftCols ? 'sticky left-0 z-10' : ''} w-9 min-w-[36px] py-2 pl-3 pr-1.5 border-b border-slate-100/90 dark:border-slate-800/80 transition-colors ${stickyRowBg} ${
                         isSelected ? 'shadow-[inset_2px_0_0_#2563EB]' : ''
                       }`}
                       onClick={(e) => e.stopPropagation()}
@@ -709,7 +711,7 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
                       />
                     </td>
                     <td
-                      className={`sticky left-9 z-10 py-2 px-2 min-w-0 border-b border-r border-slate-100/90 dark:border-slate-800/80 border-r-slate-100 dark:border-r-slate-800/80 transition-colors ${stickyRowBg}`}
+                      className={`${pinLeftCols ? 'sticky left-9 z-10' : ''} py-2 px-2 min-w-0 border-b border-r border-slate-100/90 dark:border-slate-800/80 border-r-slate-100 dark:border-r-slate-800/80 transition-colors ${stickyRowBg}`}
                       onClick={
                         onInlineUpdate
                           ? (e) => {
@@ -801,7 +803,7 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
                       />
                     ))}
                     {onToggleColumn && (
-                      <td className={`sticky right-0 z-10 w-px p-0 border-b border-slate-100/90 dark:border-slate-800/80 border-l border-l-slate-100/70 dark:border-l-slate-800/70 transition-colors ${stickyRowBg}`} />
+                      <td className={`${pinRightActionsCol ? 'sticky right-0 z-10' : ''} w-px p-0 border-b border-slate-100/90 dark:border-slate-800/80 border-l border-l-slate-100/70 dark:border-l-slate-800/70 transition-colors ${stickyRowBg}`} />
                     )}
                   </tr>
                 );

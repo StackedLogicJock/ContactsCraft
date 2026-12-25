@@ -121,7 +121,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       <div className="max-w-5xl mx-auto space-y-4">
         {/* Workspace Overview Strip */}
         <section className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-[#111827] p-5 flex flex-wrap items-center justify-between gap-4">
-          <div className="min-w-0">
+          <div className="min-w-[200px] flex-1">
             <div className={kickerCls}>Workspace Overview</div>
             <h2 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100 mt-1 tabular-nums">
               {contacts.length} {contacts.length === 1 ? 'contact' : 'contacts'}
@@ -132,7 +132,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               {totalIssues === 0 ? 'All hygiene checks clear' : `${totalIssues} items to review`}
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
             <button
               type="button"
               onClick={onOpenQuickParse}

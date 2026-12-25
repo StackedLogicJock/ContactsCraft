@@ -976,7 +976,7 @@ const App: React.FC = () => {
                 {selectedContact ? (
                   <>
                     <div
-                      className="hidden md:flex md:w-auto shrink-0 flex-col min-h-0 bg-white dark:bg-[#111827]"
+                      className="hidden lg:flex lg:w-auto shrink-0 flex-col min-h-0 bg-white dark:bg-[#111827]"
                       style={isDesktop ? { width: `${listWidth}px` } : undefined}
                     >
                       <ContactsTable {...tableProps} compact isWide={listWidth >= 520} />
@@ -989,7 +989,7 @@ const App: React.FC = () => {
                       title="Drag to resize (280–960px) · Double-click to reset"
                       onMouseDown={startResize}
                       onDoubleClick={resetWidth}
-                      className="group relative hidden md:flex items-center justify-center w-1 shrink-0 cursor-col-resize select-none bg-transparent z-10 -ml-px"
+                      className="group relative hidden lg:flex items-center justify-center w-1 shrink-0 cursor-col-resize select-none bg-transparent z-10 -ml-px"
                     >
                       <span
                         className={`w-px h-full transition-colors ${

@@ -23,14 +23,14 @@ const isEditableTarget = (el: EventTarget | null): boolean => {
 export function useResizableListWidth() {
   const [listWidth, setListWidth] = useState<number>(() => loadNumber(LIST_WIDTH_KEY, DEFAULT_LIST_WIDTH));
   const [resizing, setResizing] = useState(false);
-  const [isDesktop, setIsDesktop] = useState(() => typeof window === 'undefined' || window.innerWidth >= 768);
+  const [isDesktop, setIsDesktop] = useState(() => typeof window === 'undefined' || window.innerWidth >= 1024);
 
   useEffect(() => {
     localStorage.setItem(LIST_WIDTH_KEY, String(listWidth));
   }, [listWidth]);
 
   useEffect(() => {
-    const mq = window.matchMedia('(min-width: 768px)');
+    const mq = window.matchMedia('(min-width: 1024px)');
     const onChange = () => setIsDesktop(mq.matches);
     onChange();
     mq.addEventListener('change', onChange);

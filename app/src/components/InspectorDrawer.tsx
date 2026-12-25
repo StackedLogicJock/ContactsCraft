@@ -114,7 +114,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   const addresses = draft.addresses ?? [];
 
   return (
-    <aside className={`${expandCanvas ? 'flex-1 min-w-0' : 'w-full max-w-md shrink-0'} border-l border-slate-200/80 dark:border-slate-800 bg-white dark:bg-[#111827] flex flex-col h-full`}>
+    <aside className={`${expandCanvas ? 'flex-1 min-w-0' : 'w-full max-w-md shrink-0'} overflow-x-hidden border-l border-slate-200/80 dark:border-slate-800 bg-white dark:bg-[#111827] flex flex-col h-full`}>
       <div className="h-12 px-4 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-2 bg-[#F8FAFC] dark:bg-[#0B0F17] shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <button
