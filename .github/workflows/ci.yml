@@ -3,12 +3,13 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   backend-tests:
@@ -131,8 +132,35 @@ jobs:
       - name: Build & verify Linux bundle
         run: |
           ./packaging/linux/package.sh 0.1.0
-          ./packaging/linux/verify.sh 0.1.0
+          ./packaging/linux/verify.sh
       - uses: actions/upload-artifact@v4
         with:
           name: ContactsCraft-linux-tarball
           path: dist/linux/ContactsCraft-0.1.0-linux.tar.gz
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [package-macos, package-windows, package-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "ContactsCraft $TAG_NAME" \
+            --generate-notes \
+            release-artifacts/ContactsCraft-macos-dmg/* \
+            release-artifacts/ContactsCraft-windows-zip/* \
+            release-artifacts/ContactsCraft-linux-tarball/* || \
+          gh release upload "$TAG_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber \
+            release-artifacts/ContactsCraft-macos-dmg/* \
+            release-artifacts/ContactsCraft-windows-zip/* \
+            release-artifacts/ContactsCraft-linux-tarball/*

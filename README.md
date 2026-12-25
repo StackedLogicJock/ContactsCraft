@@ -70,12 +70,14 @@ Most multi-account contact sync tools and personal CRM apps lock basic features 
 
 ## Getting Started
 
-### Desktop Builds (macOS, Windows & Linux)
-Standalone packages are built automatically via GitHub Actions (no Python or Node.js setup required for end users):
+### Download Desktop Installers (macOS, Windows & Linux)
+No Python or Node.js setup required—grab the latest build directly:
 
-- **macOS:** Download `ContactsCraft-macos-dmg`, drag `ContactsCraft.app` to Applications, and grant **Contacts** permission when prompted.
-- **Windows:** Download `ContactsCraft-windows-zip`, extract, and double-click `ContactsCraft.exe`.
-- **Linux:** Build or extract the Linux bundle and run `./contactscraft`.
+- **GitHub Releases (Recommended):** [**Download Latest Release**](https://github.com/StackedLogicJock/ContactsCraft/releases/latest)
+  - **macOS:** `ContactsCraft-0.1.0-macos.dmg` — open, drag `ContactsCraft.app` to Applications, and grant **Contacts** permission when prompted.
+  - **Windows:** `ContactsCraft-0.1.0-windows.zip` — extract and double-click `ContactsCraft.exe`.
+  - **Linux:** `ContactsCraft-0.1.0-linux.tar.gz` — extract and run `./contactscraft`.
+- **Latest Development Builds:** Download artifacts from the latest passing run on [**GitHub Actions CI**](https://github.com/StackedLogicJock/ContactsCraft/actions/workflows/ci.yml).
 
 *(Developer? See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for running from source, running tests, and building installers.)*
 
