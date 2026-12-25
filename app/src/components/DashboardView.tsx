@@ -75,7 +75,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     ? Math.round(((contacts.length - noCompanyCount) / contacts.length) * 100)
     : 0;
 
-  const totalIssues = duplicateCount + missingPhoneCount + missingEmailCount + noCompanyCount;
+  const totalIssues = duplicateCount + missingPhoneCount;
 
   const hygieneItems = [
     {

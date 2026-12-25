@@ -536,9 +536,9 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                           onChange={(e) => updateAccount(acc, { sync_direction: e.target.value as SyncDirection }, `Sync mode updated for ${PROVIDERS[p].shortLabel}`)}
                           className="text-xs font-medium bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700/80 rounded-lg px-2.5 py-1.5 text-slate-800 dark:text-slate-200"
                         >
-                          <option value="two_way">Two-Way Sync</option>
-                          <option value="pull_only">One-Way Pull</option>
-                          <option value="push_only">One-Way Push</option>
+                          <option value="two_way">Two-Way Sync (Both ways)</option>
+                          <option value="pull_only">Download Only (One-way pull)</option>
+                          <option value="push_only">Upload Only (One-way push)</option>
                         </select>
                         <button
                           type="button"
@@ -632,7 +632,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                               ? `Syncing through Local macOS Contacts${icloudViaMacCount !== null ? ` · iCloud (via macOS): ${icloudViaMacCount} contacts` : ''}`
                               : handledViaDirectICloud
                                 ? 'Paused while Apple iCloud CardDAV is active · Switch back anytime'
-                                : `${countForProvider(p)} contacts cached · Turn on to sync again`}
+                                : `${countForProvider(p)} contacts saved locally · Turn on to sync again`}
                           </div>
                           {APPLE_TRADEOFF_COPY[p] && (
                             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
@@ -651,7 +651,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                           >
                             <ArrowRight className="w-3.5 h-3.5" />
                             {handledViaMacOS
-                              ? 'Switch to Direct CardDAV'
+                              ? 'Switch to Direct iCloud Sync'
                               : 'Switch to Local macOS Contacts'}
                           </button>
                         ) : (
@@ -745,11 +745,11 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
 
                       <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
                         {handledViaMacOS && icloudViaMacCount !== null
-                          ? `Syncing ${icloudViaMacCount} iCloud contacts through Local macOS Contacts. Switch to Direct CardDAV to sync directly with an app-specific password.`
+                          ? `Syncing ${icloudViaMacCount} iCloud contacts through Local macOS Contacts. Switch to Direct iCloud Sync to sync directly with an app-specific password.`
                           : APPLE_TRADEOFF_COPY[pid]
                             ? APPLE_TRADEOFF_COPY[pid]
                             : isOAuth
-                              ? 'Not connected. Connect directly via browser OAuth 2.0.'
+                              ? 'Not connected. Sign in to connect directly.'
                               : 'Not connected.'}
                       </p>
                     </div>
@@ -791,7 +791,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                             onClick={handleConnectICloudWithGuard}
                             className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-slate-900/70 text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800 flex-1 disabled:opacity-45 disabled:cursor-not-allowed"
                           >
-                            {handledViaMacOS ? 'Switch to Direct CardDAV' : 'Connect iCloud'}
+                            {handledViaMacOS ? 'Switch to Direct iCloud Sync' : 'Connect iCloud'}
                           </button>
                           <a
                             href="https://account.apple.com"
@@ -941,7 +941,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                 </div>
                 <div className="space-y-1 min-w-0">
                   <h3 id="apple-switch-modal-title" className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                    {switchConfirm.targetProvider === 'icloud' ? 'Switch to Direct CardDAV?' : 'Switch to Local macOS Contacts?'}
+                    {switchConfirm.targetProvider === 'icloud' ? 'Switch to Direct iCloud Sync?' : 'Switch to Local macOS Contacts?'}
                   </h3>
                   <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                     Enabling{' '}

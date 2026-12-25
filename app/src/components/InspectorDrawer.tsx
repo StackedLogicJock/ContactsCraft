@@ -155,7 +155,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             }`}
           >
             <Sparkles className="w-3 h-3" />
-            <span>Quick-Parse</span>
+            <span>Smart Fill</span>
           </button>
           <button
             type="button"
@@ -310,7 +310,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             />
 
             <KeyValueList
-              title="Phones (E.164)"
+              title="Phone Numbers"
               placeholder="+14155550100"
               mono
               actionKind="phone"
