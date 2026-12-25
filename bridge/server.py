@@ -2512,6 +2512,10 @@ async def merge_duplicate_cluster(req: MergeDuplicatesRequest):
         merged.last_name = req.resolved_contact.last_name
         if req.resolved_contact.nick_name is not None:
             merged.nick_name = req.resolved_contact.nick_name
+        if req.resolved_contact.company is not None:
+            merged.company = req.resolved_contact.company
+        if req.resolved_contact.title is not None:
+            merged.title = req.resolved_contact.title
         if req.resolved_contact.emails:
             merged.emails = req.resolved_contact.emails
         if req.resolved_contact.phones:
@@ -2598,6 +2602,144 @@ async def ignore_duplicates(req: IgnoreDuplicateRequest):
 async def merge_contacts(cluster_id: UUID):
     merged = await merge_duplicate_cluster(MergeDuplicatesRequest(cluster_id=str(cluster_id)))
     return {"status": "merged", "cluster_id": str(cluster_id), "contact_id": str(merged.id)}
+
+
+class ApplyHygieneFixRequest(BaseModel):
+    contact_id: Optional[UUID] = None
+    issue_type: Optional[str] = None
+    fix_all: bool = False
+
+
+@app.post("/duplicates/merge-exact")
+async def merge_exact_duplicates():
+    """Batch-merge all exact-match (confidence >= 1.0) duplicate clusters after taking a pre-merge backup."""
+    exact_clusters = [
+        c for c in deduplicator.find_duplicates(sync_engine.contacts)
+        if float(c.get("confidence", 0.0)) >= 1.0 and len(c.get("contacts", [])) >= 2
+    ]
+    if not exact_clusters:
+        return {"merged_clusters": 0, "removed_contacts": 0, "backup_filename": None}
+
+    backup_entry = create_provider_snapshot("unified", sync_engine.contacts, reason="pre_merge")
+    contact_map = {c.id: c for c in sync_engine.contacts}
+    replacements: Dict[UUID, CanonicalContact] = {}
+    removed_ids: set[UUID] = set()
+    merged_clusters = 0
+    now_ts = datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
+
+    for raw_cluster in exact_clusters:
+        members = [contact_map[cid] for cid in raw_cluster["contacts"] if cid in contact_map and cid not in removed_ids]
+        if len(members) < 2:
+            continue
+        merged = deduplicator.merge_contacts(members, primary_id=members[0].id)
+        merged.updated_at = now_ts
+        merged.last_modified = now_ts
+        replacements[merged.id] = merged
+        for m in members:
+            if m.id != merged.id:
+                removed_ids.add(m.id)
+        merged_clusters += 1
+
+    if merged_clusters > 0:
+        sync_engine.contacts = [
+            replacements.get(c.id, c) for c in sync_engine.contacts if c.id not in removed_ids
+        ]
+        sync_engine.save_state()
+        summary = f"Batch-merged {merged_clusters} exact duplicate cluster(s) ({len(removed_ids)} removed)"
+        log_event(
+            "INFO",
+            "hub",
+            "merge",
+            summary,
+            details={"merged_clusters": merged_clusters, "removed_contacts": len(removed_ids)},
+            category="merge",
+        )
+        _record_activity(
+            "merge",
+            summary,
+            counts={"merged_clusters": merged_clusters, "removed_contacts": len(removed_ids)},
+            category="merge",
+            provider="hub",
+        )
+
+    return {
+        "merged_clusters": merged_clusters,
+        "removed_contacts": len(removed_ids),
+        "backup_filename": backup_entry.filename if backup_entry else None,
+    }
+
+
+@app.get("/duplicates/fixes")
+async def get_hygiene_fixes():
+    """Return single-contact hygiene issues (duplicate fields, unformatted phones, empty stubs)."""
+    return deduplicator.find_hygiene_issues(sync_engine.contacts)
+
+
+@app.post("/duplicates/fixes/apply")
+async def apply_hygiene_fixes(req: ApplyHygieneFixRequest):
+    """Apply one or all safe single-contact hygiene fixes."""
+    now_ts = datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
+    fixed_count = 0
+    deleted_count = 0
+
+    if req.fix_all:
+        issues = deduplicator.find_hygiene_issues(sync_engine.contacts)
+        issue_types_by_id: Dict[str, List[str]] = {}
+        for item in issues:
+            if item["issue_type"] in ("duplicate_fields", "unformatted_phones"):
+                issue_types_by_id.setdefault(str(item["contact_id"]), []).append(item["issue_type"])
+
+        updated_list: List[CanonicalContact] = []
+        for c in sync_engine.contacts:
+            types = issue_types_by_id.get(str(c.id), [])
+            if not types:
+                updated_list.append(c)
+                continue
+            cur = c
+            any_changed = False
+            for t in types:
+                cur, ch = deduplicator.apply_hygiene_fix(cur, t)
+                any_changed = any_changed or ch
+            if any_changed:
+                cur.updated_at = now_ts
+                cur.last_modified = now_ts
+                fixed_count += 1
+            updated_list.append(cur)
+
+        if fixed_count > 0:
+            sync_engine.contacts = updated_list
+            sync_engine.save_state()
+    else:
+        if not req.contact_id or not req.issue_type:
+            raise HTTPException(status_code=400, detail="contact_id and issue_type are required")
+        if req.issue_type == "empty_stub":
+            before = len(sync_engine.contacts)
+            sync_engine.contacts = [c for c in sync_engine.contacts if c.id != req.contact_id]
+            deleted_count = before - len(sync_engine.contacts)
+            if deleted_count == 0:
+                raise HTTPException(status_code=404, detail="Contact not found")
+            sync_engine.save_state()
+        else:
+            found = False
+            new_contacts: List[CanonicalContact] = []
+            for c in sync_engine.contacts:
+                if c.id == req.contact_id:
+                    found = True
+                    cur, ch = deduplicator.apply_hygiene_fix(c, req.issue_type)
+                    if ch:
+                        cur.updated_at = now_ts
+                        cur.last_modified = now_ts
+                        fixed_count += 1
+                    new_contacts.append(cur)
+                else:
+                    new_contacts.append(c)
+            if not found:
+                raise HTTPException(status_code=404, detail="Contact not found")
+            if fixed_count > 0:
+                sync_engine.contacts = new_contacts
+                sync_engine.save_state()
+
+    return {"fixed_count": fixed_count, "deleted_count": deleted_count}
 
 
 def _get_macos_bridged_containers(request_if_needed: bool = False) -> List[BridgedContainer]:

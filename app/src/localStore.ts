@@ -1,8 +1,8 @@
 import {
-  AccountConfig, AccountTestResult, ActivityEvent, AddressEntry, BackupEntry, BackupPreview,
+  AccountConfig, AccountTestResult, ActivityEvent, AddressEntry, ApplyHygieneFixResponse, BackupEntry, BackupPreview,
   BackupProvider, BackupReason, BackupSettings, CanonicalContact, ContactGroup, CreateGroupRequest,
-  DuplicateCluster, EmailEntry, IgnoreDuplicateResponse, ImportContactsResponse, OAuthStartResponse,
-  OAuthStatusResponse, ParsedContactPatch, PhoneEntry, ProviderId, RestoreBackupRequest,
+  DuplicateCluster, EmailEntry, HygieneIssue, IgnoreDuplicateResponse, ImportContactsResponse, MergeExactResponse,
+  OAuthStartResponse, OAuthStatusResponse, ParsedContactPatch, PhoneEntry, ProviderId, RestoreBackupRequest,
   RestoreBackupResponse, SmartFilter, SyncResponse, UpdateGroupRequest,
 } from './types';
 import { buildContactsVcf } from './exportUtils';
@@ -632,6 +632,118 @@ export const localStore = {
     ignoredDupKeys.add([...contactIds].sort().join('::'));
     writeJson(KEYS.ignoredDups, Array.from(ignoredDupKeys));
     return { status: 'ignored', contact_ids: contactIds, total_ignored_pairs: ignoredDupKeys.size };
+  },
+
+  mergeExactDuplicates: (): MergeExactResponse => {
+    const exact = computeDuplicates().filter((d) => d.confidence >= 1);
+    if (exact.length === 0) return { merged_clusters: 0, removed_contacts: 0, backup_filename: null };
+    const snap = createSnapshot('unified', 'pre_merge');
+    let removed = 0;
+    for (const cluster of exact) {
+      const members = cluster.contacts.map((id) => contactsCache.find((c) => c.id === id)).filter((c): c is CanonicalContact => Boolean(c));
+      if (members.length < 2) continue;
+      localStore.mergeContacts(cluster.cluster_id, members[0]);
+      removed += members.length - 1;
+    }
+    return { merged_clusters: exact.length, removed_contacts: removed, backup_filename: snap.filename };
+  },
+
+  getHygieneFixes: (): HygieneIssue[] => {
+    const issues: HygieneIssue[] = [];
+    for (const c of contactsCache) {
+      const fullName = `${c.first_name || ''} ${c.last_name || ''}`.trim();
+      const displayName = fullName && fullName.toLowerCase() !== 'unknown' ? fullName : (c.company || 'Unnamed Contact');
+      const seenE = new Set<string>();
+      let dupE = 0;
+      for (const e of c.emails) {
+        const k = e.email.trim().toLowerCase();
+        if (seenE.has(k)) dupE += 1;
+        else seenE.add(k);
+      }
+      const seenP = new Set<string>();
+      let dupP = 0;
+      for (const p of c.phones) {
+        const d = p.number.replace(/\D/g, '');
+        const k = d.length >= 10 ? d.slice(-10) : d;
+        if (k && seenP.has(k)) dupP += 1;
+        else if (k) seenP.add(k);
+      }
+      if (dupE || dupP) {
+        issues.push({
+          contact_id: c.id,
+          contact_name: displayName,
+          issue_type: 'duplicate_fields',
+          summary: `Repeated ${[dupE ? `${dupE} email(s)` : '', dupP ? `${dupP} phone(s)` : ''].filter(Boolean).join(' and ')}`,
+          details: 'Remove redundant entries while keeping unique values.',
+        });
+      }
+      if ((!fullName || fullName.toLowerCase() === 'unknown') && c.emails.length === 0 && c.phones.length === 0) {
+        issues.push({
+          contact_id: c.id,
+          contact_name: displayName,
+          issue_type: 'empty_stub',
+          summary: 'Empty contact card with no name, email, or phone',
+          details: 'Safe to remove if no longer needed.',
+        });
+      }
+    }
+    return issues;
+  },
+
+  applyHygieneFix: (payload: { contact_id?: string; issue_type?: string; fix_all?: boolean }): ApplyHygieneFixResponse => {
+    let fixed = 0;
+    let deleted = 0;
+    if (payload.fix_all) {
+      contactsCache = contactsCache.map((c) => {
+        const seenE = new Set<string>();
+        const emails = c.emails.filter((e) => {
+          const k = e.email.trim().toLowerCase();
+          if (seenE.has(k)) return false;
+          seenE.add(k);
+          return true;
+        });
+        const seenP = new Set<string>();
+        const phones = c.phones.filter((p) => {
+          const d = p.number.replace(/\D/g, '');
+          const k = d.length >= 10 ? d.slice(-10) : d;
+          if (k && seenP.has(k)) return false;
+          if (k) seenP.add(k);
+          return true;
+        });
+        if (emails.length !== c.emails.length || phones.length !== c.phones.length) {
+          fixed += 1;
+          return { ...c, emails, phones, last_modified: Date.now() / 1000 };
+        }
+        return c;
+      });
+    } else if (payload.contact_id && payload.issue_type === 'empty_stub') {
+      const before = contactsCache.length;
+      contactsCache = contactsCache.filter((c) => c.id !== payload.contact_id);
+      deleted = before - contactsCache.length;
+    } else if (payload.contact_id && payload.issue_type === 'duplicate_fields') {
+      contactsCache = contactsCache.map((c) => {
+        if (c.id !== payload.contact_id) return c;
+        const seenE = new Set<string>();
+        const emails = c.emails.filter((e) => {
+          const k = e.email.trim().toLowerCase();
+          if (seenE.has(k)) return false;
+          seenE.add(k);
+          return true;
+        });
+        const seenP = new Set<string>();
+        const phones = c.phones.filter((p) => {
+          const d = p.number.replace(/\D/g, '');
+          const k = d.length >= 10 ? d.slice(-10) : d;
+          if (k && seenP.has(k)) return false;
+          if (k) seenP.add(k);
+          return true;
+        });
+        if (emails.length !== c.emails.length || phones.length !== c.phones.length) fixed += 1;
+        return { ...c, emails, phones, last_modified: Date.now() / 1000 };
+      });
+    }
+    if (fixed > 0 || deleted > 0) saveContacts();
+    return { fixed_count: fixed, deleted_count: deleted };
   },
 
   triggerSync: (): SyncResponse => {

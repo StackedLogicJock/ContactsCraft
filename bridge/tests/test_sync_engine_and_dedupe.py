@@ -335,6 +335,84 @@ class TestSyncEngineAndDedupe(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(parsed[0].last_name, "Tester")
             self.assertEqual(parsed[0].emails[0].email, "morgan@example.com")
 
+    def test_transitive_clustering_phone_fallback_and_name_tokens(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dedupe = ContactDeduplicator(
+                backup_dir=os.path.join(tmpdir, "backups"),
+                ignored_state_path=os.path.join(tmpdir, "ignored.json"),
+            )
+            # Transitive 3-way cluster: A<->B via email, B<->C via local/E.164 phone
+            a = CanonicalContact(
+                first_name="Jordan",
+                last_name="Lee",
+                emails=[EmailEntry(label="Work", email="jordan@example.com")],
+            )
+            b = CanonicalContact(
+                first_name="J.",
+                last_name="Lee",
+                emails=[EmailEntry(label="Work", email="jordan@example.com")],
+                phones=[PhoneEntry(label="Mobile", number="(604) 551-1943")],
+            )
+            c = CanonicalContact(
+                first_name="Jordan",
+                last_name="L.",
+                phones=[PhoneEntry(label="Mobile", number="+16045511943")],
+            )
+            # Swapped name match ("Taylor, Chris" vs "Chris Taylor")
+            s1 = CanonicalContact(first_name="Chris", last_name="Taylor")
+            s2 = CanonicalContact(first_name="Taylor,", last_name="Chris")
+            # Unknown placeholders should NOT cluster together
+            u1 = CanonicalContact(first_name="Unknown", last_name="")
+            u2 = CanonicalContact(first_name="Unknown", last_name="")
+
+            clusters = dedupe.find_duplicates([a, b, c, s1, s2, u1, u2])
+            cluster_sets = [({str(cid) for cid in cl["contacts"]}, cl["confidence"]) for cl in clusters]
+
+            self.assertIn(({str(a.id), str(b.id), str(c.id)}, 1.0), cluster_sets)
+            self.assertTrue(
+                any(ids == {str(s1.id), str(s2.id)} and conf >= 0.9 for ids, conf in cluster_sets),
+                f"Expected swapped name cluster in {cluster_sets}",
+            )
+            self.assertFalse(
+                any(str(u1.id) in ids or str(u2.id) in ids for ids, _ in cluster_sets),
+                "Unknown placeholders should not be clustered",
+            )
+
+    def test_hygiene_issue_detection_and_fixes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dedupe = ContactDeduplicator(
+                backup_dir=os.path.join(tmpdir, "backups"),
+                ignored_state_path=os.path.join(tmpdir, "ignored.json"),
+            )
+            dup_and_unformatted = CanonicalContact(
+                first_name="Sam",
+                last_name="Rivera",
+                emails=[
+                    EmailEntry(label="Work", email="sam@example.com"),
+                    EmailEntry(label="Other", email="SAM@example.com"),
+                ],
+                phones=[
+                    PhoneEntry(label="Mobile", number="(604) 551-1943"),
+                    PhoneEntry(label="Home", number="+16045511943"),
+                ],
+            )
+            stub = CanonicalContact(first_name="Unknown", last_name="")
+
+            issues = dedupe.find_hygiene_issues([dup_and_unformatted, stub])
+            issue_types = {(i["contact_id"], i["issue_type"]) for i in issues}
+            self.assertIn((str(dup_and_unformatted.id), "duplicate_fields"), issue_types)
+            self.assertIn((str(dup_and_unformatted.id), "unformatted_phones"), issue_types)
+            self.assertIn((str(stub.id), "empty_stub"), issue_types)
+
+            cleaned, changed = dedupe.apply_hygiene_fix(dup_and_unformatted, "duplicate_fields")
+            self.assertTrue(changed)
+            self.assertEqual(len(cleaned.emails), 1)
+            self.assertEqual(len(cleaned.phones), 1)
+
+            formatted, changed_fmt = dedupe.apply_hygiene_fix(cleaned, "unformatted_phones")
+            self.assertTrue(changed_fmt)
+            self.assertEqual(formatted.phones[0].number, "+16045511943")
+
 
 if __name__ == "__main__":
     unittest.main()

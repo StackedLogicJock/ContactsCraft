@@ -600,6 +600,180 @@ class TestFastAPIWithoutMacOS(unittest.TestCase):
                 self.assertEqual(over_cap.status_code, 400)
                 self.assertIn("Soft limit of 5", over_cap.json()["detail"])
 
+    def test_merge_exact_and_field_picker_via_api(self):
+        import bridge.server as server_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "hub_state.json")
+            backup_dir = os.path.join(tmpdir, "backups")
+            ignored_path = os.path.join(tmpdir, "ignored.json")
+            isolated_dedupe = ContactDeduplicator(
+                backup_dir=backup_dir, ignored_state_path=ignored_path
+            )
+            c1 = CanonicalContact(
+                first_name="Elena",
+                last_name="Rostova",
+                company="Northstar Old",
+                title="PM",
+                emails=[EmailEntry(label="Work", email="elena@example.com")],
+            )
+            c2 = CanonicalContact(
+                first_name="Elena",
+                last_name="Rostova",
+                company="Northstar Systems",
+                title="VP of Product",
+                emails=[EmailEntry(label="Work", email="ELENA@example.com")],
+                phones=[PhoneEntry(label="Mobile", number="+14155550192")],
+            )
+            c3 = CanonicalContact(
+                first_name="Marcus",
+                last_name="Vance",
+                phones=[PhoneEntry(label="Work", number="(604) 551-1943")],
+            )
+            c4 = CanonicalContact(
+                first_name="Marcus",
+                last_name="Vance",
+                phones=[PhoneEntry(label="Mobile", number="+16045511943")],
+            )
+            f1 = CanonicalContact(first_name="Chris", last_name="Taylor")
+            f2 = CanonicalContact(first_name="Taylor,", last_name="Chris")
+
+            isolated_engine = HubSyncEngine(
+                state_path=state_path,
+                backup_dir=backup_dir,
+                deduplicator=isolated_dedupe,
+                adapters={},
+                seed_contacts=[c1, c2, c3, c4, f1, f2],
+            )
+            isolated_settings = BackupSettings(
+                backup_dir=backup_dir,
+                auto_backup_before_sync=False,
+            )
+
+            with patch.object(server_mod, "sync_engine", isolated_engine), patch.object(
+                server_mod, "deduplicator", isolated_dedupe
+            ), patch.object(
+                server_mod, "load_backup_settings", return_value=isolated_settings
+            ), patch(
+                "bridge.backups.load_backup_settings", return_value=isolated_settings
+            ), patch.object(
+                server_mod, "log_event"
+            ), patch(
+                "bridge.logger.log_event"
+            ), patch.object(
+                server_mod, "_record_activity"
+            ):
+                client = TestClient(server_mod.app)
+
+                dups = client.get("/duplicates")
+                self.assertEqual(dups.status_code, 200)
+                clusters = dups.json()
+                self.assertEqual(len(clusters), 3)
+                self.assertEqual(clusters[0]["confidence"], 1.0)
+                self.assertLess(clusters[-1]["confidence"], 1.0)
+
+                # Merge one exact cluster with explicit company/title override
+                elena_cluster = next(
+                    cl for cl in clusters if str(c1.id) in cl["contacts"]
+                )
+                resolved_payload = c1.model_dump(mode="json")
+                resolved_payload["company"] = "Northstar Systems"
+                resolved_payload["title"] = "VP of Product"
+                r_merge = client.post(
+                    "/duplicates/merge",
+                    json={
+                        "cluster_id": elena_cluster["cluster_id"],
+                        "resolved_contact": resolved_payload,
+                    },
+                )
+                self.assertEqual(r_merge.status_code, 200, r_merge.text)
+                merged_elena = r_merge.json()
+                self.assertEqual(merged_elena["company"], "Northstar Systems")
+                self.assertEqual(merged_elena["title"], "VP of Product")
+
+                # Batch-merge remaining exact clusters (Marcus); fuzzy Chris/Taylor stays
+                r_batch = client.post("/duplicates/merge-exact")
+                self.assertEqual(r_batch.status_code, 200, r_batch.text)
+                batch_data = r_batch.json()
+                self.assertEqual(batch_data["merged_clusters"], 1)
+                self.assertEqual(batch_data["removed_contacts"], 1)
+                self.assertTrue(batch_data["backup_filename"])
+
+                remaining_dups = client.get("/duplicates").json()
+                self.assertEqual(len(remaining_dups), 1)
+                self.assertLess(remaining_dups[0]["confidence"], 1.0)
+
+    def test_hygiene_fixes_endpoints_via_api(self):
+        import bridge.server as server_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "hub_state.json")
+            backup_dir = os.path.join(tmpdir, "backups")
+            ignored_path = os.path.join(tmpdir, "ignored.json")
+            isolated_dedupe = ContactDeduplicator(
+                backup_dir=backup_dir, ignored_state_path=ignored_path
+            )
+            messy = CanonicalContact(
+                first_name="Sam",
+                last_name="Rivera",
+                emails=[
+                    EmailEntry(label="Work", email="sam@example.com"),
+                    EmailEntry(label="Other", email="SAM@example.com"),
+                ],
+                phones=[
+                    PhoneEntry(label="Mobile", number="(604) 551-1943"),
+                    PhoneEntry(label="Home", number="+16045511943"),
+                ],
+            )
+            stub = CanonicalContact(first_name="Unknown", last_name="")
+            isolated_engine = HubSyncEngine(
+                state_path=state_path,
+                backup_dir=backup_dir,
+                deduplicator=isolated_dedupe,
+                adapters={},
+                seed_contacts=[messy, stub],
+            )
+
+            with patch.object(server_mod, "sync_engine", isolated_engine), patch.object(
+                server_mod, "deduplicator", isolated_dedupe
+            ), patch.object(server_mod, "log_event"), patch("bridge.logger.log_event"):
+                client = TestClient(server_mod.app)
+
+                fixes_resp = client.get("/duplicates/fixes")
+                self.assertEqual(fixes_resp.status_code, 200)
+                issues = fixes_resp.json()
+                issue_types = {i["issue_type"] for i in issues}
+                self.assertEqual(
+                    issue_types,
+                    {"duplicate_fields", "unformatted_phones", "empty_stub"},
+                )
+
+                apply_all = client.post(
+                    "/duplicates/fixes/apply", json={"fix_all": True}
+                )
+                self.assertEqual(apply_all.status_code, 200, apply_all.text)
+                self.assertEqual(apply_all.json()["fixed_count"], 1)
+
+                updated_messy = next(
+                    c for c in isolated_engine.contacts if c.id == messy.id
+                )
+                self.assertEqual(len(updated_messy.emails), 1)
+                self.assertEqual(len(updated_messy.phones), 1)
+                self.assertEqual(updated_messy.phones[0].number, "+16045511943")
+
+                # Only the empty stub remains
+                after_all = client.get("/duplicates/fixes").json()
+                self.assertEqual(len(after_all), 1)
+                self.assertEqual(after_all[0]["issue_type"], "empty_stub")
+
+                del_stub = client.post(
+                    "/duplicates/fixes/apply",
+                    json={"contact_id": str(stub.id), "issue_type": "empty_stub"},
+                )
+                self.assertEqual(del_stub.status_code, 200)
+                self.assertEqual(del_stub.json()["deleted_count"], 1)
+                self.assertEqual(client.get("/duplicates/fixes").json(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

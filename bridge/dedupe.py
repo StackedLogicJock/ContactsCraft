@@ -1,6 +1,7 @@
 import datetime
 import json
 import os
+import re
 import uuid
 from itertools import combinations
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
@@ -238,7 +239,7 @@ class ContactDeduplicator:
 
     def _normalize_phone(self, number: str, country_code: Optional[str] = None) -> str:
         try:
-            parsed_number = phonenumbers.parse(number, country_code)
+            parsed_number = phonenumbers.parse(number, country_code or "US")
             if phonenumbers.is_valid_number(parsed_number):
                 return phonenumbers.format_number(
                     parsed_number, phonenumbers.PhoneNumberFormat.E164
@@ -247,8 +248,52 @@ class ContactDeduplicator:
             pass
         return number
 
+    def _phone_match_keys(self, number: str, country_code: Optional[str] = None) -> Set[str]:
+        """Return normalized E.164 and digit-suffix keys for reliable phone matching."""
+        keys: Set[str] = set()
+        raw = (number or "").strip()
+        if not raw:
+            return keys
+        e164 = self._normalize_phone(raw, country_code)
+        if e164.startswith("+"):
+            keys.add(e164)
+        digits = re.sub(r"\D", "", e164 if e164.startswith("+") else raw)
+        if len(digits) >= 10:
+            keys.add(f"d10:{digits[-10:]}")
+        elif len(digits) >= 7:
+            keys.add(f"d:{digits}")
+        return keys
+
     def _normalize_email(self, email: str) -> str:
         return email.strip().lower()
+
+    def _normalize_name_tokens(self, contact: CanonicalContact) -> List[str]:
+        raw = f"{contact.first_name or ''} {contact.last_name or ''}".lower()
+        cleaned = re.sub(r"[^a-z0-9\s]", " ", raw)
+        tokens = [t for t in cleaned.split() if t]
+        if tokens == ["unknown"]:
+            return []
+        return tokens
+
+    def _match_names(self, c1: CanonicalContact, c2: CanonicalContact) -> Optional[Tuple[str, float]]:
+        """Compare two contacts' names using token-set, middle-initial, and Jaro-Winkler."""
+        t1 = self._normalize_name_tokens(c1)
+        t2 = self._normalize_name_tokens(c2)
+        if not t1 or not t2:
+            return None
+        n1 = " ".join(t1)
+        n2 = " ".join(t2)
+        if len(n1) < 3 or len(n2) < 3:
+            return None
+        if len(t1) >= 2 and len(t2) >= 2 and set(t1) == set(t2):
+            return ("Exact / swapped name match", 0.92)
+        if len(t1) >= 2 and len(t2) >= 2 and t1[0] == t2[0] and t1[-1] == t2[-1]:
+            longer, shorter = (t1, t2) if len(t1) >= len(t2) else (t2, t1)
+            if len(shorter) == 2 and len(longer) == 3 and len(longer[1]) == 1:
+                return ("Name match (middle initial)", 0.90)
+        if self._jaro_winkler_similarity(n1, n2) > 0.9:
+            return ("Fuzzy name match", 0.85)
+        return None
 
     def _jaro_winkler_similarity(self, s1: str, s2: str) -> float:
         if _jaro_winkler_mod is not None:
@@ -257,68 +302,199 @@ class ContactDeduplicator:
 
     def find_duplicates(self, contacts: List[CanonicalContact]) -> List[Dict[str, Any]]:
         """
-        Clusters contacts based on:
-        1. Exact E.164 phone match
-        2. Exact email match
-        3. Fuzzy name match
+        Transitively clusters contacts using Union-Find based on:
+        1. Exact email match (1.0)
+        2. Exact E.164 / last-10-digit phone match (1.0)
+        3. Swapped, middle-initial, or fuzzy Jaro-Winkler name match (0.85-0.92)
         Excludes pairs persisted in bridge/.state/ignored_duplicates.json.
         """
+        n = len(contacts)
+        if n < 2:
+            return []
+
         ignored_pairs = self.load_ignored_pairs()
+        email_sets = [{self._normalize_email(e.email) for e in c.emails if e.email} for c in contacts]
+        phone_sets = []
+        for c in contacts:
+            pset: Set[str] = set()
+            for p in c.phones:
+                pset.update(self._phone_match_keys(p.number, p.country_code))
+            phone_sets.append(pset)
+
+        parent = list(range(n))
+
+        def find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(a: int, b: int) -> None:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                if ra < rb:
+                    parent[rb] = ra
+                else:
+                    parent[ra] = rb
+
+        best_edge_by_root: Dict[int, Tuple[float, str]] = {}
+
+        for i in range(n):
+            for j in range(i + 1, n):
+                if _normalize_pair(str(contacts[i].id), str(contacts[j].id)) in ignored_pairs:
+                    continue
+
+                reason: Optional[str] = None
+                confidence = 0.0
+
+                if email_sets[i].intersection(email_sets[j]):
+                    reason = "Email match"
+                    confidence = 1.0
+                elif phone_sets[i].intersection(phone_sets[j]):
+                    reason = "Phone match"
+                    confidence = 1.0
+                else:
+                    name_match = self._match_names(contacts[i], contacts[j])
+                    if name_match is not None:
+                        reason, confidence = name_match
+
+                if reason is not None:
+                    ri, rj = find(i), find(j)
+                    existing_i = best_edge_by_root.get(ri, (0.0, ""))
+                    existing_j = best_edge_by_root.get(rj, (0.0, ""))
+                    union(i, j)
+                    new_root = find(i)
+                    best_edge_by_root[new_root] = max(
+                        existing_i, existing_j, (confidence, reason), key=lambda x: x[0]
+                    )
+
+        groups: Dict[int, List[int]] = {}
+        for idx in range(n):
+            root = find(idx)
+            groups.setdefault(root, []).append(idx)
+
         duplicates: List[Dict[str, Any]] = []
-        visited: Set[int] = set()
+        for root, indices in groups.items():
+            if len(indices) > 1:
+                conf, rsn = best_edge_by_root.get(root, (0.85, "Match detected"))
+                duplicates.append({
+                    "contacts": [contacts[idx].id for idx in indices],
+                    "reason": rsn,
+                    "confidence": conf,
+                })
 
-        for i, c1 in enumerate(contacts):
-            if id(c1) in visited:
-                continue
-
-            cluster: Dict[str, Any] = {
-                "contacts": [c1.id],
-                "reason": None,
-                "confidence": 0.0,
-            }
-
-            emails_c1 = {self._normalize_email(e.email) for e in c1.emails}
-            phones_c1 = {self._normalize_phone(p.number) for p in c1.phones}
-
-            for j, c2 in enumerate(contacts):
-                if i == j or id(c2) in visited:
-                    continue
-
-                if _normalize_pair(str(c1.id), str(c2.id)) in ignored_pairs:
-                    continue
-
-                match_found = False
-
-                emails_c2 = {self._normalize_email(e.email) for e in c2.emails}
-                if emails_c1.intersection(emails_c2):
-                    cluster["reason"] = "Email match"
-                    cluster["confidence"] = 1.0
-                    match_found = True
-
-                if not match_found and phones_c1.intersection(
-                    {self._normalize_phone(p.number) for p in c2.phones}
-                ):
-                    cluster["reason"] = "Phone match"
-                    cluster["confidence"] = 1.0
-                    match_found = True
-
-                if not match_found:
-                    name1 = f"{c1.first_name} {c1.last_name}".lower()
-                    name2 = f"{c2.first_name} {c2.last_name}".lower()
-                    if self._jaro_winkler_similarity(name1, name2) > 0.9:
-                        cluster["reason"] = "Fuzzy name match"
-                        cluster["confidence"] = 0.85
-                        match_found = True
-
-                if match_found:
-                    cluster["contacts"].append(c2.id)
-                    visited.add(id(c2))
-
-            if len(cluster["contacts"]) > 1:
-                duplicates.append(cluster)
-                visited.add(id(c1))
-
+        duplicates.sort(key=lambda d: (-d["confidence"], len(d["contacts"])))
         return duplicates
+
+    def find_hygiene_issues(self, contacts: List[CanonicalContact]) -> List[Dict[str, Any]]:
+        """Detect single-contact hygiene issues: duplicate fields, unformatted phones, and empty stubs."""
+        issues: List[Dict[str, Any]] = []
+        for c in contacts:
+            name = f"{c.first_name or ''} {c.last_name or ''}".strip()
+            display_name = name if name and name.lower() != "unknown" else (c.company or "Unnamed Contact")
+
+            # 1. Duplicate emails or phones within the same contact
+            seen_emails: Set[str] = set()
+            dup_email_count = 0
+            for e in c.emails:
+                ek = self._normalize_email(e.email)
+                if ek in seen_emails:
+                    dup_email_count += 1
+                else:
+                    seen_emails.add(ek)
+
+            seen_phones: Set[str] = set()
+            dup_phone_count = 0
+            for p in c.phones:
+                pkeys = self._phone_match_keys(p.number, p.country_code)
+                if pkeys and pkeys.intersection(seen_phones):
+                    dup_phone_count += 1
+                else:
+                    seen_phones.update(pkeys)
+
+            if dup_email_count or dup_phone_count:
+                parts = []
+                if dup_email_count:
+                    parts.append(f"{dup_email_count} duplicate email(s)")
+                if dup_phone_count:
+                    parts.append(f"{dup_phone_count} duplicate phone(s)")
+                issues.append({
+                    "contact_id": str(c.id),
+                    "contact_name": display_name,
+                    "issue_type": "duplicate_fields",
+                    "summary": f"Repeated {' and '.join(parts)} on this contact",
+                    "details": "Remove redundant entries while keeping unique values.",
+                })
+
+            # 2. Unformatted phone numbers that can be cleanly formatted to E.164
+            unformatted: List[str] = []
+            for p in c.phones:
+                e164 = self._normalize_phone(p.number, p.country_code)
+                if e164.startswith("+") and e164 != p.number.strip():
+                    unformatted.append(f"{p.number.strip()} -> {e164}")
+            if unformatted:
+                issues.append({
+                    "contact_id": str(c.id),
+                    "contact_name": display_name,
+                    "issue_type": "unformatted_phones",
+                    "summary": f"Format {len(unformatted)} phone number(s) to standard E.164",
+                    "details": ", ".join(unformatted[:3]),
+                })
+
+            # 3. Empty / stub contacts (no real name, no email, no phone)
+            has_real_name = bool(name and name.lower() != "unknown")
+            if not has_real_name and not c.emails and not c.phones:
+                issues.append({
+                    "contact_id": str(c.id),
+                    "contact_name": display_name,
+                    "issue_type": "empty_stub",
+                    "summary": "Empty contact card with no name, email, or phone",
+                    "details": "Safe to remove if no longer needed.",
+                })
+
+        return issues
+
+    def apply_hygiene_fix(self, contact: CanonicalContact, issue_type: str) -> Tuple[CanonicalContact, bool]:
+        """
+        Apply a hygiene fix to a single contact.
+        Returns (updated_contact, changed). Note: 'empty_stub' is handled by caller deletion.
+        """
+        updated = contact.model_copy(deep=True)
+        changed = False
+
+        if issue_type == "duplicate_fields":
+            new_emails: List[EmailEntry] = []
+            seen_e: Set[str] = set()
+            for e in updated.emails:
+                ek = self._normalize_email(e.email)
+                if ek and ek not in seen_e:
+                    seen_e.add(ek)
+                    new_emails.append(e)
+                else:
+                    changed = True
+
+            new_phones: List[PhoneEntry] = []
+            seen_p: Set[str] = set()
+            for p in updated.phones:
+                pkeys = self._phone_match_keys(p.number, p.country_code)
+                if pkeys and pkeys.intersection(seen_p):
+                    changed = True
+                else:
+                    seen_p.update(pkeys)
+                    new_phones.append(p)
+
+            if changed:
+                updated.emails = new_emails
+                updated.phones = new_phones
+
+        elif issue_type == "unformatted_phones":
+            for p in updated.phones:
+                e164 = self._normalize_phone(p.number, p.country_code)
+                if e164.startswith("+") and e164 != p.number.strip():
+                    p.number = e164
+                    changed = True
+
+        return updated, changed
 
     def export_vcf_snapshot(self, contacts: List[CanonicalContact]) -> str:
         """Saves current state to a .vcf file in the backup directory."""

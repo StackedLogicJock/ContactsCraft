@@ -117,6 +117,27 @@ export interface IgnoreDuplicateResponse {
   total_ignored_pairs: number;
 }
 
+export interface MergeExactResponse {
+  merged_clusters: number;
+  removed_contacts: number;
+  backup_filename?: string | null;
+}
+
+export type HygieneIssueType = 'duplicate_fields' | 'unformatted_phones' | 'empty_stub';
+
+export interface HygieneIssue {
+  contact_id: string;
+  contact_name: string;
+  issue_type: HygieneIssueType;
+  summary: string;
+  details: string;
+}
+
+export interface ApplyHygieneFixResponse {
+  fixed_count: number;
+  deleted_count: number;
+}
+
 export interface SyncStatus {
   provider_id: string;
   last_sync_token?: string | null;

@@ -1,8 +1,8 @@
 import {
-  AccountConfig, AccountTestResult, ActivityEvent, BackupEntry, BackupPreview, BackupProvider,
+  AccountConfig, AccountTestResult, ActivityEvent, ApplyHygieneFixResponse, BackupEntry, BackupPreview, BackupProvider,
   BackupReason, BackupSettings, BridgeMode, CanonicalContact, ContactGroup, CreateGroupRequest,
-  DuplicateCluster, EtagConflictError, HealthResponse, IgnoreDuplicateResponse,
-  ImportContactsResponse, OAuthStartResponse, OAuthStatusResponse, ParsedContactPatch, ParseRawResponse, ProviderId,
+  DuplicateCluster, EtagConflictError, HealthResponse, HygieneIssue, IgnoreDuplicateResponse,
+  ImportContactsResponse, MergeExactResponse, OAuthStartResponse, OAuthStatusResponse, ParsedContactPatch, ParseRawResponse, ProviderId,
   PendingChangesResponse, RestoreBackupRequest, RestoreBackupResponse, SmartFilter, SyncLogEntry, SyncResponse, SyncStatusSummary, UpdateGroupRequest,
 } from './types';
 import { localStore, parseSignatureLocally } from './localStore';
@@ -293,6 +293,22 @@ export const ignoreDuplicate = (contactIds: string[]): Promise<IgnoreDuplicateRe
   withFallback(() => apiFetch<IgnoreDuplicateResponse>('/duplicates/ignore', {
     method: 'POST', body: JSON.stringify({ contact_ids: contactIds }),
   }), () => localStore.ignoreDuplicate(contactIds));
+
+export const mergeExactDuplicates = (): Promise<MergeExactResponse> =>
+  withFallback(() => apiFetch<MergeExactResponse>('/duplicates/merge-exact', {
+    method: 'POST',
+  }), localStore.mergeExactDuplicates);
+
+export const getHygieneFixes = (): Promise<HygieneIssue[]> =>
+  withFallback(() => apiFetch<HygieneIssue[]>('/duplicates/fixes'), localStore.getHygieneFixes);
+
+export const applyHygieneFix = (
+  payload: { contact_id?: string; issue_type?: string; fix_all?: boolean },
+): Promise<ApplyHygieneFixResponse> =>
+  withFallback(() => apiFetch<ApplyHygieneFixResponse>('/duplicates/fixes/apply', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  }), () => localStore.applyHygieneFix(payload));
 
 export const getSyncStatus = (): Promise<SyncStatusSummary> =>
   withFallback(
