@@ -774,6 +774,71 @@ class TestFastAPIWithoutMacOS(unittest.TestCase):
                 self.assertEqual(del_stub.json()["deleted_count"], 1)
                 self.assertEqual(client.get("/duplicates/fixes").json(), [])
 
+    def test_oauth_connect_stores_remote_total_without_pulling_contacts(self):
+        import bridge.server as server_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "hub_state.json")
+            backup_dir = os.path.join(tmpdir, "backups")
+            ignored_path = os.path.join(tmpdir, "ignored.json")
+            isolated_engine = HubSyncEngine(
+                state_path=state_path,
+                backup_dir=backup_dir,
+                deduplicator=ContactDeduplicator(
+                    backup_dir=backup_dir, ignored_state_path=ignored_path
+                ),
+                adapters={},
+                seed_contacts=[],
+            )
+
+            with patch.object(server_mod, "sync_engine", isolated_engine), patch.object(
+                server_mod, "_save_credentials_store"
+            ), patch.object(
+                server_mod, "log_event"
+            ), patch(
+                "bridge.logger.log_event"
+            ), patch.object(
+                server_mod, "_record_activity"
+            ), patch.object(
+                server_mod,
+                "start_google_browser_oauth",
+                return_value={
+                    "access_token": "fake-google-tok",
+                    "refresh_token": "fake-refresh",
+                    "client_id": "fake-cid",
+                    "email": "casey@example.com",
+                },
+            ), patch.object(
+                server_mod,
+                "fetch_google_remote_count",
+                new=AsyncMock(return_value=302),
+            ), patch.object(
+                server_mod,
+                "start_m365_browser_oauth",
+                return_value={
+                    "access_token": "fake-m365-tok",
+                    "refresh_token": "fake-refresh",
+                    "client_id": "fake-m365-cid",
+                    "tenant_id": "common",
+                    "email": "casey@outlook.com",
+                },
+            ), patch.object(
+                server_mod,
+                "fetch_m365_remote_count",
+                new=AsyncMock(return_value=148),
+            ):
+                client = TestClient(server_mod.app)
+
+                g_resp = client.post("/accounts/oauth/google", json={"sync_direction": "two_way"})
+                self.assertEqual(g_resp.status_code, 200, g_resp.text)
+                self.assertEqual(g_resp.json()["stats"]["remote_total"], 302)
+                self.assertEqual(len(isolated_engine.contacts), 0)
+
+                m_resp = client.post("/accounts/oauth/m365", json={"sync_direction": "push_only"})
+                self.assertEqual(m_resp.status_code, 200, m_resp.text)
+                self.assertEqual(m_resp.json()["stats"]["remote_total"], 148)
+                self.assertEqual(len(isolated_engine.contacts), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

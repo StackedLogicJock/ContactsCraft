@@ -1813,3 +1813,30 @@ class M365GraphClient:
                 },
             )
         return all_ok
+
+
+async def fetch_m365_remote_count(access_token: str) -> Optional[int]:
+    """Fetch total remote Microsoft 365 Contacts count without storing any contact records."""
+    token = (access_token or "").strip()
+    if not token:
+        return None
+    headers = {"Authorization": f"Bearer {token}", "ConsistencyLevel": "eventual"}
+    try:
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            resp = await client.get(f"{GRAPH_API_BASE}/me/contacts/$count", headers=headers)
+            if resp.status_code == 200:
+                text = (resp.text or "").strip()
+                if text.isdigit():
+                    return int(text)
+            fallback = await client.get(
+                f"{GRAPH_API_BASE}/me/contacts",
+                params={"$top": "1", "$count": "true", "$select": "id"},
+                headers=headers,
+            )
+            if fallback.status_code == 200:
+                count_val = fallback.json().get("@odata.count")
+                if count_val is not None:
+                    return int(count_val)
+    except Exception:
+        return None
+    return None

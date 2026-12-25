@@ -77,12 +77,16 @@ from bridge.models import (
     UpdateGroupRequest,
 )
 from bridge.oauth_flow import get_oauth_status, start_loopback_oauth
-from bridge.providers.google import start_browser_oauth as start_google_browser_oauth
+from bridge.providers.google import (
+    fetch_google_remote_count,
+    start_browser_oauth as start_google_browser_oauth,
+)
 from bridge.providers.m365 import (
     apply_graph_categories_to_contact,
     build_contact_groups_from_m365_categories,
     canonical_groups_to_graph_categories,
     extract_graph_categories,
+    fetch_m365_remote_count,
     start_browser_oauth as start_m365_browser_oauth,
 )
 from bridge.providers.macos_contacts import MacOSContactsProvider, inspect_macos_containers
@@ -3031,6 +3035,17 @@ async def oauth_connect_account(provider: str, payload: Dict[str, Any] = Body(de
     sync_direction = payload.get("sync_direction") or (existing.sync_direction if existing else "two_way")
     auto_sync_minutes = payload.get("auto_sync_minutes") or (existing.auto_sync_minutes if existing else 15)
 
+    initial_stats = dict(existing.stats) if existing and existing.stats else {"pulled": 0, "pushed": 0, "conflicts": 0}
+    access_tok = str(creds.get("access_token") or "")
+    if access_tok:
+        remote_total = (
+            await fetch_google_remote_count(access_tok)
+            if provider_key == "google"
+            else await fetch_m365_remote_count(access_tok)
+        )
+        if remote_total is not None:
+            initial_stats["remote_total"] = remote_total
+
     account = AccountConfig(
         id=target_id,
         name=account_name,
@@ -3040,7 +3055,7 @@ async def oauth_connect_account(provider: str, payload: Dict[str, Any] = Body(de
         sync_direction=sync_direction,
         auto_sync_minutes=auto_sync_minutes,
         last_error=None,
-        stats=existing.stats if existing else {"pulled": 0, "pushed": 0, "conflicts": 0},
+        stats=initial_stats,
     )
     connected = sync_engine.upsert_account(account, credentials=creds)
     _save_credentials_store()

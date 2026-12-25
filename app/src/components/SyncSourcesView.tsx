@@ -490,7 +490,20 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                             )}
                           </div>
                           <div className="text-xs text-slate-600 dark:text-slate-300 mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 tabular-nums">
-                            <span className="font-medium text-slate-800 dark:text-slate-100">{contactCount} contacts</span>
+                            {contactCount === 0 && (acc.stats?.pulled ?? 0) === 0 && (acc.stats?.pushed ?? 0) === 0 ? (
+                              <>
+                                {typeof acc.stats?.remote_total === 'number' && (
+                                  <span className="font-medium text-slate-800 dark:text-slate-100">
+                                    {acc.stats.remote_total} in cloud
+                                  </span>
+                                )}
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-200/80 dark:border-amber-500/30">
+                                  Initial sync pending · Click Sync Now
+                                </span>
+                              </>
+                            ) : (
+                              <span className="font-medium text-slate-800 dark:text-slate-100">{contactCount} contacts</span>
+                            )}
                             {macICloudCount !== null && (
                               <>
                                 <span className="text-slate-300 dark:text-slate-600">·</span>

@@ -152,6 +152,7 @@ export interface AccountSyncStats {
   pulled: number;
   pushed: number;
   conflicts: number;
+  remote_total?: number;
 }
 
 export interface BridgedContainer {

@@ -4856,3 +4856,26 @@ class GooglePeopleClient:
 
         return summary
 
+
+async def fetch_google_remote_count(access_token: str) -> Optional[int]:
+    """Fetch total remote Google Contacts count without storing any contact records."""
+    token = (access_token or "").strip()
+    if not token:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            resp = await client.get(
+                f"{PEOPLE_API_BASE}/people/me/connections",
+                params={"personFields": "names", "pageSize": "1"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+            total = data.get("totalItems")
+            if total is None:
+                total = data.get("totalPeople")
+            return int(total) if total is not None else None
+    except Exception:
+        return None
+
