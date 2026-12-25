@@ -358,6 +358,74 @@ class TestFastAPIWithoutMacOS(unittest.TestCase):
                 self.assertEqual(r_del.status_code, 200)
                 self.assertEqual(len(client.get("/contacts").json()), 0)
 
+    def test_activating_provider_triggers_initial_pull_only_reconcile(self):
+        with patch("os.makedirs"):
+            server_mod = importlib.import_module("bridge.server")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            icloud = _FakeCloudAdapter("icloud")
+            icloud.remote_records["icloud/remote-99.vcf"] = RemoteContactRecord(
+                provider="icloud",
+                remote_id="icloud/remote-99.vcf",
+                etag='"ic-99"',
+                first_name="Pulled",
+                last_name="OnActivate",
+                emails=[EmailEntry(label="Work", email="pulled.activate@example.com")],
+            )
+            queued_local = CanonicalContact(
+                first_name="Queued",
+                last_name="Local",
+                emails=[EmailEntry(label="Work", email="queued.local@example.com")],
+                create_in_providers=["icloud"],
+            )
+            dedupe = ContactDeduplicator(
+                backup_dir=os.path.join(tmpdir, "backups"),
+                ignored_state_path=os.path.join(tmpdir, "ignored.json"),
+            )
+            isolated_engine = HubSyncEngine(
+                state_path=os.path.join(tmpdir, "hub_state.json"),
+                backup_dir=os.path.join(tmpdir, "backups"),
+                deduplicator=dedupe,
+                adapters={"icloud": icloud},
+                seed_contacts=[queued_local],
+            )
+            isolated_settings = BackupSettings(
+                backup_dir=os.path.join(tmpdir, "backups"),
+                auto_backup_before_sync=False,
+            )
+
+            with patch.object(server_mod, "sync_engine", isolated_engine), patch.object(
+                server_mod, "groups_db", []
+            ), patch.object(
+                server_mod, "smart_filters_db", []
+            ), patch.object(
+                server_mod, "_save_credentials_store"
+            ), patch.object(
+                server_mod, "load_backup_settings", return_value=isolated_settings
+            ), patch.object(
+                server_mod, "log_event"
+            ), patch(
+                "bridge.logger.log_event"
+            ):
+                client = TestClient(server_mod.app)
+                r_ic = client.post(
+                    "/accounts/icloud",
+                    json={
+                        "apple_id": "casey@example.com",
+                        "app_password": "fake-app-password",
+                        "sync_direction": "two_way",
+                        "paused": False,
+                    },
+                )
+                self.assertEqual(r_ic.status_code, 200)
+
+            # Background task ran pull-only reconcile: pulled remote, did NOT push queued_local
+            self.assertEqual(icloud.pulls, 1)
+            self.assertEqual(len(icloud.pushed), 0)
+            self.assertTrue(
+                any(c.first_name == "Pulled" for c in isolated_engine.contacts),
+                "Expected automatic initial pull to import remote iCloud contact",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

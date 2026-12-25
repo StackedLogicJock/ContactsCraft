@@ -154,6 +154,65 @@ class TestSyncEngineAndDedupe(unittest.IsolatedAsyncioTestCase):
                     force=False, planned_deletions=MASS_DELETE_THRESHOLD + 1
                 )
 
+    def test_connecting_new_provider_does_not_inflate_pending_changes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "hub_state.json")
+            backup_dir = os.path.join(tmpdir, "backups")
+            ignored_path = os.path.join(tmpdir, "ignored.json")
+
+            existing_synced = CanonicalContact(
+                first_name="Alex",
+                last_name="Synced",
+                emails=[EmailEntry(label="Work", email="alex.synced@example.com")],
+            )
+            c_hash = compute_contact_hash(existing_synced)
+            existing_synced.links["google"] = ProviderLink(
+                provider="google",
+                remote_id="people/synced-1",
+                last_synced_hash=c_hash,
+            )
+
+            brand_new_local = CanonicalContact(
+                first_name="Brand",
+                last_name="New",
+                emails=[EmailEntry(label="Work", email="brand.new@example.com")],
+            )
+
+            dedupe = ContactDeduplicator(
+                backup_dir=backup_dir, ignored_state_path=ignored_path
+            )
+            engine = HubSyncEngine(
+                state_path=state_path,
+                backup_dir=backup_dir,
+                deduplicator=dedupe,
+                adapters={},
+                seed_contacts=[existing_synced, brand_new_local],
+            )
+            engine.accounts = {
+                "google": AccountConfig(
+                    id="google",
+                    name="Google",
+                    type="google",
+                    enabled=True,
+                    sync_direction="two_way",
+                ),
+                "icloud": AccountConfig(
+                    id="icloud",
+                    name="iCloud",
+                    type="icloud",
+                    enabled=True,
+                    sync_direction="two_way",
+                ),
+            }
+
+            summary = engine.compute_pending_changes()
+            self.assertEqual(summary["unsynced_contacts"], 1)
+            self.assertEqual(summary["pending_changes"], 1)
+            details = engine.compute_pending_details()
+            flagged_ids = {item["contact_id"] for item in details["items"]}
+            self.assertIn(str(brand_new_local.id), flagged_ids)
+            self.assertNotIn(str(existing_synced.id), flagged_ids)
+
     def test_deduplicator_finds_synthetic_duplicate_cluster(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             dedupe = ContactDeduplicator(

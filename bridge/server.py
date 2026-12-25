@@ -3025,11 +3025,47 @@ async def test_account(provider: str, config: Dict[str, Any] = Body(default={}))
         }
 
 
+async def _trigger_initial_pull_reconcile(provider_key: str) -> None:
+    """Run a pull-only reconcile when a provider is newly activated or unpaused."""
+    global _is_syncing
+    sync_lock = _get_sync_lock()
+    if _is_syncing or sync_lock.locked():
+        return
+    async with sync_lock:
+        if _is_syncing:
+            return
+        _is_syncing = True
+        try:
+            await sync_engine.sync(
+                provider_filter=provider_key,
+                pull_only_reconcile=True,
+            )
+            log_event(
+                "INFO",
+                provider_key,
+                "sync_complete",
+                f"Completed automatic initial pull-only reconcile for '{provider_key}'",
+                category="sync",
+            )
+        except Exception as exc:
+            log_event(
+                "WARN",
+                provider_key,
+                "pull",
+                f"Automatic initial pull-only reconcile failed for '{provider_key}': {exc}",
+                category="sync",
+            )
+        finally:
+            _is_syncing = False
+
+
 @app.post("/accounts/{provider}", response_model=AccountConfig)
 async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
     provider_key = provider.lower()
     if provider_key not in {"macos", "icloud", "google", "m365"}:
         raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
+    prev_acc = sync_engine.accounts.get(provider_key)
+    was_active = bool(prev_acc and prev_acc.enabled and not prev_acc.paused)
 
     sync_direction = config.get("sync_direction", "two_way")
     if "paused" in config and config["paused"] is not None:
@@ -3113,6 +3149,8 @@ async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
         if enabled and provider_key in _APPLE_MUTUALLY_EXCLUSIVE_PAIRS:
             _enforce_apple_mutual_exclusion(provider_key)
         _save_credentials_store()
+        if enabled and not was_active and sync_direction not in ("push", "push_only"):
+            asyncio.create_task(_trigger_initial_pull_reconcile(provider_key))
     if provider_key == "macos":
         return saved.model_copy(update={"bridged_containers": bridged_containers})
     return saved

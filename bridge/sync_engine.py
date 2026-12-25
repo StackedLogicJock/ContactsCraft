@@ -4406,6 +4406,19 @@ class HubSyncEngine:
         reason = str(getattr(link, "read_only_reason", "") or "").strip().lower()
         return bool(reason and ("read_only" in reason or "code=206" in reason or "cnerrordomain" in reason))
 
+    @staticmethod
+    def _is_unlinked_create_queued(contact: CanonicalContact, provider_key: str) -> bool:
+        """Return True if an unlinked contact is a brand-new local card or queued for this provider."""
+        if not contact.links:
+            return True
+        pkey = str(provider_key or "").strip().lower()
+        create_set = {
+            str(p).strip().lower()
+            for p in (contact.create_in_providers or [])
+            if str(p).strip()
+        }
+        return (pkey in create_set) or ("*" in create_set)
+
     def is_contact_unsynced(
         self,
         contact: CanonicalContact,
@@ -4430,7 +4443,9 @@ class HubSyncEngine:
             if self._is_link_read_only(existing_link):
                 continue
             if existing_link is None or not str(existing_link.remote_id or "").strip():
-                return True
+                if self._is_unlinked_create_queued(contact, provider_key):
+                    return True
+                continue
             link_pushed = (
                 existing_link.last_pushed_at
                 if existing_link.last_pushed_at is not None
@@ -4529,7 +4544,8 @@ class HubSyncEngine:
                         continue
                     reason: Optional[str] = None
                     if existing_link is None or not str(existing_link.remote_id or "").strip():
-                        reason = "New local contact"
+                        if self._is_unlinked_create_queued(contact, provider_key):
+                            reason = "New local contact"
                     else:
                         link_pushed = (
                             existing_link.last_pushed_at
@@ -5220,6 +5236,7 @@ class HubSyncEngine:
         planned_deletions: int = 0,
         provider_filter: Optional[str] = None,
         manual: bool = False,
+        pull_only_reconcile: bool = False,
     ) -> Dict[str, Any]:
         """Run a full hub-and-spoke sync cycle across all enabled accounts."""
         active_accounts = [
@@ -5789,7 +5806,10 @@ class HubSyncEngine:
             )
 
         # Phase 3: Push local hub changes outbound (two_way & push_only; never pull_only)
-        has_push_accounts = any(_normalize_sync_mode(acc.sync_direction) != "pull" for acc in active_accounts)
+        has_push_accounts = (
+            not pull_only_reconcile
+            and any(_normalize_sync_mode(acc.sync_direction) != "pull" for acc in active_accounts)
+        )
         pruned_local_groups: List[ContactGroup] = []
         if has_push_accounts:
             pruned_local_groups = self.prune_unused_local_groups()
@@ -5803,7 +5823,7 @@ class HubSyncEngine:
                 deleted_group_names.add(dg.name.strip().lower())
 
         for acc in active_accounts:
-            if _normalize_sync_mode(acc.sync_direction) == "pull":
+            if pull_only_reconcile or _normalize_sync_mode(acc.sync_direction) == "pull":
                 continue
 
             report = account_reports[acc.id]
