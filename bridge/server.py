@@ -3694,3 +3694,10 @@ async def parse_text(text: str):
             "detected_phones": phones,
             "note": "LLM unavailable, used regex fallback",
         }
+
+
+_FRONTEND_DIR = os.environ.get("CONTACTSCRAFT_FRONTEND_DIR", "").strip()
+if _FRONTEND_DIR and os.path.isfile(os.path.join(_FRONTEND_DIR, "index.html")):
+    from fastapi.staticfiles import StaticFiles
+
+    app.mount("/", StaticFiles(directory=_FRONTEND_DIR, html=True), name="frontend")
