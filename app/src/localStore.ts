@@ -6,6 +6,7 @@ import {
   RestoreBackupResponse, SmartFilter, SyncResponse, UpdateGroupRequest,
 } from './types';
 import { buildContactsVcf } from './exportUtils';
+import { DEMO_CONTACTS, DEMO_GROUPS } from './demoData';
 import { extractSignatureLocally } from './signatureParser';
 
 const KEYS = {
@@ -43,8 +44,20 @@ const DEFAULT_BACKUP_SETTINGS: BackupSettings = {
   backup_dir: 'Browser Local Storage',
 };
 
-let contactsCache: CanonicalContact[] = readJson<CanonicalContact[]>(KEYS.contacts, []);
-let groupsCache: ContactGroup[] = readJson<ContactGroup[]>(KEYS.groups, []);
+const isDemoMode = (): boolean => {
+  try {
+    return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('demo') === '1';
+  } catch {
+    return false;
+  }
+};
+
+let contactsCache: CanonicalContact[] = isDemoMode()
+  ? structuredClone(DEMO_CONTACTS)
+  : readJson<CanonicalContact[]>(KEYS.contacts, []);
+let groupsCache: ContactGroup[] = isDemoMode()
+  ? structuredClone(DEMO_GROUPS)
+  : readJson<ContactGroup[]>(KEYS.groups, []);
 let filtersCache: SmartFilter[] = readJson<SmartFilter[]>(KEYS.filters, []);
 let backupsCache: BackupEntry[] = readJson<BackupEntry[]>(KEYS.backups, []);
 let snapshotsCache: Record<string, CanonicalContact[]> = readJson<Record<string, CanonicalContact[]>>(KEYS.snapshots, {});

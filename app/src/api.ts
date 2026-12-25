@@ -166,7 +166,22 @@ async function probeHealthEndpoint(baseUrl: string): Promise<HealthResponse | nu
   }
 }
 
+const isDemoModeQuery = (): boolean => {
+  try {
+    return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('demo') === '1';
+  } catch {
+    return false;
+  }
+};
+
 async function runHealthCheck(): Promise<{ mode: BridgeMode; health?: HealthResponse }> {
+  if (isDemoModeQuery()) {
+    bridgeMode = 'local';
+    hasCheckedHealth = true;
+    lastHealthFailureAt = 0;
+    lastBridgeError = null;
+    return { mode: 'local' };
+  }
   const candidates = Array.from(
     new Set([configuredBridgeUrl, DEFAULT_BRIDGE_URL, 'http://localhost:8765'].filter(Boolean)),
   );

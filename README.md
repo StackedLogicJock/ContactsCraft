@@ -10,6 +10,20 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/StackedLogicJock/ContactsCraft/actions/workflows/ci.yml"><img src="https://github.com/StackedLogicJock/ContactsCraft/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
+  <a href="https://github.com/StackedLogicJock/ContactsCraft/releases/latest"><img src="https://img.shields.io/github/v/release/StackedLogicJock/ContactsCraft?display_name=tag&sort=semver" alt="Latest Release" /></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue" alt="License: MIT / Apache-2.0" /></a>
+  <img src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-slate" alt="Platforms: macOS, Windows, Linux" />
+</p>
+
+<p align="center">
+  <a href="#getting-started"><strong>Download Desktop App</strong></a> &nbsp;&middot;&nbsp;
+  <a href="#screenshots"><strong>Screenshots</strong></a> &nbsp;&middot;&nbsp;
+  <a href="#why-free-open-source--local-first"><strong>Compare</strong></a> &nbsp;&middot;&nbsp;
+  <a href="docs/USER_GUIDE.md"><strong>User Guide</strong></a>
+</p>
+
+<p align="center">
   <img src="docs/images/contactscraft-demo.gif" alt="ContactsCraft Walkthrough" width="880" />
 </p>
 
@@ -27,24 +41,24 @@ Most people have contacts fragmented across work email, personal Gmail, iCloud, 
 
 ---
 
-## Key Features
+## Power-User Tools Included
 
-- **Your Data Stays on Your Device** — Contacts, photos, and backups live locally on your computer. Nothing is ever sent to a third-party server.
-- **Multi-Account Cloud Sync** — Connect up to 5 accounts per cloud provider (**Google Contacts**, **Microsoft 365 / Outlook.com**, and **Apple iCloud**), plus **Local macOS Contacts** on Mac.
-- **Flexible Sync Controls** — Choose **Two-Way Sync (Both ways)**, **Download Only (One-way pull)**, or **Upload Only (One-way push)** per account, or toggle any source On/Off anytime.
-- **Smart Merge & Fix Workspace** — Detects exact and fuzzy duplicates, lets you pick the Primary contact and winning Name/Company/Title with a live preview, batch-merges exact matches in one click, and cleans up repeated fields or unformatted phone numbers.
 - **Unified Groups & Lists** — Organize your contacts once and keep groups synced across Apple Lists, Google Labels, and Microsoft Categories.
 - **Smart Fill & Guided Imports** — Paste raw email signatures or text into **Smart Fill** to extract fields, or import `.vcf`, `.csv`, and LinkedIn `Connections.csv` files.
-- **Automatic Safety Backups** — Creates `.vcf` snapshots before syncs and merges, with a mass-deletion safety guard and one-click restore.
-- **Keyboard-First Workspace** — Fast search (`⌘K` / `/`), A–Z jump bar, customizable columns, smart filters, and Light / Dark / Auto themes.
+- **Customizable Table & Density** — Sortable/filterable/resizable columns, **Comfy** and **Compact** row spacing, A–Z jump bar, and saved **Smart Filters**.
+- **Keyboard-First & Themeable** — Instant search (`⌘K` / `/`), quick-create (`n`), and **Light / Dark / Auto** themes.
 
 ---
 
 ## Screenshots
 
-| All Contacts & Inspector | Dashboard & Data Hygiene | Sync Sources |
-| :---: | :---: | :---: |
-| <img src="docs/images/contacts-workspace.png" alt="ContactsCraft Workspace & Inspector" width="290" /> | <img src="docs/images/dashboard.png" alt="ContactsCraft Dashboard" width="290" /> | <img src="docs/images/sync-sources.png" alt="ContactsCraft Sync Sources" width="290" /> |
+| All Contacts & Inspector | Merge & Fix (Duplicates & Cleanup) |
+| :---: | :---: |
+| <img src="docs/images/contacts-workspace.png" alt="ContactsCraft Workspace & Inspector" width="430" /> | <img src="docs/images/merge-and-fix.png" alt="ContactsCraft Merge & Fix Modal" width="430" /> |
+
+| Dashboard & Data Hygiene | Sync Sources |
+| :---: | :---: |
+| <img src="docs/images/dashboard.png" alt="ContactsCraft Dashboard" width="430" /> | <img src="docs/images/sync-sources.png" alt="ContactsCraft Sync Sources" width="430" /> |
 
 ---
 
