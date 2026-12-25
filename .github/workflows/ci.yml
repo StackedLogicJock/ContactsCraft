@@ -12,19 +12,36 @@ permissions:
 
 jobs:
   backend-tests:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - name: Install bridge dependencies
+        shell: bash
         run: |
           python -m venv bridge/.venv
-          bridge/.venv/bin/pip install --upgrade pip
-          bridge/.venv/bin/pip install -r bridge/requirements.txt
+          if [ -x bridge/.venv/bin/python ]; then
+            PY=bridge/.venv/bin/python
+          else
+            PY=bridge/.venv/Scripts/python.exe
+          fi
+          "$PY" -m pip install --upgrade pip
+          "$PY" -m pip install -r bridge/requirements.txt
       - name: Run isolated backend unit tests
-        run: bridge/.venv/bin/python -m unittest discover -s bridge/tests -v
+        shell: bash
+        run: |
+          if [ -x bridge/.venv/bin/python ]; then
+            PY=bridge/.venv/bin/python
+          else
+            PY=bridge/.venv/Scripts/python.exe
+          fi
+          "$PY" -m unittest discover -s bridge/tests -v
 
   frontend-build:
     runs-on: ubuntu-latest
