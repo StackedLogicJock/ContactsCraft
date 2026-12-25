@@ -5,13 +5,25 @@
 <h1 align="center">ContactsCraft</h1>
 
 <p align="center">
-  <strong>One clean, free, open-source address book for macOS, iCloud, Google, and Microsoft 365.</strong><br/>
-  No subscriptions, no cloud relays, and no vendor lock-in — sync multiple accounts, merge duplicates, manage shared lists, and keep automatic backups directly on your own computer.
+  <strong>Stop juggling scattered address books. Unify your contacts in one clean, private hub.</strong><br/>
+  Free, open-source contact management &amp; sync for Google, Microsoft 365, Apple iCloud, and macOS — no subscriptions, no cloud relays, and no vendor lock-in.
 </p>
 
 <p align="center">
   <img src="docs/images/contactscraft-demo.gif" alt="ContactsCraft Walkthrough" width="880" />
 </p>
+
+---
+
+## Your Whole Network, Unified &amp; Always in Sync
+
+Most people have contacts fragmented across work email, personal Gmail, iCloud, and an old phone backup—with half-updated phone numbers, duplicate cards, and mismatched lists. **ContactsCraft** brings every account together into **one unified source of truth** right on your computer:
+
+- **Unify Every Account into One Master List** — Bring together up to 5 accounts each from **Google Contacts**, **Microsoft 365 / Outlook.com**, and **Apple iCloud** (plus **Local macOS Contacts**) without switching tabs or losing track of where someone lives.
+- **Edit Once, Stay Updated Everywhere** — Update a phone number, job title, photo, or group once and let ContactsCraft keep your connected accounts in sync—with **Two-Way**, **Download Only**, or **Upload Only** control per account.
+- **Eliminate Duplicates &amp; Messy Formatting** — Automatically find exact and look-alike duplicates, preview merged results side-by-side, batch-merge exact matches in one click, and standardize phone numbers across your entire address book.
+- **Never Lose a Contact Again** — Every sync and merge is protected by automatic local `.vcf` snapshots, a mass-deletion safety guard, a field-level Activity diff timeline, and one-click restore.
+- **100% Private by Design** — Unlike cloud contact services, ContactsCraft runs directly on your machine. Your contacts, photos, and backups never pass through third-party servers.
 
 ---
 
