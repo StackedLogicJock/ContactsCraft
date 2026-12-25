@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from bridge.models import CanonicalContact, EmailEntry, PhoneEntry, ProviderLink
@@ -38,6 +39,18 @@ class TestMacOSContactsProvider(unittest.TestCase):
         p = patch.object(macos_contacts, "log_event")
         p.start()
         self.addCleanup(p.stop)
+        if macos_contacts.Contacts is None:
+            fake_contacts = SimpleNamespace(
+                CNContainerTypeUnassigned=0,
+                CNContainerTypeLocal=1,
+                CNContainerTypeExchange=2,
+                CNContainerTypeCardDAV=3,
+                CNSaveRequest=MagicMock,
+                CNMutableContact=MagicMock,
+            )
+            cp = patch.object(macos_contacts, "Contacts", fake_contacts)
+            cp.start()
+            self.addCleanup(cp.stop)
 
     def test_excluded_write_containers(self):
         for name in (
