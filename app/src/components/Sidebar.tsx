@@ -3,7 +3,7 @@ import {
   Activity, Archive, Bookmark, Building2, Cloud, Folder, GitMerge, HelpCircle, LayoutDashboard,
   MailWarning, Pencil, PhoneOff, Pin, Plus, Trash2, Unlink2, Users,
 } from 'lucide-react';
-import { ContactGroup, SmartFilter } from '../types';
+import { ContactGroup, ProviderId, SmartFilter } from '../types';
 import { SourceFilterCounts, SourceFilterId } from '../smartFilterUtils';
 import { SmartFilterId } from './DashboardView';
 import { ProviderIcon } from './ProviderIcon';
@@ -40,8 +40,8 @@ const SOURCE_NAV_ITEMS: {
   },
   {
     id: 'macos',
-    label: 'macOS',
-    title: 'Filter contacts linked to macOS Contacts',
+    label: 'macOS (Local)',
+    title: 'Filter contacts linked to Local macOS Contacts',
     activeRowCls: 'bg-white dark:bg-[#111827] text-slate-900 dark:text-slate-100 font-semibold ring-1 ring-inset ring-slate-200/90 dark:ring-slate-700/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)]',
     activeCountCls: 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300',
   },
@@ -59,6 +59,7 @@ interface SidebarProps {
   smartFilter: SmartFilterId;
   activeSourceFilter: SourceFilterId;
   sourceCounts: SourceFilterCounts;
+  activeProviders?: ProviderId[];
   activeGroupId: string | null;
   activeCustomFilterId: string | null;
   customFilters: SmartFilter[];
@@ -111,7 +112,7 @@ const actionBtnCls = (danger = false) =>
   }`;
 
 export const Sidebar: React.FC<SidebarProps> = ({
-  activeView, smartFilter, activeSourceFilter, sourceCounts, activeGroupId, activeCustomFilterId, customFilters, customFilterCounts,
+  activeView, smartFilter, activeSourceFilter, sourceCounts, activeProviders = [], activeGroupId, activeCustomFilterId, customFilters, customFilterCounts,
   groupMemberCounts, totalContacts, pinnedCount, duplicateCount, missingPhoneCount, missingEmailCount,
   noCompanyCount, hasConnectedProviders, backupCount, groups, onSelectView, onSelectSmartFilter,
   onSelectSourceFilter, onSelectCustomFilter, onCreateSmartFilter, onEditSmartFilter, onDeleteSmartFilter,
@@ -120,6 +121,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const isAllContactsActive = activeView === 'contacts' && smartFilter === 'all' && !activeSourceFilter && !activeGroupId && !activeCustomFilterId;
   const isDashboardActive = activeView === 'dashboard';
   const isContactScoped = activeView === 'contacts';
+  const activeProviderSet = new Set<string>(activeProviders);
+  const visibleSourceItems = SOURCE_NAV_ITEMS.filter(
+    (item) => item.id === 'single_source' || activeProviderSet.has(item.id),
+  );
 
   return (
     <aside className="w-56 shrink-0 border-r border-slate-200/80 dark:border-slate-800 bg-[#F8FAFC] dark:bg-[#0B0F17] flex flex-col overflow-y-auto custom-scrollbar">
@@ -258,7 +263,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </button>
             )}
           </div>
-          {SOURCE_NAV_ITEMS.map((item) => {
+          {visibleSourceItems.map((item) => {
             const active = activeSourceFilter === item.id && isContactScoped;
             const count = sourceCounts[item.id] ?? 0;
             const isSingle = item.id === 'single_source';

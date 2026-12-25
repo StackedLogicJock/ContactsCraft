@@ -22,7 +22,7 @@ export const PROVIDER_BADGE_STYLES: Record<ProviderId, { label: string; classNam
     dot: 'bg-sky-500',
   },
   macos: {
-    label: 'macOS',
+    label: 'macOS (Local)',
     className: 'bg-slate-100/90 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 ring-1 ring-inset ring-slate-200/90 dark:ring-slate-700/80',
     dot: 'bg-slate-500',
   },
@@ -64,7 +64,7 @@ export function getLinkedProviders(
       const detail = [seen.get('icloud'), seen.get('macos')].filter(Boolean).join(' · ') || undefined;
       badges.push({
         provider: 'icloud',
-        label: 'iCloud · macOS',
+        label: 'iCloud · macOS (Local)',
         detail,
         bridgedViaMacOS: true,
       });
@@ -104,8 +104,8 @@ export const ProviderBadges: React.FC<{
         const style = PROVIDER_BADGE_STYLES[provider];
         const tooltip = bridgedViaMacOS
           ? detail
-            ? `iCloud bridged via macOS Contacts (${detail})`
-            : 'iCloud bridged via macOS Contacts'
+            ? `iCloud bridged via Local macOS Contacts (${detail})`
+            : 'iCloud bridged via Local macOS Contacts'
           : detail
             ? `${label} (${detail})`
             : `Synced with ${label}`;

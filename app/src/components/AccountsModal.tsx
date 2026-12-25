@@ -128,7 +128,7 @@ export const AccountsModal: React.FC<AccountsModalProps> = ({
         <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between">
           <div>
             <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">Connected Accounts &amp; Sync Hub</h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">Browser OAuth 2.0 for Google &amp; Microsoft 365, streamlined iCloud CardDAV, or macOS Native Contacts.</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">Browser OAuth 2.0 for Google &amp; Microsoft 365, streamlined iCloud CardDAV, or Local macOS Contacts.</p>
           </div>
           <button onClick={onClose} className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800">
             <X className="w-5 h-5" />
@@ -148,7 +148,7 @@ export const AccountsModal: React.FC<AccountsModalProps> = ({
               </div>
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-xs font-bold text-slate-900 dark:text-slate-100">macOS Contacts (iCloud / Exchange / Google)</span>
+                  <span className="text-xs font-bold text-slate-900 dark:text-slate-100">Local macOS Contacts</span>
                   {macExisting?.enabled ? (
                     <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
                       Connected · Pulling
@@ -223,12 +223,12 @@ export const AccountsModal: React.FC<AccountsModalProps> = ({
               <div className="rounded-xl bg-white dark:bg-[#111827] border border-blue-200/70 dark:border-blue-500/30 p-3.5 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <p className="text-xs text-slate-600 dark:text-slate-400 flex-1">
-                    Reads and writes contacts, <code className="font-mono text-[11px]">CNGroup</code> lists, and container names directly via macOS Contacts.
+                    Reads and writes contacts, <code className="font-mono text-[11px]">CNGroup</code> lists, and container names directly via Apple Contacts on this Mac.
                   </p>
                   <button type="button" onClick={() => handleSave()} disabled={saving || isBlockedForEnable}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50">
                     {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ProviderIcon provider="macos" className="w-3.5 h-3.5" />}
-                    Connect macOS Contacts
+                    Connect Local macOS Contacts
                   </button>
                 </div>
                 <BridgedContainerPills containers={macExisting?.bridged_containers} />

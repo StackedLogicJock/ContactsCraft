@@ -58,7 +58,17 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     setAvatarError(null);
     try {
       const updated = await onUploadAvatar(draft.id, file);
-      setDraft((prev) => (prev ? { ...prev, avatar_url: updated.avatar_url, avatar_hash: updated.avatar_hash } : prev));
+      setDraft((prev) => (
+        prev
+          ? {
+            ...prev,
+            photo_url: updated.photo_url,
+            avatar_url: updated.avatar_url,
+            avatar_hash: updated.avatar_hash,
+            is_unsynced: updated.is_unsynced,
+          }
+          : prev
+      ));
     } catch (err) {
       setAvatarError(err instanceof Error ? err.message : 'Photo upload failed');
     } finally {
@@ -122,6 +132,15 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
           {isDirty && !isNew && (
             <span className="inline-flex items-center px-1.5 py-0.5 rounded-[5px] text-[10px] font-medium bg-amber-50/90 text-amber-700 dark:text-amber-300 ring-1 ring-inset ring-amber-200/80 dark:ring-amber-500/30 shrink-0">
               Unsaved
+            </span>
+          )}
+          {!isNew && contact?.is_unsynced && (
+            <span
+              title="Local changes have not been pushed to connected sources yet"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] text-[10px] font-medium bg-amber-50/80 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300 ring-1 ring-inset ring-amber-200/80 dark:ring-amber-500/30 shrink-0"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-500" aria-hidden="true" />
+              Unsynced
             </span>
           )}
         </div>

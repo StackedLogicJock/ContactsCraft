@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
 import { ArrowLeftRight, BookOpen, Cloud, Keyboard, ShieldCheck, X } from 'lucide-react';
+import { isMacOSPlatform } from './AccountSetupHelpers';
 
 interface HelpModalProps {
   open: boolean;
+  isMacOS?: boolean;
   onClose: () => void;
   onOpenAccounts: () => void;
 }
@@ -21,14 +23,15 @@ const SHORTCUTS: [string, string][] = [
   ['Esc', 'Close active modal, help dialog, or inspector drawer'],
 ];
 
-export const HelpModal: React.FC<HelpModalProps> = ({ open, onClose, onOpenAccounts }) => {
+export const HelpModal: React.FC<HelpModalProps> = ({ open, isMacOS, onClose, onOpenAccounts }) => {
   const [tab, setTab] = useState<HelpTab>('sync');
+  const onMac = isMacOS ?? isMacOSPlatform();
 
   if (!open) return null;
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/50 dark:bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="bg-white dark:bg-[#111827] rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-700/80 w-full max-w-2xl max-h-[88vh] flex flex-col overflow-hidden">
+      <div className="bg-white dark:bg-[#111827] rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-700/80 w-full max-w-3xl max-h-[88vh] flex flex-col overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-lg bg-indigo-50 dark:bg-indigo-500/15 text-indigo-600 flex items-center justify-center">
@@ -109,6 +112,97 @@ export const HelpModal: React.FC<HelpModalProps> = ({ open, onClose, onOpenAccou
                   echoed back in infinite sync loops.
                 </p>
               </div>
+
+              {onMac && (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+                  <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-900/60 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between gap-2">
+                    <h4 className="font-bold text-slate-900 dark:text-slate-100">
+                      Direct Cloud Connectors vs. Local macOS Contacts
+                    </h4>
+                    <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-500/30">
+                      macOS Only
+                    </span>
+                  </div>
+                  <div className="px-4 py-3 bg-blue-50/50 dark:bg-blue-950/25 border-b border-slate-200 dark:border-slate-700/80 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                    <strong>Direct Cloud Connectors</strong> (Google, Microsoft 365, Apple iCloud CardDAV) are{' '}
+                    <strong>recommended</strong> for full two-way sync, high-resolution photos, and native labels/categories.{' '}
+                    <strong>Local macOS Contacts</strong> is an <strong>optional macOS fallback</strong> for zero-setup iCloud /{' '}
+                    &ldquo;On My Mac&rdquo; cards or pulling from IT-restricted corporate Exchange / Google Workspace accounts where
+                    third-party OAuth is blocked.
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50/50 dark:bg-slate-900/30 text-slate-700 dark:text-slate-200">
+                          <th className="py-2 px-3 font-semibold w-1/4">Capability</th>
+                          <th className="py-2 px-3 font-semibold w-[37.5%]">Direct Cloud Connectors (Recommended)</th>
+                          <th className="py-2 px-3 font-semibold w-[37.5%]">Local macOS Contacts (Optional Fallback)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-slate-600 dark:text-slate-300">
+                        <tr>
+                          <td className="py-2.5 px-3 font-semibold text-slate-800 dark:text-slate-200 align-top">
+                            Best Used For
+                          </td>
+                          <td className="py-2.5 px-3 align-top">
+                            Primary daily sync across Google, Microsoft 365, and Apple iCloud CardDAV with full two-way support.
+                          </td>
+                          <td className="py-2.5 px-3 align-top">
+                            Zero-setup iCloud / &ldquo;On My Mac&rdquo; cards, or pulling from IT-restricted corporate Exchange / Google Workspace accounts where third-party OAuth is blocked.
+                          </td>
+                        </tr>
+                        <tr>
+                          <td className="py-2.5 px-3 font-semibold text-slate-800 dark:text-slate-200 align-top">
+                            iCloud &amp; On My Mac
+                          </td>
+                          <td className="py-2.5 px-3 align-top">
+                            Direct iCloud CardDAV sync using an Apple ID &amp; App-Specific Password; avoids local container lag.
+                          </td>
+                          <td className="py-2.5 px-3 align-top">
+                            Zero-setup two-way sync for iCloud &amp; On My Mac contacts, plus native iCloud groups (no app-specific password needed).
+                          </td>
+                        </tr>
+                        <tr>
+                          <td className="py-2.5 px-3 font-semibold text-slate-800 dark:text-slate-200 align-top">
+                            Google &amp; Exchange Sync
+                          </td>
+                          <td className="py-2.5 px-3 align-top">
+                            Full two-way sync across <span className="font-mono text-[11px]">Two-Way</span>,{' '}
+                            <span className="font-mono text-[11px]">One-Way Pull</span>, and{' '}
+                            <span className="font-mono text-[11px]">One-Way Push</span>.
+                          </td>
+                          <td className="py-2.5 px-3 align-top">
+                            Pull-only fallback for mirrored Google/Exchange accounts (including IT-locked OAuth accounts) because Apple&apos;s{' '}
+                            <span className="font-mono text-[11px]">Contacts.framework</span> blocks cross-container writes.
+                          </td>
+                        </tr>
+                        <tr>
+                          <td className="py-2.5 px-3 font-semibold text-slate-800 dark:text-slate-200 align-top">
+                            Groups, Labels &amp; Categories
+                          </td>
+                          <td className="py-2.5 px-3 align-top">
+                            Full support for native Google Labels, Microsoft Categories, and iCloud CardDAV groups.
+                          </td>
+                          <td className="py-2.5 px-3 align-top">
+                            Syncs native iCloud &amp; On My Mac groups; mirrored Google Labels and Microsoft Categories are not writable locally.
+                          </td>
+                        </tr>
+                        <tr>
+                          <td className="py-2.5 px-3 font-semibold text-slate-800 dark:text-slate-200 align-top">
+                            Photos &amp; Batch Updates
+                          </td>
+                          <td className="py-2.5 px-3 align-top">
+                            Direct high-res photo sync and fast batch updates via Google People API, Microsoft Graph, and CardDAV.
+                          </td>
+                          <td className="py-2.5 px-3 align-top">
+                            Photos synced within Apple&apos;s 224 KB photo / 256 KB vCard limits.
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
             </>
           )}
 

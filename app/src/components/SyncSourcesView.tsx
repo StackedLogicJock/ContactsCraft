@@ -1,23 +1,36 @@
 import React, { useMemo, useState } from 'react';
 import {
-  AlertCircle, ArrowRight, CheckCircle2, CircleSlash, ExternalLink, Info,
+  AlertCircle, ArrowRight, CheckCircle2, CircleSlash, Download, ExternalLink, Info,
   Loader2, Pause, Play, Plus, RefreshCw, Sparkles, Unplug, Upload,
 } from 'lucide-react';
 import { connectAccount, disconnectAccount, oauthConnectAccount, triggerSync } from '../api';
-import { AccountConfig, BridgeMode, CanonicalContact, ProviderId, SyncDirection } from '../types';
+import { AccountConfig, BridgeMode, CanonicalContact, ProviderId, SyncDirection, SyncingTarget } from '../types';
 import { isMacOSPlatform, PROVIDERS } from './AccountSetupHelpers';
+import {
+  CopilotPromptModal,
+  CSV_TEMPLATE_FILENAME,
+  downloadCsvTemplate,
+} from './CsvImportHelpers';
 import { LinkedInBadgeIcon } from './LinkedInImportModal';
 import {
   BridgedContainerPills,
   isNonEmptyBridgedContainer,
   ProviderIcon,
 } from './ProviderIcon';
+import { PendingChangesPopover } from './PendingChangesPopover';
 import { needsReconnect } from './ReconnectBanner';
 
 interface SyncSourcesViewProps {
   mode: BridgeMode;
+  isMacOS?: boolean;
   accounts: AccountConfig[];
   contacts: CanonicalContact[];
+  pendingChanges?: number;
+  syncingTarget: SyncingTarget;
+  autoSyncEdits: boolean;
+  onToggleAutoSyncEdits: (enabled: boolean) => void;
+  onSyncAll: () => void | Promise<void>;
+  onSyncProvider: (provider: ProviderId, label: string) => void | Promise<void>;
   onOpenAddSource: (provider?: ProviderId) => void;
   onOpenBridgeSettings: () => void;
   onImportFile: (file: File) => Promise<void>;
@@ -36,15 +49,37 @@ const PROVIDER_ICON_CLS: Record<ProviderId, string> = {
 
 const ALL_PROVIDERS: ProviderId[] = ['macos', 'google', 'm365', 'icloud'];
 
+const APPLE_TRADEOFF_COPY: Partial<Record<ProviderId, string>> = {
+  macos: 'Optional macOS fallback for zero-setup iCloud / "On My Mac" cards or pulling from IT-restricted corporate Exchange/Google Workspace accounts where third-party OAuth is blocked. Direct Cloud Connectors (Google, Microsoft 365, Apple iCloud CardDAV) are recommended for full two-way sync, photos, and labels/categories.',
+  icloud: 'Recommended for Apple iCloud: direct CardDAV sync via app-specific password for full two-way sync, photos, and groups without local macOS container lag.',
+};
+
+const APPLE_SOURCE_LABEL: Record<'macos' | 'icloud', string> = {
+  macos: 'Local macOS Contacts',
+  icloud: 'Apple iCloud CardDAV',
+};
+
+interface AppleSwitchConfirmation {
+  targetProvider: 'macos' | 'icloud';
+  activeOther: AccountConfig;
+  mode: 'resume' | 'connect';
+  targetAccount?: AccountConfig;
+}
+
 const asProvider = (val: string): ProviderId =>
   val === 'macos' || val === 'google' || val === 'icloud' || val === 'm365' ? val : 'macos';
 
 export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
-  mode, accounts, contacts, onOpenAddSource, onOpenBridgeSettings, onImportFile, onOpenLinkedInImport, onOpenActivity, onRefreshAll, onNotify,
+  mode, isMacOS, accounts, contacts, pendingChanges = 0, syncingTarget, autoSyncEdits, onToggleAutoSyncEdits,
+  onSyncAll, onSyncProvider, onOpenAddSource, onOpenBridgeSettings, onImportFile, onOpenLinkedInImport, onOpenActivity, onRefreshAll, onNotify,
 }) => {
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [syncingAll, setSyncingAll] = useState(false);
-  const onMac = useMemo(() => isMacOSPlatform(), []);
+  const [copilotModalOpen, setCopilotModalOpen] = useState(false);
+  const [switchConfirm, setSwitchConfirm] = useState<AppleSwitchConfirmation | null>(null);
+  const [switchingProvider, setSwitchingProvider] = useState(false);
+  const onMac = useMemo(() => isMacOS ?? isMacOSPlatform(), [isMacOS]);
+  const isAnySyncing = syncingTarget !== null;
+  const isSyncingAll = syncingTarget === 'all';
 
   const countForProvider = (provider: ProviderId) => {
     const linked = contacts.filter((c) => Boolean(c.links?.[provider])).length;
@@ -57,7 +92,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
     const p = asProvider(acc.type);
     setBusyId(acc.id);
     try {
-      const payload = patch.enabled === false ? { ...acc, ...patch, last_error: null } : { ...acc, ...patch };
+      const payload = patch.enabled === false ? { ...acc, ...patch, paused: true, last_error: null } : { ...acc, ...patch, paused: false };
       await connectAccount(p, payload);
       await onRefreshAll();
       onNotify(label);
@@ -66,18 +101,96 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
     } finally { setBusyId(null); }
   };
 
+  const getActiveOppositeAppleAccount = (target: ProviderId): AccountConfig | null => {
+    if (target !== 'macos' && target !== 'icloud') return null;
+    const opposite: ProviderId = target === 'macos' ? 'icloud' : 'macos';
+    return accounts.find((a) => asProvider(a.type) === opposite && a.enabled && a.status !== 'paused' && !a.paused) ?? null;
+  };
+
   const handleQuickConnectMacOS = async () => {
     setBusyId('macos-quick');
     try {
       await connectAccount('macos', {
-        name: 'macOS Contacts', enabled: true, sync_direction: 'two_way', credentials: {},
+        name: 'Local macOS Contacts', enabled: true, paused: false, sync_direction: 'two_way', credentials: {},
       });
       await triggerSync();
       await onRefreshAll();
-      onNotify('Connected & synced macOS Contacts (iCloud / Exchange / Google)');
+      onNotify('Connected & synced Local macOS Contacts (iCloud / Exchange / Google)');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Unable to connect macOS Contacts');
+      onNotify(err instanceof Error ? err.message : 'Unable to connect Local macOS Contacts');
     } finally { setBusyId(null); }
+  };
+
+  const handleConnectMacOSWithGuard = () => {
+    const activeOther = getActiveOppositeAppleAccount('macos');
+    if (activeOther) {
+      setSwitchConfirm({ targetProvider: 'macos', activeOther, mode: 'connect' });
+      return;
+    }
+    void handleQuickConnectMacOS();
+  };
+
+  const handleConnectICloudWithGuard = () => {
+    const activeOther = getActiveOppositeAppleAccount('icloud');
+    if (activeOther) {
+      setSwitchConfirm({ targetProvider: 'icloud', activeOther, mode: 'connect' });
+      return;
+    }
+    onOpenAddSource('icloud');
+  };
+
+  const handleResumeAccount = (acc: AccountConfig) => {
+    const p = asProvider(acc.type);
+    const activeOther = getActiveOppositeAppleAccount(p);
+    if (activeOther && (p === 'macos' || p === 'icloud')) {
+      setSwitchConfirm({ targetProvider: p, activeOther, mode: 'resume', targetAccount: acc });
+      return;
+    }
+    void updateAccount(acc, { enabled: true }, 'Source resumed');
+  };
+
+  const handleConfirmAppleSwitch = async () => {
+    if (!switchConfirm) return;
+    const { targetProvider, activeOther, mode: switchMode, targetAccount } = switchConfirm;
+    const otherProvider = asProvider(activeOther.type);
+    setSwitchingProvider(true);
+    try {
+      await connectAccount(otherProvider, {
+        ...activeOther,
+        enabled: false,
+        paused: true,
+        last_error: null,
+      });
+      if (switchMode === 'resume' && targetAccount) {
+        await connectAccount(targetProvider, {
+          ...targetAccount,
+          enabled: true,
+          paused: false,
+        });
+        await onRefreshAll();
+        onNotify(`Paused ${APPLE_SOURCE_LABEL[otherProvider as 'macos' | 'icloud']} and enabled ${APPLE_SOURCE_LABEL[targetProvider]}`);
+      } else if (targetProvider === 'macos') {
+        await connectAccount('macos', {
+          name: 'Local macOS Contacts',
+          enabled: true,
+          paused: false,
+          sync_direction: 'two_way',
+          credentials: {},
+        });
+        await triggerSync();
+        await onRefreshAll();
+        onNotify('Paused Apple iCloud CardDAV and connected Local macOS Contacts');
+      } else {
+        await onRefreshAll();
+        onNotify('Paused Local macOS Contacts. Enter your Apple ID and app-specific password to finish connecting iCloud.');
+        onOpenAddSource('icloud');
+      }
+      setSwitchConfirm(null);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to switch Apple sync source');
+    } finally {
+      setSwitchingProvider(false);
+    }
   };
 
   const handleBrowserOAuth = async (provider: 'google' | 'm365') => {
@@ -112,13 +225,9 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
     } finally { setBusyId(null); }
   };
 
-  const handleSyncSingle = async (acc: AccountConfig) => {
-    setBusyId(acc.id);
-    try {
-      await triggerSync();
-      await onRefreshAll();
-      onNotify(`Synced ${PROVIDERS[asProvider(acc.type)].shortLabel}`);
-    } finally { setBusyId(null); }
+  const handleSyncSingle = (acc: AccountConfig) => {
+    const p = asProvider(acc.type);
+    void onSyncProvider(p, PROVIDERS[p].shortLabel);
   };
 
   const handleDisconnect = async (acc: AccountConfig) => {
@@ -131,24 +240,29 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
     } finally { setBusyId(null); }
   };
 
-  const handleSyncAll = async () => {
-    setSyncingAll(true);
-    try {
-      await triggerSync();
-      await onRefreshAll();
-      onNotify('Synced all active sources');
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Sync failed');
-    } finally { setSyncingAll(false); }
+  const handleSyncAll = () => {
+    void onSyncAll();
   };
 
-  const sortedAccounts = [...accounts].sort((a, b) => (a.type === 'macos' ? -1 : b.type === 'macos' ? 1 : 0));
-  const activeAccounts = sortedAccounts.filter((a) => a.enabled && a.status !== 'paused');
-  const pausedAccounts = sortedAccounts.filter((a) => !a.enabled || a.status === 'paused');
-  const configuredTypes = new Set(accounts.map((a) => asProvider(a.type)));
-  const disconnectedProviders = ALL_PROVIDERS.filter((pid) => !configuredTypes.has(pid));
+  const sortedAccounts = [...accounts]
+    .filter((a) => onMac || asProvider(a.type) !== 'macos')
+    .sort((a, b) => (a.type === 'macos' ? -1 : b.type === 'macos' ? 1 : 0));
+  const activeAccounts = sortedAccounts.filter((a) => a.enabled && a.status !== 'paused' && !a.paused);
+  const pausedAccounts = sortedAccounts.filter((a) => !a.enabled || a.status === 'paused' || Boolean(a.paused));
+  const configuredTypes = new Set(sortedAccounts.map((a) => asProvider(a.type)));
+  const visibleProviders = onMac ? ALL_PROVIDERS : ALL_PROVIDERS.filter((pid) => pid !== 'macos');
+  const disconnectedProviders = visibleProviders.filter((pid) => !configuredTypes.has(pid));
   const macConfigured = configuredTypes.has('macos');
   const activeMacAccount = activeAccounts.find((a) => asProvider(a.type) === 'macos');
+  const activeICloudAccount = activeAccounts.find((a) => asProvider(a.type) === 'icloud');
+  const getICloudViaMacCount = (acc?: AccountConfig): number | null => {
+    const icloudContainers = (acc?.bridged_containers ?? []).filter(
+      (c) => (c.provider_hint || '').toLowerCase() === 'icloud' || (c.display_label || '').toLowerCase().includes('icloud'),
+    );
+    if (icloudContainers.length === 0) return null;
+    return icloudContainers.reduce((sum, c) => sum + (c.contact_count ?? 0), 0);
+  };
+  const icloudViaMacCount = useMemo(() => getICloudViaMacCount(activeMacAccount), [activeMacAccount]);
   const mirroredMacProviders = useMemo(() => {
     const mirrored = new Set<ProviderId>();
     if (!activeMacAccount) return mirrored;
@@ -173,17 +287,24 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
             <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
               {activeAccounts.length > 0
                 ? `Pulling contacts from ${activeAccounts.length} active ${activeAccounts.length === 1 ? 'source' : 'sources'}. Other providers are disconnected.`
-                : 'No sync sources connected yet. Connect macOS Contacts or sign in to a cloud provider.'}
+                : onMac
+                  ? 'No sync sources connected yet. Connect Local macOS Contacts or sign in to a cloud provider.'
+                  : 'No sync sources connected yet. Sign in to a cloud provider to start syncing.'}
             </p>
           </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={handleSyncAll}
-              disabled={syncingAll || activeAccounts.length === 0}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#111827] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70 disabled:opacity-45 shadow-sm"
+              disabled={isAnySyncing || activeAccounts.length === 0}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border disabled:opacity-45 shadow-sm transition-colors ${
+                pendingChanges > 0 && !isAnySyncing
+                  ? 'border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-200 hover:bg-amber-100/90 dark:hover:bg-amber-500/25'
+                  : 'border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#111827] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70'
+              }`}
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncingAll ? 'animate-spin' : ''}`} /> Sync All
+              <RefreshCw className={`w-3.5 h-3.5 ${isSyncingAll ? 'animate-spin' : ''}`} />{' '}
+              {isSyncingAll ? 'Syncing...' : pendingChanges > 0 ? `Sync All (${pendingChanges})` : 'Sync All'}
             </button>
             <button
               type="button"
@@ -193,6 +314,42 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
               <Plus className="w-3.5 h-3.5" /> Add Source
             </button>
           </div>
+        </div>
+
+        {/* Auto-sync edits preference */}
+        <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-[#111827] px-5 py-3.5 flex flex-wrap items-center justify-between gap-4 shadow-sm">
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Auto-sync edits (10s delay)
+              </span>
+              <PendingChangesPopover
+                pendingChanges={pendingChanges}
+                syncing={isAnySyncing}
+                onSyncNow={handleSyncAll}
+                align="left"
+              />
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Automatically trigger a background sync 10 seconds after your last local edit, resetting the timer if you make another change.
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoSyncEdits}
+            aria-label="Auto-sync edits (10s delay)"
+            onClick={() => onToggleAutoSyncEdits(!autoSyncEdits)}
+            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+              autoSyncEdits ? 'bg-blue-600' : 'bg-slate-200 dark:bg-slate-700'
+            }`}
+          >
+            <span
+              className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                autoSyncEdits ? 'translate-x-6' : 'translate-x-1'
+              }`}
+            />
+          </button>
         </div>
 
         {/* Bridge connection notice when running in browser Local Workspace */}
@@ -205,7 +362,9 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                   Local Bridge is offline — running in Local Workspace mode
                 </div>
                 <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                  To pull live contacts from macOS Contacts, Apple iCloud CardDAV, Google People API, or Microsoft Graph, start the local ContactsCraft Bridge and connect below.
+                  {onMac
+                    ? 'To pull live contacts from Local macOS Contacts, Apple iCloud CardDAV, Google People API, or Microsoft Graph, start the local ContactsCraft Bridge and connect below.'
+                    : 'To pull live contacts from Apple iCloud CardDAV, Google People API, or Microsoft Graph, start the local ContactsCraft Bridge and connect below.'}
                 </p>
               </div>
             </div>
@@ -240,7 +399,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                   Contacts are currently stored locally in this workspace. Connect a source below to start syncing.
                 </p>
               </div>
-              {!macConfigured && (
+              {onMac && !macConfigured && (
                 <button
                   type="button"
                   onClick={handleQuickConnectMacOS}
@@ -248,7 +407,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 shadow-sm shrink-0"
                 >
                   {busyId === 'macos-quick' ? <Loader2 className="w-4 h-4 animate-spin" /> : <ProviderIcon provider="macos" className="w-4 h-4" />}
-                  Connect macOS Contacts (1-Click)
+                  Connect Local macOS Contacts (1-Click)
                 </button>
               )}
             </div>
@@ -257,6 +416,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
               {activeAccounts.map((acc) => {
                 const p = asProvider(acc.type);
                 const busy = busyId === acc.id;
+                const isCardSyncing = syncingTarget === 'all' || syncingTarget === p || syncingTarget === acc.id;
                 const hasErr =
                   acc.status === 'error'
                   || Boolean(acc.last_error)
@@ -273,6 +433,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                         ? (showReconnect ? 'Connection requires re-authentication.' : 'Last sync encountered an error.')
                         : null);
                 const contactCount = countForProvider(p);
+                const macICloudCount = p === 'macos' ? getICloudViaMacCount(acc) : null;
                 return (
                   <div
                     key={acc.id}
@@ -303,7 +464,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                             )}
                             {(p === 'google' || p === 'm365') && mirroredMacProviders.has(p) && (
                               <span
-                                title="This account is also mirrored in macOS Contacts. Contacts are deduplicated automatically; keep this direct connection active for two-way group sync, or pause it to pull via macOS only."
+                                title="This account is also mirrored in Local macOS Contacts. Contacts are deduplicated automatically; keep this direct connection active for two-way group sync, or pause it to pull via macOS only."
                                 className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 border border-slate-200/80 dark:border-slate-700/80"
                               >
                                 <Info className="w-3 h-3 text-slate-400 dark:text-slate-500" />
@@ -313,19 +474,36 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                           </div>
                           <div className="text-xs text-slate-600 dark:text-slate-300 mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 tabular-nums">
                             <span className="font-medium text-slate-800 dark:text-slate-100">{contactCount} contacts</span>
+                            {macICloudCount !== null && (
+                              <>
+                                <span className="text-slate-300 dark:text-slate-600">·</span>
+                                <span
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-sky-50 dark:bg-sky-500/15 border border-sky-200/80 dark:border-sky-500/30 font-semibold text-sky-700 dark:text-sky-300"
+                                  title="Live iCloud container count reported by Local macOS Contacts"
+                                >
+                                  <ProviderIcon provider="icloud" className="w-3.5 h-3.5 shrink-0" />
+                                  iCloud (via macOS): {macICloudCount}
+                                </span>
+                              </>
+                            )}
                             <span className="text-slate-300 dark:text-slate-600">·</span>
                             <span>Pulled {acc.stats?.pulled ?? 0} · Pushed {acc.stats?.pushed ?? 0}</span>
                           </div>
+                          {APPLE_TRADEOFF_COPY[p] && (
+                            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">
+                              {APPLE_TRADEOFF_COPY[p]}
+                            </p>
+                          )}
 
                           {p === 'macos' && (() => {
                             const activeContainers = (acc.bridged_containers ?? []).filter(isNonEmptyBridgedContainer);
                             return (
                               <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800/80">
                                 <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
-                                  Pulling locally from macOS Contacts containers:
+                                  Pulling locally from Apple Contacts containers:
                                 </div>
                                 {activeContainers.length > 0 ? (
-                                  <BridgedContainerPills containers={activeContainers} />
+                                  <BridgedContainerPills containers={activeContainers} accounts={accounts} showMirrorStatus />
                                 ) : (
                                   <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
                                     On My Mac &amp; enabled macOS Internet Accounts (iCloud, Exchange, Google).
@@ -365,10 +543,11 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                         <button
                           type="button"
                           onClick={() => handleSyncSingle(acc)}
-                          disabled={busy}
+                          disabled={busy || isAnySyncing}
                           className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
                         >
-                          {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />} Sync Now
+                          <RefreshCw className={`w-3.5 h-3.5 ${isCardSyncing ? 'animate-spin' : ''}`} />
+                          {isCardSyncing ? 'Syncing...' : 'Sync Now'}
                         </button>
                         <button
                           type="button"
@@ -415,6 +594,8 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
               {pausedAccounts.map((acc) => {
                 const p = asProvider(acc.type);
                 const busy = busyId === acc.id;
+                const handledViaMacOS = onMac && Boolean(activeMacAccount) && p === 'icloud';
+                const handledViaDirectICloud = onMac && Boolean(activeICloudAccount) && p === 'macos';
                 return (
                   <div
                     key={acc.id}
@@ -428,23 +609,51 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                         <div className="min-w-0">
                           <div className="flex items-center gap-2 flex-wrap">
                             <span className="text-sm font-semibold text-slate-700 dark:text-slate-200">{PROVIDERS[p].title}</span>
-                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-amber-100/80 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-200/80 dark:border-amber-500/30">
-                              <Pause className="w-3 h-3" /> Paused · Not Pulling
-                            </span>
+                            {handledViaMacOS ? (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-sky-50 dark:bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-200/80 dark:border-sky-500/30">
+                                <CheckCircle2 className="w-3 h-3" /> Handled via Local macOS Contacts
+                              </span>
+                            ) : handledViaDirectICloud ? (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-300/80 dark:border-slate-700">
+                                <Pause className="w-3 h-3" /> Paused · Direct CardDAV Active
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-amber-100/80 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-200/80 dark:border-amber-500/30">
+                                <Pause className="w-3 h-3" /> Paused · Not Pulling
+                              </span>
+                            )}
                           </div>
                           <div className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                            {countForProvider(p)} contacts cached · Resume to sync again
+                            {handledViaMacOS
+                              ? `Syncing through Local macOS Contacts${icloudViaMacCount !== null ? ` · iCloud (via macOS): ${icloudViaMacCount} contacts` : ''}`
+                              : handledViaDirectICloud
+                                ? 'Paused while Apple iCloud CardDAV is active · Switch back anytime'
+                                : `${countForProvider(p)} contacts cached · Resume to sync again`}
                           </div>
+                          {APPLE_TRADEOFF_COPY[p] && (
+                            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
+                              {APPLE_TRADEOFF_COPY[p]}
+                            </p>
+                          )}
                         </div>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
                         <button
                           type="button"
-                          onClick={() => updateAccount(acc, { enabled: true }, 'Source resumed')}
+                          onClick={() => handleResumeAccount(acc)}
                           disabled={busy}
                           className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45"
                         >
-                          <Play className="w-3.5 h-3.5" /> Resume
+                          {handledViaMacOS || handledViaDirectICloud ? (
+                            <ArrowRight className="w-3.5 h-3.5" />
+                          ) : (
+                            <Play className="w-3.5 h-3.5" />
+                          )}
+                          {handledViaMacOS
+                            ? 'Switch to Direct CardDAV'
+                            : handledViaDirectICloud
+                              ? 'Switch to Local macOS Contacts'
+                              : 'Resume'}
                         </button>
                         <button
                           type="button"
@@ -479,6 +688,8 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                 const isMac = pid === 'macos';
                 const isOAuth = pid === 'google' || pid === 'm365';
                 const oauthLabel = pid === 'google' ? 'Sign in with Google' : 'Sign in with Microsoft';
+                const handledViaMacOS = onMac && Boolean(activeMacAccount) && pid === 'icloud';
+                const handledViaDirectICloud = onMac && Boolean(activeICloudAccount) && pid === 'macos';
 
                 return (
                   <div
@@ -497,27 +708,36 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                           </div>
                           <div className="min-w-0">
                             <div className="text-xs font-bold text-slate-700 dark:text-slate-300 truncate">
-                              {PROVIDERS[pid].shortLabel}
+                              {PROVIDERS[pid].title}
                             </div>
-                            <span className="inline-flex items-center gap-1 mt-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-300/60 dark:border-slate-700/80">
-                              <CircleSlash className="w-2.5 h-2.5" />
-                              Disconnected
-                            </span>
+                            {handledViaMacOS ? (
+                              <span className="inline-flex items-center gap-1 mt-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-sky-50 dark:bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-200/80 dark:border-sky-500/30">
+                                <CheckCircle2 className="w-2.5 h-2.5" />
+                                Handled via Local macOS Contacts
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 mt-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-300/60 dark:border-slate-700/80">
+                                <CircleSlash className="w-2.5 h-2.5" />
+                                Disconnected
+                              </span>
+                            )}
                           </div>
                         </div>
-                        {isMac && onMac && (
-                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-500/30 shrink-0">
-                            <Sparkles className="w-2.5 h-2.5" /> Recommended
+                        {isMac && onMac && !handledViaDirectICloud && (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-300/70 dark:border-slate-700 shrink-0">
+                            Optional Fallback
                           </span>
                         )}
                       </div>
 
                       <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                        {isMac
-                          ? 'Zero passwords. Pulls On My Mac, iCloud, Exchange & Google configured in macOS Contacts.'
-                          : isOAuth
-                            ? 'Not connected. Connect directly via browser OAuth 2.0.'
-                            : 'Not connected. Connect directly via Apple ID & App-Specific Password.'}
+                        {handledViaMacOS && icloudViaMacCount !== null
+                          ? `Syncing ${icloudViaMacCount} iCloud contacts through Local macOS Contacts. Switch to Direct CardDAV to sync directly with an app-specific password.`
+                          : APPLE_TRADEOFF_COPY[pid]
+                            ? APPLE_TRADEOFF_COPY[pid]
+                            : isOAuth
+                              ? 'Not connected. Connect directly via browser OAuth 2.0.'
+                              : 'Not connected.'}
                       </p>
                     </div>
 
@@ -525,12 +745,12 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                       {isMac ? (
                         <button
                           type="button"
-                          onClick={handleQuickConnectMacOS}
+                          onClick={handleConnectMacOSWithGuard}
                           disabled={busyId === 'macos-quick'}
                           className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex-1 disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           {busyId === 'macos-quick' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                          Connect macOS
+                          {handledViaDirectICloud ? 'Switch to Local macOS Contacts' : 'Connect Local macOS Contacts'}
                         </button>
                       ) : isOAuth ? (
                         <>
@@ -555,10 +775,10 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                         <>
                           <button
                             type="button"
-                            onClick={() => onOpenAddSource('icloud')}
+                            onClick={handleConnectICloudWithGuard}
                             className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-slate-900/70 text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800 flex-1 disabled:opacity-45 disabled:cursor-not-allowed"
                           >
-                            Connect iCloud
+                            {handledViaMacOS ? 'Switch to Direct CardDAV' : 'Connect iCloud'}
                           </button>
                           <a
                             href="https://account.apple.com"
@@ -603,7 +823,29 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center justify-end">
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      downloadCsvTemplate();
+                      onNotify(`Downloaded ${CSV_TEMPLATE_FILENAME}`);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Download Template
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCopilotModalOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 dark:hover:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 transition-colors"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    Extract from Email (Copilot)
+                  </button>
+                </div>
+
                 <label className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer shadow-sm transition-colors">
                   <Upload className="w-3.5 h-3.5" />
                   Import .vcf / .csv
@@ -664,6 +906,73 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
           </div>
         )}
       </div>
+
+      <CopilotPromptModal
+        open={copilotModalOpen}
+        onClose={() => setCopilotModalOpen(false)}
+        onNotify={onNotify}
+      />
+
+      {switchConfirm && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 dark:bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="apple-switch-modal-title"
+            className="bg-white dark:bg-[#111827] rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-700/80 w-full max-w-md overflow-hidden"
+          >
+            <div className="p-5 space-y-3">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/30 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                  <AlertCircle className="w-5 h-5" />
+                </div>
+                <div className="space-y-1 min-w-0">
+                  <h3 id="apple-switch-modal-title" className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    {switchConfirm.targetProvider === 'icloud' ? 'Switch to Direct CardDAV?' : 'Switch to Local macOS Contacts?'}
+                  </h3>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Enabling{' '}
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">
+                      {APPLE_SOURCE_LABEL[switchConfirm.targetProvider]}
+                    </span>{' '}
+                    will automatically pause{' '}
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">
+                      {APPLE_SOURCE_LABEL[asProvider(switchConfirm.activeOther.type) as 'macos' | 'icloud']}
+                    </span>{' '}
+                    to prevent duplicate iCloud contacts. Continue?
+                  </p>
+                </div>
+              </div>
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 px-3.5 py-2.5 text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                {APPLE_TRADEOFF_COPY[switchConfirm.targetProvider]}
+              </div>
+            </div>
+            <div className="px-5 py-3.5 bg-slate-50/80 dark:bg-slate-900/50 border-t border-slate-200/80 dark:border-slate-800 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={switchingProvider}
+                onClick={() => setSwitchConfirm(null)}
+                className="px-3.5 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={switchingProvider}
+                onClick={handleConfirmAppleSwitch}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 shadow-sm"
+              >
+                {switchingProvider && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {switchingProvider
+                  ? 'Switching...'
+                  : switchConfirm.targetProvider === 'icloud'
+                    ? 'Switch to Direct CardDAV'
+                    : 'Switch to Local macOS Contacts'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

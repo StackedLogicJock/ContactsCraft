@@ -1,18 +1,23 @@
 import datetime
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 import httpx
 import msal
+from PIL import Image, ImageOps
 
 from bridge.avatars import (
+    compute_avatar_hash,
     get_contact_avatar_metrics,
     get_image_dimensions,
+    normalize_original_avatar_bytes,
     read_contact_original_avatar,
     save_contact_avatar_with_meta,
 )
@@ -22,6 +27,8 @@ from bridge.models import (
     AddressEntry,
     CanonicalContact,
     ContactGroup,
+    DeletedContactTombstone,
+    DeletedGroupTombstone,
     EmailEntry,
     PhoneEntry,
     ProviderLink,
@@ -32,6 +39,90 @@ M365_OAUTH_SCOPES = ["Contacts.ReadWrite"]
 BRIDGE_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = BRIDGE_DIR.parent
 DEFAULT_M365_CACHE_PATH = BRIDGE_DIR / ".state" / "m365_token_cache.json"
+PHOTOS_CACHE_DIR = BRIDGE_DIR / ".state" / "photos"
+GRAPH_PHOTO_MAX_DIMENSION = 512
+GRAPH_PHOTO_JPEG_QUALITY = 85
+
+try:
+    _RESAMPLE_LANCZOS = Image.Resampling.LANCZOS
+except AttributeError:
+    _RESAMPLE_LANCZOS = Image.LANCZOS  # type: ignore[attr-defined]
+
+
+def _m365_cache_photo_bytes(cache_key: str, raw_bytes: bytes, direct_name: Optional[str] = None) -> Optional[str]:
+    """Persist photo bytes under bridge/.state/photos/ atomically."""
+    if not raw_bytes:
+        return None
+    try:
+        PHOTOS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        if direct_name:
+            safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", direct_name).strip("._")
+            target = (
+                PHOTOS_CACHE_DIR / f"{safe_name}.jpg"
+                if safe_name
+                else PHOTOS_CACHE_DIR / f"{hashlib.sha256(cache_key.encode('utf-8')).hexdigest()}.jpg"
+            )
+        else:
+            target = PHOTOS_CACHE_DIR / f"{hashlib.sha256(cache_key.encode('utf-8')).hexdigest()}.jpg"
+        tmp_path = target.with_suffix(".jpg.tmp")
+        tmp_path.write_bytes(raw_bytes)
+        os.replace(str(tmp_path), str(target))
+        return str(target)
+    except OSError:
+        return None
+
+
+def _m365_read_cached_photo_bytes(contact: CanonicalContact) -> Optional[bytes]:
+    """Read local cached photo bytes from avatars store or bridge/.state/photos/."""
+    raw = read_contact_original_avatar(contact.id)
+    if raw:
+        return raw
+    for key in (contact.avatar_hash, str(contact.id)):
+        if not key:
+            continue
+        for candidate in (
+            PHOTOS_CACHE_DIR / f"{key}.jpg",
+            PHOTOS_CACHE_DIR / f"{hashlib.sha256(str(key).encode('utf-8')).hexdigest()}.jpg",
+        ):
+            if candidate.is_file():
+                try:
+                    data = candidate.read_bytes()
+                    if data:
+                        return data
+                except OSError:
+                    continue
+    return None
+
+
+def prepare_graph_photo_jpeg(
+    raw_bytes: bytes,
+    max_dimension: int = GRAPH_PHOTO_MAX_DIMENSION,
+    quality: int = GRAPH_PHOTO_JPEG_QUALITY,
+) -> Optional[bytes]:
+    """Convert and resize/compress photo bytes to <=512x512 RGB JPEG for Microsoft Graph `/photo/$value`."""
+    if not raw_bytes:
+        return None
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img = ImageOps.exif_transpose(img)
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                background = Image.new("RGB", rgba.size, (255, 255, 255))
+                background.paste(rgba, mask=rgba.split()[3])
+                rgb = background
+            elif img.mode != "RGB":
+                rgb = img.convert("RGB")
+            else:
+                rgb = img.copy()
+
+        if rgb.width > max_dimension or rgb.height > max_dimension:
+            rgb.thumbnail((max_dimension, max_dimension), _RESAMPLE_LANCZOS)
+
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+        return buf.getvalue()
+    except Exception:
+        return None
 GRAPH_READONLY_FIELDS = frozenset(
     {
         "id",
@@ -672,16 +763,565 @@ def build_contact_groups_from_m365_categories(
             member = contact_by_id.get(mid)
             if member is not None and grp_id not in member.groups:
                 member.groups.append(grp_id)
+        merged_remote_ids = dict(existing.remote_ids or {}) if existing is not None else {}
+        merged_remote_ids["m365"] = name
         groups.append(
             ContactGroup(
                 id=grp_id,
                 name=name,
+                origin=existing.origin if existing is not None else "sync",
                 provider="m365",
                 remote_id=name,
+                remote_ids=merged_remote_ids,
                 members=member_ids,
             )
         )
     return groups
+
+
+async def sync_m365_groups(
+    access_token: str,
+    groups: List[ContactGroup],
+    contacts: List[CanonicalContact],
+    deleted_groups: Optional[List[DeletedGroupTombstone]] = None,
+) -> Dict[str, Any]:
+    """Sync unified groups to Outlook `categories` and remove deleted/pruned names from contacts & masterCategories."""
+    summary: Dict[str, Any] = {
+        "created": 0,
+        "updated": 0,
+        "deleted": 0,
+        "added_members": 0,
+        "removed_members": 0,
+        "cleared_tombstone_ids": [],
+        "errors": [],
+    }
+    if not access_token:
+        return summary
+
+    deleted_names: Set[str] = set()
+    relevant_tombstones: List[DeletedGroupTombstone] = []
+    for tombstone in deleted_groups or []:
+        t_prov = (tombstone.provider or "all").strip().lower()
+        if t_prov not in ("all", "m365", "local", "") and "m365" not in (tombstone.remote_ids or {}):
+            continue
+        relevant_tombstones.append(tombstone)
+        raw_name = str((tombstone.remote_ids or {}).get("m365") or tombstone.name or "").strip()
+        if raw_name:
+            deleted_names.add(raw_name.lower())
+        if (tombstone.name or "").strip():
+            deleted_names.add(tombstone.name.strip().lower())
+
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Content-Type": "application/json",
+    }
+    auth_only = {"Authorization": f"Bearer {access_token}"}
+
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        # 1. Remove deleted/pruned group names from /me/outlook/masterCategories (best-effort if scope permits).
+        if deleted_names:
+            try:
+                mc_resp = await client.get(
+                    f"{GRAPH_API_BASE}/me/outlook/masterCategories",
+                    headers=auth_only,
+                )
+                if mc_resp.status_code == 200:
+                    mc_items = mc_resp.json().get("value") or []
+                    for item in mc_items:
+                        if not isinstance(item, dict):
+                            continue
+                        cat_id = str(item.get("id") or "").strip()
+                        display = str(item.get("displayName") or "").strip()
+                        if cat_id and display.lower() in deleted_names:
+                            del_resp = await client.delete(
+                                f"{GRAPH_API_BASE}/me/outlook/masterCategories/{cat_id}",
+                                headers=auth_only,
+                            )
+                            if del_resp.status_code in (200, 204, 404):
+                                summary["deleted"] += 1
+                            else:
+                                summary["errors"].append(
+                                    format_graph_api_error(
+                                        del_resp,
+                                        action=f"Delete masterCategory '{display}'",
+                                    )
+                                )
+            except Exception as exc:
+                log_event(
+                    "WARN",
+                    "m365",
+                    "group",
+                    f"Skipping /me/outlook/masterCategories cleanup: {exc}",
+                )
+
+        # 2. Fetch current remote categories per contact so we only PATCH contacts that changed.
+        remote_categories_by_id: Dict[str, List[str]] = {}
+        fetched_remote_map = False
+        try:
+            next_url: Optional[str] = f"{GRAPH_API_BASE}/me/contacts?$select=id,categories&$top=500"
+            while next_url:
+                resp = await client.get(next_url, headers=auth_only)
+                if resp.status_code != 200:
+                    break
+                fetched_remote_map = True
+                data = resp.json()
+                for item in data.get("value") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    rid = str(item.get("id") or "").strip()
+                    if rid:
+                        remote_categories_by_id[rid] = extract_graph_categories(item)
+                next_url = data.get("@odata.nextLink")
+        except Exception:
+            fetched_remote_map = False
+
+        # 3. Record m365 remote_ids on active unified groups.
+        for grp in groups or []:
+            if grp.provider in ("m365", "all", "local", "", None) and (grp.name or "").strip():
+                if grp.remote_ids is None:
+                    grp.remote_ids = {}
+                grp.remote_ids["m365"] = grp.name.strip()
+                if grp.provider == "m365" and not grp.remote_id:
+                    grp.remote_id = grp.name.strip()
+
+        # 4. PATCH each M365-linked contact whose categories differ from desired unified groups.
+        all_patch_ok = True
+        for contact in contacts or []:
+            link = (contact.links or {}).get("m365")
+            remote_id = (
+                str(link.remote_id).strip()
+                if link and link.remote_id
+                else str((contact.source_accounts or {}).get("m365") or "").strip()
+            )
+            if not remote_id:
+                continue
+            desired = canonical_groups_to_graph_categories(
+                contact,
+                groups=groups,
+                excluded_names=deleted_names,
+            )
+            if fetched_remote_map and remote_id in remote_categories_by_id:
+                current = remote_categories_by_id[remote_id]
+                current_lower = {c.lower() for c in current}
+                desired_lower = {c.lower() for c in desired}
+                if current_lower == desired_lower:
+                    continue
+                added = len(desired_lower - current_lower)
+                removed = len(current_lower - desired_lower)
+            else:
+                if not desired and not deleted_names:
+                    continue
+                added = len(desired)
+                removed = 0
+
+            patch_resp = await client.patch(
+                f"{GRAPH_API_BASE}/me/contacts/{remote_id}",
+                headers=headers,
+                json={"categories": desired},
+            )
+            if patch_resp.status_code in (409, 412):
+                get_resp = await client.get(
+                    f"{GRAPH_API_BASE}/me/contacts/{remote_id}",
+                    headers=auth_only,
+                )
+                if get_resp.status_code == 200:
+                    fresh_data = get_resp.json()
+                    fresh_etag = fresh_data.get("@odata.etag") or fresh_data.get("changeKey")
+                    retry_headers = dict(headers)
+                    if fresh_etag:
+                        retry_headers["If-Match"] = str(fresh_etag)
+                        if link is not None:
+                            link.etag = str(fresh_etag)
+                    patch_resp = await client.patch(
+                        f"{GRAPH_API_BASE}/me/contacts/{remote_id}",
+                        headers=retry_headers,
+                        json={"categories": desired},
+                    )
+                elif get_resp.status_code == 404:
+                    patch_resp = get_resp
+            if 200 <= patch_resp.status_code < 300:
+                summary["updated"] += 1
+                summary["added_members"] += added
+                summary["removed_members"] += removed
+            elif patch_resp.status_code != 404:
+                all_patch_ok = False
+                summary["errors"].append(
+                    format_graph_api_error(
+                        patch_resp,
+                        action="Microsoft Graph category sync",
+                        contact_name=f"{contact.first_name} {contact.last_name}".strip(),
+                    )
+                )
+
+    if all_patch_ok:
+        for tombstone in relevant_tombstones:
+            summary["cleared_tombstone_ids"].append(tombstone.group_id)
+
+    return summary
+
+
+def _norm_m365_name(
+    first: Optional[str],
+    last: Optional[str],
+    display: Optional[str] = None,
+) -> str:
+    combined = " ".join(part.strip() for part in (first or "", last or "") if part and part.strip())
+    if not combined:
+        combined = str(display or "").strip()
+    return re.sub(r"\s+", " ", combined).strip().lower()
+
+
+def _norm_m365_email(email: Optional[str]) -> str:
+    return str(email or "").strip().lower()
+
+
+def _norm_m365_phone(phone: Optional[str]) -> str:
+    digits = re.sub(r"\D+", "", str(phone or ""))
+    if len(digits) < 7:
+        return ""
+    return digits[-10:] if len(digits) > 10 else digits
+
+
+def _extract_graph_contact_signals(raw: Dict[str, Any]) -> Tuple[str, Set[str], Set[str]]:
+    name = _norm_m365_name(raw.get("givenName"), raw.get("surname"), raw.get("displayName"))
+    emails: Set[str] = set()
+    for entry in raw.get("emailAddresses") or []:
+        if isinstance(entry, dict):
+            ne = _norm_m365_email(entry.get("address"))
+            if ne:
+                emails.add(ne)
+    phones: Set[str] = set()
+    for p in (
+        [raw.get("mobilePhone")]
+        + list(raw.get("businessPhones") or [])
+        + list(raw.get("homePhones") or [])
+    ):
+        np = _norm_m365_phone(p)
+        if np:
+            phones.add(np)
+    return name, emails, phones
+
+
+def _extract_canonical_signals(contact: CanonicalContact) -> Tuple[str, Set[str], Set[str]]:
+    name = _norm_m365_name(contact.first_name, contact.last_name)
+    emails = {_norm_m365_email(getattr(e, "email", None)) for e in (contact.emails or [])}
+    emails.discard("")
+    phones = {_norm_m365_phone(getattr(p, "number", None)) for p in (contact.phones or [])}
+    phones.discard("")
+    return name, emails, phones
+
+
+def _graph_field_score(raw: Dict[str, Any]) -> int:
+    score = 0
+    for key in (
+        "givenName",
+        "surname",
+        "displayName",
+        "nickName",
+        "companyName",
+        "jobTitle",
+        "personalNotes",
+        "mobilePhone",
+    ):
+        if str(raw.get(key) or "").strip():
+            score += 1
+    score += sum(
+        1
+        for e in (raw.get("emailAddresses") or [])
+        if isinstance(e, dict) and str(e.get("address") or "").strip()
+    )
+    score += sum(1 for p in (raw.get("businessPhones") or []) if str(p or "").strip())
+    score += sum(1 for p in (raw.get("homePhones") or []) if str(p or "").strip())
+    score += sum(1 for c in (raw.get("categories") or []) if str(c or "").strip())
+    for addr_key in ("businessAddress", "homeAddress"):
+        adr = raw.get(addr_key)
+        if isinstance(adr, dict) and any(str(v or "").strip() for v in adr.values()):
+            score += 1
+    return score
+
+
+async def fetch_all_graph_contacts(
+    access_token: str,
+    client: Optional[httpx.AsyncClient] = None,
+    refresh_token_fn: Optional[Callable[[], Awaitable[str]]] = None,
+) -> List[Dict[str, Any]]:
+    """Paginate `GET /v1.0/me/contacts` across all `@odata.nextLink` pages."""
+    token = access_token
+    headers = {"Authorization": f"Bearer {token}"}
+    next_url: Optional[str] = f"{GRAPH_API_BASE}/me/contacts?$top=500"
+    items: List[Dict[str, Any]] = []
+
+    async def _run(active_client: httpx.AsyncClient) -> List[Dict[str, Any]]:
+        nonlocal token, headers, next_url
+        while next_url:
+            resp = await active_client.get(next_url, headers=headers)
+            if resp.status_code == 401 and refresh_token_fn is not None:
+                token = await refresh_token_fn()
+                headers = {"Authorization": f"Bearer {token}"}
+                resp = await active_client.get(next_url, headers=headers)
+            if resp.status_code >= 300:
+                raise RuntimeError(
+                    format_graph_api_error(resp, action="Microsoft Graph contacts list")
+                )
+            payload = resp.json() or {}
+            for item in payload.get("value") or []:
+                if isinstance(item, dict):
+                    items.append(item)
+            next_url = payload.get("@odata.nextLink")
+        return items
+
+    if client is not None:
+        return await _run(client)
+    async with httpx.AsyncClient(timeout=20.0) as local_client:
+        return await _run(local_client)
+
+
+async def consolidate_m365_duplicate_contacts(
+    raw_contacts: List[Dict[str, Any]],
+    access_token: str,
+    client: httpx.AsyncClient,
+    existing_contacts: Optional[List[CanonicalContact]] = None,
+    existing_by_remote_id: Optional[Dict[str, CanonicalContact]] = None,
+    sync_mode: str = "two_way",
+    refresh_token_fn: Optional[Callable[[], Awaitable[str]]] = None,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """In two_way mode, keep one primary Graph contact per canonical/identity match and DELETE duplicates."""
+    norm_mode = str(sync_mode or "two_way").strip().lower()
+    if norm_mode != "two_way" or len(raw_contacts) < 2:
+        return raw_contacts, []
+
+    canonical_pool: Dict[str, CanonicalContact] = {}
+    for c in existing_contacts or []:
+        canonical_pool[str(c.id)] = c
+    for c in (existing_by_remote_id or {}).values():
+        canonical_pool.setdefault(str(c.id), c)
+
+    by_remote_id: Dict[str, CanonicalContact] = dict(existing_by_remote_id or {})
+    linked_ids_by_cid: Dict[str, Set[str]] = {}
+    by_email: Dict[str, Set[str]] = {}
+    by_phone: Dict[str, Set[str]] = {}
+    by_name: Dict[str, Set[str]] = {}
+    canonical_signals: Dict[str, Tuple[str, Set[str], Set[str]]] = {}
+
+    for cid, c in canonical_pool.items():
+        lnk = (c.links or {}).get("m365")
+        rid = str((lnk.remote_id if lnk else "") or (c.source_accounts or {}).get("m365") or "").strip()
+        if rid:
+            by_remote_id.setdefault(rid, c)
+            linked_ids_by_cid.setdefault(cid, set()).add(rid)
+        cname, cemails, cphones = _extract_canonical_signals(c)
+        canonical_signals[cid] = (cname, cemails, cphones)
+        for em in cemails:
+            by_email.setdefault(em, set()).add(cid)
+        for ph in cphones:
+            by_phone.setdefault(ph, set()).add(cid)
+        if cname:
+            by_name.setdefault(cname, set()).add(cid)
+
+    n = len(raw_contacts)
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    cid_first_idx: Dict[str, int] = {}
+    name_email_first: Dict[Tuple[str, str], int] = {}
+    name_phone_first: Dict[Tuple[str, str], int] = {}
+    resolved_cids: List[Optional[str]] = [None] * n
+
+    for idx, raw in enumerate(raw_contacts):
+        rid = str(raw.get("id") or "").strip()
+        if not rid:
+            continue
+        gname, gemails, gphones = _extract_graph_contact_signals(raw)
+        matched_cid: Optional[str] = None
+        if rid in by_remote_id:
+            matched_cid = str(by_remote_id[rid].id)
+        if matched_cid is None:
+            for em in gemails:
+                cids = by_email.get(em)
+                if cids and len(cids) == 1:
+                    matched_cid = next(iter(cids))
+                    break
+        if matched_cid is None:
+            for ph in gphones:
+                cids = by_phone.get(ph)
+                if cids and len(cids) == 1:
+                    cand_cid = next(iter(cids))
+                    cname, _, _ = canonical_signals.get(cand_cid, ("", set(), set()))
+                    if not gname or not cname or gname == cname:
+                        matched_cid = cand_cid
+                        break
+        if matched_cid is None and gname:
+            cids = by_name.get(gname)
+            if cids and len(cids) == 1:
+                cand_cid = next(iter(cids))
+                _, cemails, cphones = canonical_signals.get(cand_cid, ("", set(), set()))
+                email_conflict = bool(gemails and cemails and not (gemails & cemails))
+                phone_conflict = bool(gphones and cphones and not (gphones & cphones))
+                if not email_conflict and not phone_conflict:
+                    matched_cid = cand_cid
+
+        resolved_cids[idx] = matched_cid
+        if matched_cid is not None:
+            if matched_cid in cid_first_idx:
+                _union(cid_first_idx[matched_cid], idx)
+            else:
+                cid_first_idx[matched_cid] = idx
+        if gname:
+            for em in gemails:
+                key = (gname, em)
+                if key in name_email_first:
+                    _union(name_email_first[key], idx)
+                else:
+                    name_email_first[key] = idx
+            for ph in gphones:
+                key = (gname, ph)
+                if key in name_phone_first:
+                    _union(name_phone_first[key], idx)
+                else:
+                    name_phone_first[key] = idx
+
+    groups_map: Dict[int, List[int]] = {}
+    for idx in range(n):
+        if str(raw_contacts[idx].get("id") or "").strip():
+            groups_map.setdefault(_find(idx), []).append(idx)
+
+    token = access_token
+    auth_headers = {"Authorization": f"Bearer {token}"}
+    deleted_ids: List[str] = []
+    deleted_set: Set[str] = set()
+
+    for indices in groups_map.values():
+        if len(indices) < 2:
+            continue
+        preferred_rids: Set[str] = set()
+        for i in indices:
+            cid = resolved_cids[i]
+            if cid:
+                preferred_rids.update(linked_ids_by_cid.get(cid, set()))
+        for rid_k in by_remote_id:
+            if any(str(raw_contacts[i].get("id") or "").strip() == rid_k for i in indices):
+                preferred_rids.add(rid_k)
+
+        scored: List[Tuple[Tuple[int, int, int, int], int]] = []
+        for i in indices:
+            raw = raw_contacts[i]
+            rid = str(raw.get("id") or "").strip()
+            is_linked = 1 if rid in preferred_rids else 0
+            has_photo = 0
+            try:
+                p_resp = await client.get(
+                    f"{GRAPH_API_BASE}/me/contacts/{rid}/photo/$value",
+                    headers=auth_headers,
+                )
+                if p_resp.status_code == 401 and refresh_token_fn is not None:
+                    token = await refresh_token_fn()
+                    auth_headers = {"Authorization": f"Bearer {token}"}
+                    p_resp = await client.get(
+                        f"{GRAPH_API_BASE}/me/contacts/{rid}/photo/$value",
+                        headers=auth_headers,
+                    )
+                if p_resp.status_code == 200 and p_resp.content:
+                    has_photo = 1
+            except Exception:
+                has_photo = 0
+            scored.append(((is_linked, has_photo, _graph_field_score(raw), -i), i))
+
+        scored.sort(reverse=True)
+        keeper_idx = scored[0][1]
+        keeper_rid = str(raw_contacts[keeper_idx].get("id") or "").strip()
+        for _, dup_idx in scored[1:]:
+            dup_raw = raw_contacts[dup_idx]
+            dup_rid = str(dup_raw.get("id") or "").strip()
+            if not dup_rid or dup_rid == keeper_rid or dup_rid in deleted_set:
+                continue
+            del_url = f"{GRAPH_API_BASE}/me/contacts/{dup_rid}"
+            del_resp = await client.delete(del_url, headers=auth_headers)
+            if del_resp.status_code == 401 and refresh_token_fn is not None:
+                token = await refresh_token_fn()
+                auth_headers = {"Authorization": f"Bearer {token}"}
+                del_resp = await client.delete(del_url, headers=auth_headers)
+            if del_resp.status_code in (200, 204, 404):
+                deleted_set.add(dup_rid)
+                deleted_ids.append(dup_rid)
+            else:
+                log_event(
+                    "WARN",
+                    "m365",
+                    "dedupe",
+                    format_graph_api_error(del_resp, action="Microsoft Graph duplicate delete"),
+                    details={"duplicate_remote_id": dup_rid, "keeper_remote_id": keeper_rid},
+                )
+
+    if deleted_ids:
+        log_event(
+            "INFO",
+            "m365",
+            "dedupe",
+            f"Consolidated {len(deleted_ids)} duplicate Microsoft 365 contact(s)",
+            details={"deleted_count": len(deleted_ids), "deleted_remote_ids": deleted_ids[:50]},
+            category="sync",
+        )
+
+    filtered = [
+        raw
+        for raw in raw_contacts
+        if str(raw.get("id") or "").strip() not in deleted_set
+    ]
+    return filtered, deleted_ids
+
+
+def find_matching_graph_contact_ids(
+    tombstone: DeletedContactTombstone,
+    graph_contacts: List[Dict[str, Any]],
+) -> List[str]:
+    """Return all Microsoft Graph contact IDs matching a DeletedContactTombstone."""
+    matched_ids: List[str] = []
+    seen: Set[str] = set()
+    m365_link = (tombstone.links or {}).get("m365")
+    stored_rid = str(
+        (tombstone.provider_ids or {}).get("m365")
+        or (m365_link.remote_id if m365_link is not None else "")
+        or ""
+    ).strip()
+    t_emails = {_norm_m365_email(e) for e in (tombstone.emails or [])}
+    t_emails.discard("")
+    t_phones = {_norm_m365_phone(p) for p in (tombstone.phones or [])}
+    t_phones.discard("")
+    t_name = _norm_m365_name(tombstone.first_name, tombstone.last_name, tombstone.display_name)
+
+    for raw in graph_contacts or []:
+        if not isinstance(raw, dict):
+            continue
+        rid = str(raw.get("id") or "").strip()
+        if not rid or rid in seen:
+            continue
+        if stored_rid and rid == stored_rid:
+            seen.add(rid)
+            matched_ids.append(rid)
+            continue
+        gname, gemails, gphones = _extract_graph_contact_signals(raw)
+        email_hit = bool(t_emails and (t_emails & gemails))
+        phone_hit = bool(t_phones and (t_phones & gphones))
+        name_hit = False
+        if t_name and gname and t_name == gname:
+            email_conflict = bool(t_emails and gemails and not email_hit)
+            phone_conflict = bool(t_phones and gphones and not phone_hit)
+            if not email_conflict and not phone_conflict:
+                name_hit = True
+        if email_hit or phone_hit or name_hit:
+            seen.add(rid)
+            matched_ids.append(rid)
+    return matched_ids
 
 
 class M365GraphClient:
@@ -786,7 +1426,7 @@ class M365GraphClient:
         remote_id: str,
         client: Optional[httpx.AsyncClient] = None,
     ) -> Optional[bytes]:
-        """Fetch `/me/contacts/{id}/photo/$value` from Microsoft Graph, handling 404 gracefully."""
+        """Fetch `/me/contacts/{id}/photo/$value` from Microsoft Graph, ignoring 404 and caching under bridge/.state/photos/."""
         if not remote_id:
             return None
         headers = {"Authorization": f"Bearer {access_token}"}
@@ -800,7 +1440,13 @@ class M365GraphClient:
             if resp.status_code == 404:
                 return None
             if resp.status_code == 200 and resp.content:
-                return resp.content
+                w, h = get_image_dimensions(resp.content)
+                if w > 0 and h > 0:
+                    orig_bytes, _, _ = normalize_original_avatar_bytes(resp.content)
+                    photo_hash = compute_avatar_hash(orig_bytes)
+                    _m365_cache_photo_bytes(remote_id, orig_bytes)
+                    _m365_cache_photo_bytes(photo_hash, orig_bytes, direct_name=photo_hash)
+                    return orig_bytes
         except Exception:
             return None
         return None
@@ -814,7 +1460,7 @@ class M365GraphClient:
         force: bool = False,
         client: Optional[httpx.AsyncClient] = None,
     ) -> bool:
-        """PUT JPEG bytes to `/me/contacts/{id}/photo/$value` when avatar_hash changes."""
+        """PUT <=512x512 JPEG bytes to `/me/contacts/{id}/photo/$value` when avatar_hash changes."""
         if not remote_id:
             return False
         link = contact.links.get("m365")
@@ -824,20 +1470,21 @@ class M365GraphClient:
             if link and link.last_synced_avatar_hash == contact.avatar_hash:
                 return False
 
-        raw = photo_bytes if photo_bytes is not None else read_contact_original_avatar(contact.id)
+        raw = photo_bytes if photo_bytes is not None else _m365_read_cached_photo_bytes(contact)
         if not raw:
             return False
 
+        upload_jpeg = prepare_graph_photo_jpeg(raw) or raw
         headers = {
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "image/jpeg",
         }
         url = f"{GRAPH_API_BASE}/me/contacts/{remote_id}/photo/$value"
         if client is not None:
-            resp = await client.put(url, headers=headers, content=raw)
+            resp = await client.put(url, headers=headers, content=upload_jpeg)
         else:
             async with httpx.AsyncClient(timeout=20.0) as local_client:
-                resp = await local_client.put(url, headers=headers, content=raw)
+                resp = await local_client.put(url, headers=headers, content=upload_jpeg)
         if 200 <= resp.status_code < 300:
             if link is not None and contact.avatar_hash:
                 link.last_synced_avatar_hash = contact.avatar_hash
@@ -851,17 +1498,38 @@ class M365GraphClient:
         existing_by_remote_id: Optional[Dict[str, CanonicalContact]] = None,
         existing_groups: Optional[List[ContactGroup]] = None,
         preserve_local_tags: Optional[Set[str]] = None,
+        sync_mode: str = "two_way",
+        existing_contacts: Optional[List[CanonicalContact]] = None,
     ) -> Dict[str, Any]:
-        """Pull contacts via Graph delta and map `categories: List[str]` into unified `groups`."""
-        delta = await self.get_contacts_delta(access_token=access_token, sync_token=sync_token)
+        """Pull contacts via paginated `GET /v1.0/me/contacts` (with duplicate consolidation in two_way) or delta."""
         existing_map = existing_by_remote_id or {}
+        norm_mode = str(sync_mode or "two_way").strip().lower()
+        use_full_list = norm_mode == "two_way" or not sync_token
 
         contacts: List[CanonicalContact] = []
         deleted_ids: List[str] = []
         categories_by_contact: Dict[uuid.UUID, List[str]] = {}
+        next_delta_link: Optional[str] = sync_token
 
         async with httpx.AsyncClient(timeout=15.0) as photo_client:
-            for raw in delta.get("value") or []:
+            if use_full_list:
+                raw_items = await fetch_all_graph_contacts(
+                    access_token=access_token,
+                    client=photo_client,
+                )
+                raw_items, _ = await consolidate_m365_duplicate_contacts(
+                    raw_contacts=raw_items,
+                    access_token=access_token,
+                    client=photo_client,
+                    existing_contacts=existing_contacts,
+                    existing_by_remote_id=existing_map,
+                    sync_mode=norm_mode,
+                )
+            else:
+                delta = await self.get_contacts_delta(access_token=access_token, sync_token=sync_token)
+                raw_items = list(delta.get("value") or [])
+                next_delta_link = delta.get("@odata.deltaLink") or next_delta_link
+            for raw in raw_items:
                 remote_id = str(raw.get("id") or "").strip()
                 if "@removed" in raw:
                     if remote_id:
@@ -883,18 +1551,35 @@ class M365GraphClient:
                     if photo_bytes:
                         try:
                             if not (contact.avatar_source == "manual" and contact.avatar_hash):
+                                inc_hash = compute_avatar_hash(photo_bytes)
                                 inc_w, inc_h = get_image_dimensions(photo_bytes)
                                 local_w, local_h, local_size = get_contact_avatar_metrics(contact.id)
                                 local_w = local_w or (contact.avatar_width or 0)
                                 local_h = local_h or (contact.avatar_height or 0)
                                 has_local = bool(contact.avatar_hash or local_w * local_h > 0 or local_size > 0)
-                                if not has_local or (inc_w * inc_h) > (local_w * local_h):
+                                m365_link = contact.links.get("m365")
+                                remote_changed = bool(
+                                    m365_link
+                                    and m365_link.last_synced_avatar_hash
+                                    and inc_hash != m365_link.last_synced_avatar_hash
+                                )
+                                if (
+                                    not has_local
+                                    or remote_changed
+                                    or (inc_w * inc_h) > (local_w * local_h)
+                                ):
                                     saved = save_contact_avatar_with_meta(contact.id, photo_bytes)
                                     contact.avatar_url = saved["avatar_url"]
                                     contact.avatar_hash = saved["avatar_hash"]
                                     contact.avatar_width = saved["width"]
                                     contact.avatar_height = saved["height"]
                                     contact.avatar_source = "m365"
+                                    if saved.get("avatar_hash"):
+                                        _m365_cache_photo_bytes(
+                                            saved["avatar_hash"],
+                                            photo_bytes,
+                                            direct_name=saved["avatar_hash"],
+                                        )
                                     if "m365" in contact.links:
                                         contact.links["m365"].last_synced_avatar_hash = saved["avatar_hash"]
                         except Exception:
@@ -910,7 +1595,7 @@ class M365GraphClient:
             "contacts": contacts,
             "deleted_ids": deleted_ids,
             "groups": groups,
-            "next_sync_token": delta.get("@odata.deltaLink"),
+            "next_sync_token": next_delta_link,
         }
 
     async def upsert_contact(
@@ -938,9 +1623,12 @@ class M365GraphClient:
 
         async with httpx.AsyncClient(timeout=20.0) as client:
             if target_id:
+                patch_headers = dict(headers)
+                if existing_link is not None and existing_link.etag:
+                    patch_headers["If-Match"] = str(existing_link.etag)
                 resp = await client.patch(
                     f"{GRAPH_API_BASE}/me/contacts/{target_id}",
-                    headers=headers,
+                    headers=patch_headers,
                     json=payload,
                 )
                 if resp.status_code in (409, 412):
@@ -954,12 +1642,11 @@ class M365GraphClient:
                         retry_headers = dict(headers)
                         if get_resp.status_code == 200:
                             fresh_data = get_resp.json()
-                            fresh_etag = fresh_data.get("@odata.etag")
+                            fresh_etag = fresh_data.get("@odata.etag") or fresh_data.get("changeKey")
                             if fresh_etag:
                                 retry_headers["If-Match"] = str(fresh_etag)
-                            refreshed_etag = fresh_etag or fresh_data.get("changeKey")
-                            if refreshed_etag and existing_link is not None:
-                                existing_link.etag = str(refreshed_etag)
+                                if existing_link is not None:
+                                    existing_link.etag = str(fresh_etag)
                         resp = await client.patch(
                             f"{GRAPH_API_BASE}/me/contacts/{target_id}",
                             headers=retry_headers,
@@ -1058,3 +1745,71 @@ class M365GraphClient:
                 json={"categories": normalized_categories},
             )
             return 200 <= resp.status_code < 300
+
+    async def sync_groups(
+        self,
+        groups: List[ContactGroup],
+        contacts: List[CanonicalContact],
+        deleted_groups: Optional[List[DeletedGroupTombstone]] = None,
+        access_token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Push unified group names to Outlook `categories` and purge deleted/pruned names."""
+        token = access_token or await self.get_access_token()
+        return await sync_m365_groups(
+            access_token=token,
+            groups=groups,
+            contacts=contacts,
+            deleted_groups=deleted_groups,
+        )
+
+    async def delete_contact(
+        self,
+        remote_id: str,
+        access_token: Optional[str] = None,
+        client: Optional[httpx.AsyncClient] = None,
+        tombstone: Optional[DeletedContactTombstone] = None,
+        graph_contacts: Optional[List[Dict[str, Any]]] = None,
+    ) -> bool:
+        """Delete a Microsoft 365 contact via Graph API, treating 404 as already deleted."""
+        target_ids: List[str] = []
+        seen: Set[str] = set()
+        clean_rid = str(remote_id or "").strip()
+        if clean_rid:
+            seen.add(clean_rid)
+            target_ids.append(clean_rid)
+        if tombstone is not None:
+            if graph_contacts is None:
+                token_for_list = access_token or await self.get_access_token()
+                graph_contacts = await fetch_all_graph_contacts(token_for_list, client=client)
+            for matched_id in find_matching_graph_contact_ids(tombstone, graph_contacts):
+                if matched_id not in seen:
+                    seen.add(matched_id)
+                    target_ids.append(matched_id)
+        if not target_ids:
+            return True
+        token = access_token or await self.get_access_token()
+        headers = {"Authorization": f"Bearer {token}"}
+        all_ok = True
+        for target_id in target_ids:
+            url = f"{GRAPH_API_BASE}/me/contacts/{target_id}"
+            if client is not None:
+                resp = await client.delete(url, headers=headers)
+            else:
+                async with httpx.AsyncClient(timeout=15.0) as local_client:
+                    resp = await local_client.delete(url, headers=headers)
+            if resp.status_code in (200, 204, 404):
+                continue
+            all_ok = False
+            err_msg = format_graph_api_error(resp, action="Microsoft Graph delete")
+            log_event(
+                "ERROR",
+                "m365",
+                "delete",
+                err_msg,
+                details={
+                    "remote_id": target_id,
+                    "status_code": resp.status_code,
+                    "response_body": (resp.text or "")[:500],
+                },
+            )
+        return all_ok

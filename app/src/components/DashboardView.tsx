@@ -3,7 +3,7 @@ import {
   Activity, ArrowRight, Building2, CheckCircle2, Cloud, GitMerge,
   MailWarning, PauseCircle, PhoneOff, Plus, RefreshCw, Sparkles, Upload,
 } from 'lucide-react';
-import { AccountConfig, ActivityEvent, BridgeMode, CanonicalContact, ProviderId } from '../types';
+import { AccountConfig, ActivityEvent, BridgeMode, CanonicalContact, ProviderId, SyncingTarget } from '../types';
 import { PROVIDERS } from './AccountSetupHelpers';
 import { PROVIDER_BADGE_STYLES } from './InspectorHelpers';
 import { BridgedContainerPills, getProviderExclusivityMessage, ProviderIcon } from './ProviderIcon';
@@ -17,6 +17,7 @@ interface DashboardViewProps {
   duplicateCount: number;
   activity: ActivityEvent[];
   syncing: boolean;
+  syncingTarget?: SyncingTarget;
   onSyncAll: () => void;
   onOpenSyncSources: () => void;
   onOpenAddSource: () => void;
@@ -50,10 +51,12 @@ const cardCls = 'rounded-xl border border-slate-200/80 dark:border-slate-800 bg-
 const kickerCls = 'text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400';
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
-  mode, contacts, accounts, duplicateCount, activity, syncing,
+  mode, contacts, accounts, duplicateCount, activity, syncing, syncingTarget = null,
   onSyncAll, onOpenSyncSources, onOpenAddSource, onOpenBridgeSettings,
   onImportFile, onOpenQuickParse, onOpenDuplicates, onSelectHygieneFilter, onAddContact,
 }) => {
+  const isAnySyncing = syncing || syncingTarget !== null;
+  const isSyncingAll = syncingTarget === 'all' || (syncing && syncingTarget === null);
   const activeProviders = accounts.filter((a) => a.enabled);
   const linkedCount = contacts.filter(
     (c) => Object.keys(c.links ?? {}).length > 0 || Object.keys(c.source_accounts ?? {}).length > 0,
@@ -168,11 +171,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <button
                 type="button"
                 onClick={onSyncAll}
-                disabled={syncing}
+                disabled={isAnySyncing}
                 className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg text-xs font-medium bg-[#2563EB] text-white hover:bg-blue-700 active:bg-blue-800 disabled:opacity-60 transition-colors"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-                <span>{syncing ? 'Syncing...' : 'Sync All Now'}</span>
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncingAll ? 'animate-spin' : ''}`} />
+                <span>{isSyncingAll ? 'Syncing...' : 'Sync All Now'}</span>
               </button>
             ) : (
               <button
@@ -272,8 +275,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </p>
                 <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-1 mb-3.5 max-w-[260px]">
                   {mode === 'live'
-                    ? 'Connect macOS Contacts, iCloud, Google, or Microsoft 365 to unify your address book.'
-                    : 'Start the ContactsCraft Bridge to sync macOS Contacts, iCloud, Google, or Microsoft 365.'}
+                    ? 'Connect Local macOS Contacts, iCloud, Google, or Microsoft 365 to unify your address book.'
+                    : 'Start the ContactsCraft Bridge to sync Local macOS Contacts, iCloud, Google, or Microsoft 365.'}
                 </p>
                 <button
                   type="button"
@@ -290,7 +293,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   const providerKey = acct.type.toLowerCase() as ProviderId;
                   const badge = PROVIDER_BADGE_STYLES[providerKey];
                   const stats = acct.stats;
-                  const isActive = acct.enabled && acct.status !== 'paused';
+                  const isActive = acct.enabled && acct.status !== 'paused' && !acct.paused;
                   const hasErr =
                     isActive
                     && (acct.status === 'error'
@@ -321,7 +324,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         </div>
                         <div className="min-w-0">
                           <div className={`text-xs font-semibold truncate ${isActive ? 'text-slate-900 dark:text-slate-50' : 'text-slate-600 dark:text-slate-300'}`}>
-                            {acct.name}
+                            {providerKey === 'macos' ? PROVIDERS.macos.title : acct.name}
                           </div>
                           <div className="text-[11px] text-slate-600 dark:text-slate-300 truncate mt-0.5 tabular-nums">
                             {DIRECTION_LABELS[acct.sync_direction]}
@@ -366,7 +369,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           </div>
                           {blockMsg && (
                             <div className="text-[10px] text-slate-500 dark:text-slate-500 truncate">
-                              Synced via macOS Contacts
+                              Synced via Local macOS Contacts
                             </div>
                           )}
                         </div>

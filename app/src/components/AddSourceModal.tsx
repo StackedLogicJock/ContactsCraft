@@ -10,6 +10,7 @@ import { BridgedContainerPills, getProviderExclusivityMessage, ProviderIcon } fr
 
 interface AddSourceModalProps {
   open: boolean;
+  isMacOS?: boolean;
   existingAccounts: AccountConfig[];
   initialProvider?: ProviderId | null;
   onClose: () => void;
@@ -20,11 +21,16 @@ const PROVIDER_CARDS: {
   id: ProviderId; name: string; subtitle: string; badge: string;
   accent: string; featured?: boolean;
 }[] = [
-  { id: 'macos', name: 'Connect macOS Contacts (iCloud / Exchange / Google)', subtitle: 'Zero-credential native sync for iCloud, Google, Exchange, On My Mac & CNGroup lists.', badge: 'Recommended · 1-Click', accent: 'bg-white dark:bg-slate-900 border-blue-200 dark:border-blue-500/40', featured: true },
-  { id: 'google', name: 'Google Contacts', subtitle: 'Sign in with Google via standard OAuth 2.0 loopback (http://127.0.0.1).', badge: 'Browser OAuth', accent: 'bg-emerald-50 dark:bg-emerald-500/15 border-emerald-200 dark:border-emerald-500/30' },
-  { id: 'm365', name: 'Microsoft 365 / Exchange', subtitle: 'Sign in with Microsoft via MSAL interactive browser OAuth 2.0.', badge: 'Browser OAuth', accent: 'bg-indigo-50 dark:bg-indigo-500/15 border-indigo-200 dark:border-indigo-500/30' },
-  { id: 'icloud', name: 'Apple iCloud CardDAV', subtitle: 'Streamlined Apple ID + App-Specific Password with automatic CardDAV discovery.', badge: 'Auto CardDAV', accent: 'bg-sky-50 dark:bg-sky-500/15 border-sky-200 dark:border-sky-500/30' },
+  { id: 'google', name: 'Google Contacts', subtitle: 'Recommended: sign in with Google via standard OAuth 2.0 for full two-way sync, photos, and labels.', badge: 'Recommended · OAuth', accent: 'bg-emerald-50 dark:bg-emerald-500/15 border-emerald-200 dark:border-emerald-500/30', featured: true },
+  { id: 'm365', name: 'Microsoft 365 / Exchange', subtitle: 'Recommended: sign in with Microsoft via MSAL OAuth 2.0 for full two-way sync, photos, and categories.', badge: 'Recommended · OAuth', accent: 'bg-indigo-50 dark:bg-indigo-500/15 border-indigo-200 dark:border-indigo-500/30' },
+  { id: 'icloud', name: 'Apple iCloud CardDAV', subtitle: 'Recommended for iCloud: direct cloud sync via app-specific password for full two-way sync and groups.', badge: 'Recommended · CardDAV', accent: 'bg-sky-50 dark:bg-sky-500/15 border-sky-200 dark:border-sky-500/30' },
+  { id: 'macos', name: 'Local macOS Contacts', subtitle: 'Optional macOS fallback for zero-setup iCloud / "On My Mac" cards or pulling from IT-restricted Exchange/Google accounts where OAuth is blocked.', badge: 'Optional Fallback · 1-Click', accent: 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700' },
 ];
+
+const APPLE_PROVIDER_LABELS: Record<'macos' | 'icloud', string> = {
+  macos: 'Local macOS Contacts',
+  icloud: 'Apple iCloud CardDAV',
+};
 
 const SYNC_MODES: { value: SyncDirection; label: string; hint: string }[] = [
   { value: 'two_way', label: 'Two-Way', hint: 'Mirror edits in both directions' },
@@ -33,9 +39,9 @@ const SYNC_MODES: { value: SyncDirection; label: string; hint: string }[] = [
 ];
 
 export const AddSourceModal: React.FC<AddSourceModalProps> = ({
-  open, existingAccounts, initialProvider = null, onClose, onConnected,
+  open, isMacOS, existingAccounts, initialProvider = null, onClose, onConnected,
 }) => {
-  const onMac = isMacOSPlatform();
+  const onMac = isMacOS ?? isMacOSPlatform();
   const [step, setStep] = useState<1 | 2>(1);
   const [provider, setProvider] = useState<ProviderId>(onMac ? 'macos' : 'google');
   const [syncDirection, setSyncDirection] = useState<SyncDirection>('two_way');
@@ -47,6 +53,17 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
   const [oauthLoading, setOauthLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<{ ok: boolean; message: string } | null>(null);
+  const [appleSwitchConfirm, setAppleSwitchConfirm] = useState<{
+    targetProvider: 'macos' | 'icloud';
+    activeOther: AccountConfig;
+    viaQuickConnect: boolean;
+  } | null>(null);
+
+  const getActiveOppositeApple = (pid: ProviderId): AccountConfig | null => {
+    if (pid !== 'macos' && pid !== 'icloud') return null;
+    const other: ProviderId = pid === 'macos' ? 'icloud' : 'macos';
+    return existingAccounts.find((a) => a.type === other && a.enabled && a.status !== 'paused' && !a.paused) ?? null;
+  };
 
   const loadProviderDraft = (pid: ProviderId) => {
     const existing = existingAccounts.find((a) => a.type === pid);
@@ -62,10 +79,12 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
     setCreds(next);
     setShowOAuthConfig(false);
     setStatus(null);
+    setAppleSwitchConfirm(null);
   };
 
   useEffect(() => {
     if (!open) return;
+    setAppleSwitchConfirm(null);
     if (initialProvider) { loadProviderDraft(initialProvider); setStep(2); }
     else { setStep(1); setStatus(null); }
   }, [open, initialProvider]);
@@ -78,19 +97,35 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
   const exclusivityMsg = getProviderExclusivityMessage(provider, existingAccounts);
   const macAccount = existingAccounts.find((a) => a.type === 'macos');
 
+  const connectMacOSQuick = async (pauseOther?: AccountConfig) => {
+    setSaving(true); setStatus(null);
+    try {
+      if (pauseOther) {
+        await connectAccount(pauseOther.type as ProviderId, {
+          ...pauseOther, enabled: false, paused: true, last_error: null,
+        });
+      }
+      await connectAccount('macos', { name: 'Local macOS Contacts', enabled: true, paused: false, sync_direction: 'two_way', credentials: {} });
+      setAppleSwitchConfirm(null);
+      onConnected(); onClose();
+      return;
+    } catch (err) {
+      setAppleSwitchConfirm(null);
+      loadProviderDraft('macos'); setStep(2);
+      setStatus({ ok: false, message: err instanceof Error ? err.message : 'Unable to connect Local macOS Contacts.' });
+    } finally { setSaving(false); }
+  };
+
   const handleChooseProvider = async (pid: ProviderId) => {
     const blockMsg = getProviderExclusivityMessage(pid, existingAccounts);
     if (blockMsg) return;
     if (pid === 'macos') {
-      setSaving(true); setStatus(null);
-      try {
-        await connectAccount('macos', { name: 'macOS Contacts', enabled: true, sync_direction: 'two_way', credentials: {} });
-        onConnected(); onClose();
+      const activeOther = getActiveOppositeApple('macos');
+      if (activeOther) {
+        setAppleSwitchConfirm({ targetProvider: 'macos', activeOther, viaQuickConnect: true });
         return;
-      } catch (err) {
-        loadProviderDraft('macos'); setStep(2);
-        setStatus({ ok: false, message: err instanceof Error ? err.message : 'Unable to connect macOS Contacts.' });
-      } finally { setSaving(false); }
+      }
+      await connectMacOSQuick();
       return;
     }
     loadProviderDraft(pid); setStep(2);
@@ -127,11 +162,14 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
     } finally { setTesting(false); }
   };
 
-  const handleConnect = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (exclusivityMsg) { setStatus({ ok: false, message: exclusivityMsg }); return; }
+  const submitConnect = async (pauseOther?: AccountConfig) => {
     setSaving(true); setStatus(null);
     try {
+      if (pauseOther) {
+        await connectAccount(pauseOther.type as ProviderId, {
+          ...pauseOther, enabled: false, paused: true, last_error: null,
+        });
+      }
       const extra = provider === 'google' ? { sync_labels: syncLabels, include_other_contacts: includeOther } : {};
       const credentials = provider === 'macos'
         ? {}
@@ -139,12 +177,36 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
           ? { apple_id: creds.apple_id ?? '', app_password: creds.app_password ?? '' }
           : creds;
       await connectAccount(provider, {
-        name: meta.title, enabled: true, sync_direction: syncDirection, credentials, ...extra,
+        name: meta.title, enabled: true, paused: false, sync_direction: syncDirection, credentials, ...extra,
       });
+      setAppleSwitchConfirm(null);
       onConnected(); onClose();
     } catch (err) {
+      setAppleSwitchConfirm(null);
       setStatus({ ok: false, message: err instanceof Error ? err.message : 'Failed to connect source.' });
     } finally { setSaving(false); }
+  };
+
+  const handleConnect = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (exclusivityMsg) { setStatus({ ok: false, message: exclusivityMsg }); return; }
+    if (provider === 'macos' || provider === 'icloud') {
+      const activeOther = getActiveOppositeApple(provider);
+      if (activeOther) {
+        setAppleSwitchConfirm({ targetProvider: provider, activeOther, viaQuickConnect: false });
+        return;
+      }
+    }
+    await submitConnect();
+  };
+
+  const handleConfirmSwitch = async () => {
+    if (!appleSwitchConfirm) return;
+    if (appleSwitchConfirm.viaQuickConnect) {
+      await connectMacOSQuick(appleSwitchConfirm.activeOther);
+    } else {
+      await submitConnect(appleSwitchConfirm.activeOther);
+    }
   };
 
   return (
@@ -165,7 +227,11 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
             <div>
               <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">{step === 1 ? 'Connect a Sync Source' : `Connect ${meta.title}`}</h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                {step === 1 ? 'Choose macOS 1-click sync or a cloud provider' : isICloud ? 'Apple ID + App-Specific Password with automatic CardDAV discovery' : 'Browser OAuth 2.0 loopback sign-in or expand OAuth App Config'}
+                {step === 1
+                  ? (onMac ? 'Choose Local macOS Contacts 1-click sync or a cloud provider' : 'Choose a cloud provider')
+                  : isICloud
+                    ? 'Apple ID + App-Specific Password with automatic CardDAV discovery'
+                    : 'Browser OAuth 2.0 loopback sign-in or expand OAuth App Config'}
               </p>
             </div>
           </div>
@@ -176,8 +242,8 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
 
         {step === 1 ? (
           <div className="p-6 space-y-3 overflow-y-auto">
-            {PROVIDER_CARDS.map(({ id, name, subtitle, badge, accent, featured }) => {
-              const linked = existingAccounts.some((a) => a.type === id && a.enabled);
+            {PROVIDER_CARDS.filter((c) => onMac || c.id !== 'macos').map(({ id, name, subtitle, badge, accent, featured }) => {
+              const linked = existingAccounts.some((a) => a.type === id && a.enabled && a.status !== 'paused' && !a.paused);
               const blockMsg = getProviderExclusivityMessage(id, existingAccounts);
               const disabled = saving || Boolean(blockMsg);
               const isDisconnected = !linked;
@@ -339,6 +405,60 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
           </form>
         )}
       </div>
+
+      {appleSwitchConfirm && (
+        <div className="fixed inset-0 z-[60] bg-slate-900/55 dark:bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="add-source-apple-switch-title"
+            className="bg-white dark:bg-[#111827] rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-700/80 w-full max-w-md overflow-hidden"
+          >
+            <div className="p-5 space-y-3">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/30 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                  <AlertCircle className="w-5 h-5" />
+                </div>
+                <div className="space-y-1 min-w-0">
+                  <h3 id="add-source-apple-switch-title" className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    Switch Active Apple Sync Source?
+                  </h3>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Enabling{' '}
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">
+                      {APPLE_PROVIDER_LABELS[appleSwitchConfirm.targetProvider]}
+                    </span>{' '}
+                    will automatically pause{' '}
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">
+                      {APPLE_PROVIDER_LABELS[appleSwitchConfirm.activeOther.type as 'macos' | 'icloud']}
+                    </span>{' '}
+                    to prevent duplicate iCloud contacts. Continue?
+                  </p>
+                </div>
+              </div>
+            </div>
+            <div className="px-5 py-3.5 bg-slate-50/80 dark:bg-slate-900/50 border-t border-slate-200/80 dark:border-slate-800 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => setAppleSwitchConfirm(null)}
+                className="px-3.5 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={handleConfirmSwitch}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 shadow-sm"
+              >
+                {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {saving ? 'Switching...' : 'Pause & Continue'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

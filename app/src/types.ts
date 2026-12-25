@@ -3,9 +3,12 @@ export interface AddressEntry {
   street?: string | null;
   city?: string | null;
   state?: string | null;
+  region?: string | null;
   zip?: string | null;
+  postal_code?: string | null;
   country?: string | null;
   formatted?: string | null;
+  raw?: string | null;
 }
 
 export interface PhoneEntry {
@@ -43,7 +46,8 @@ export interface UpdateGroupRequest {
 }
 
 export type SmartFilterField =
-  | 'provider' | 'group' | 'phone' | 'email' | 'company' | 'notes' | 'name' | 'title' | 'pinned';
+  | 'provider' | 'group' | 'phone' | 'email' | 'company' | 'notes' | 'name' | 'title' | 'pinned'
+  | 'city' | 'region' | 'country' | 'address' | 'birthday' | 'updated';
 
 export type SmartFilterOperator =
   | 'is' | 'is_not' | 'contains' | 'not_contains' | 'is_empty' | 'is_not_empty';
@@ -67,6 +71,7 @@ export interface ProviderLink {
   etag?: string | null;
   last_synced_hash?: string | null;
   last_synced_avatar_hash?: string | null;
+  last_pushed_at?: number | null;
   raw_vcard?: string | null;
 }
 
@@ -81,13 +86,19 @@ export interface CanonicalContact {
   phones: PhoneEntry[];
   addresses: AddressEntry[];
   groups: string[];
+  group_ids?: string[];
   tags?: string[];
+  birthday?: string | null;
   notes?: string | null;
   raw_vcard?: string | null;
   etag?: string | null;
   last_modified?: number | null;
+  updated_at?: string | number | null;
+  last_pushed_at?: number | null;
+  is_unsynced?: boolean;
   source_accounts: Record<string, string>;
   pinned?: boolean;
+  photo_url?: string | null;
   avatar_url?: string | null;
   avatar_hash?: string | null;
   links?: Record<string, ProviderLink>;
@@ -140,6 +151,7 @@ export interface AccountConfig {
   type: string;
   credentials: Record<string, unknown>;
   enabled: boolean;
+  paused?: boolean;
   sync_direction: SyncDirection;
   auto_sync_minutes?: number;
   last_error?: string | null;
@@ -188,8 +200,48 @@ export interface BackupPreview extends BackupEntry { sample_names: string[]; }
 export interface RestoreBackupRequest { provider: BackupProvider; filename: string; mode: RestoreMode; }
 export interface RestoreBackupResponse { status: string; provider?: BackupProvider; filename: string; mode?: RestoreMode; restored_count: number; safety_backup?: BackupEntry | null; sync_directions_updated?: string[]; }
 export interface BackupSettings { retention_count: number; auto_backup_before_sync: boolean; backup_dir: string; }
-export interface HealthResponse { status: string; }
-export interface SyncResponse { status: string; }
+export interface HealthResponse { status: string; pending_changes?: number; platform?: string; }
+export type SyncingTarget = null | 'all' | string;
+export interface SyncAccountReport {
+  pulled?: number;
+  pushed?: number;
+  conflicts?: number;
+  deleted?: number;
+  error?: string | null;
+}
+export interface SyncResponse {
+  status: string;
+  pending_changes?: number;
+  last_synced?: string | null;
+  active_accounts?: number;
+  totals?: {
+    pulled?: number;
+    pushed?: number;
+    conflicts?: number;
+    deleted?: number;
+    groups_pruned?: number;
+  };
+  accounts?: Record<string, SyncAccountReport>;
+}
+export interface SyncStatusSummary {
+  status: string;
+  pending_changes: number;
+  unsynced_contacts?: number;
+  pending_deleted_contacts?: number;
+  pending_deleted_groups?: number;
+  active_push_providers?: string[];
+  last_synced?: string | null;
+}
+export interface PendingChangeItem {
+  contact_id: string;
+  name: string;
+  provider: string;
+  reason: string;
+}
+export interface PendingChangesResponse {
+  total: number;
+  items: PendingChangeItem[];
+}
 export interface ActivityEvent { id: string; timestamp: string; action: string; detail: string; count?: number; }
 export type SyncLogLevel = 'INFO' | 'WARN' | 'ERROR';
 export type AuditCategory = 'sync' | 'merge' | 'details' | 'backup';

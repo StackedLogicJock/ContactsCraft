@@ -114,40 +114,78 @@ export function getProviderExclusivityMessage(
   _accounts: AccountConfig[],
 ): string | null {
   // Direct cloud connections (Google, Microsoft 365, iCloud) are always allowed
-  // alongside macOS Contacts because containers are deduplicated automatically.
+  // alongside Local macOS Contacts because containers are deduplicated automatically.
   return null;
 }
 
-export const BridgedContainerPills: React.FC<{ containers?: BridgedContainer[]; compact?: boolean }> = ({
+const getMirroredDirectProvider = (container: BridgedContainer): 'google' | 'm365' | null => {
+  const hint = (container.provider_hint || '').toLowerCase();
+  if (hint === 'google') return 'google';
+  if (hint === 'm365' || hint === 'exchange' || hint === 'microsoft' || container.type === 'exchange') {
+    return 'm365';
+  }
+  return null;
+};
+
+export const BridgedContainerPills: React.FC<{
+  containers?: BridgedContainer[];
+  compact?: boolean;
+  accounts?: AccountConfig[];
+  showMirrorStatus?: boolean;
+}> = ({
   containers,
   compact = false,
+  accounts = [],
+  showMirrorStatus = false,
 }) => {
   const visible = (containers ?? []).filter(isNonEmptyBridgedContainer);
   if (visible.length === 0) return null;
+  const activeDirect = new Set(
+    accounts
+      .filter((a) => a.enabled && a.status !== 'paused' && !a.paused && (a.type === 'google' || a.type === 'm365'))
+      .map((a) => a.type),
+  );
   return (
     <div className={`flex flex-wrap items-center ${compact ? 'gap-1 mt-1' : 'gap-1.5 mt-2'}`}>
       {visible.map((c) => {
         const hint = (c.provider_hint || (c.type === 'local' ? 'local' : 'macos')).toLowerCase();
         const label = formatBridgedLabel(c);
+        const mirroredProvider = showMirrorStatus ? getMirroredDirectProvider(c) : null;
+        const directActive = mirroredProvider ? activeDirect.has(mirroredProvider) : false;
+        const mirrorStatusText = mirroredProvider
+          ? directActive
+            ? `Skipped · Synced via direct ${mirroredProvider === 'google' ? 'Google' : 'Microsoft 365'} connector`
+            : 'Pull-only via macOS · Connect direct cloud source for two-way edits, photos & labels'
+          : null;
         const pillCls =
-          hint === 'icloud'
-            ? 'bg-sky-50 dark:bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-500/30'
-            : hint === 'm365'
-              ? 'bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-500/30'
-              : hint === 'google'
-                ? 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-500/30'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700';
+          mirroredProvider && directActive
+            ? 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+            : mirroredProvider && !directActive
+              ? 'bg-amber-50/80 dark:bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-200/80 dark:border-amber-500/30'
+              : hint === 'icloud'
+                ? 'bg-sky-50 dark:bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-500/30'
+                : hint === 'm365'
+                  ? 'bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-500/30'
+                  : hint === 'google'
+                    ? 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-500/30'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700';
         return (
           <span
             key={c.identifier}
-            title={`${c.raw_name || c.name} · ${c.type} · ${c.contact_count} contact(s)`}
-            className={`inline-flex items-center rounded-full font-medium border ${
-              compact ? 'gap-1 px-1.5 py-0.5 text-[10px]' : 'gap-1.5 px-2 py-0.5 text-[11px]'
+            title={`${c.raw_name || c.name} · ${c.type} · ${c.contact_count} contact(s)${mirrorStatusText ? ` — ${mirrorStatusText}` : ''}`}
+            className={`inline-flex flex-wrap items-center rounded-full font-medium border ${
+              compact ? 'gap-1 px-1.5 py-0.5 text-[10px]' : 'gap-1.5 px-2.5 py-0.5 text-[11px]'
             } ${pillCls}`}
           >
             <ProviderIcon provider={hint} className={compact ? 'w-2.5 h-2.5 shrink-0' : 'w-3 h-3 shrink-0'} />
             <span>{label}</span>
             <span className="opacity-70 tabular-nums">({c.contact_count})</span>
+            {mirrorStatusText && (
+              <>
+                <span className="opacity-50" aria-hidden="true">·</span>
+                <span className="font-semibold">{mirrorStatusText}</span>
+              </>
+            )}
           </span>
         );
       })}

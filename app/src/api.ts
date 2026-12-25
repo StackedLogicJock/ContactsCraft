@@ -3,7 +3,7 @@ import {
   BackupReason, BackupSettings, BridgeMode, CanonicalContact, ContactGroup, CreateGroupRequest,
   DuplicateCluster, EtagConflictError, HealthResponse, IgnoreDuplicateResponse,
   ImportContactsResponse, OAuthStartResponse, OAuthStatusResponse, ParsedContactPatch, ParseRawResponse, ProviderId,
-  RestoreBackupRequest, RestoreBackupResponse, SmartFilter, SyncLogEntry, SyncResponse, UpdateGroupRequest,
+  PendingChangesResponse, RestoreBackupRequest, RestoreBackupResponse, SmartFilter, SyncLogEntry, SyncResponse, SyncStatusSummary, UpdateGroupRequest,
 } from './types';
 import { localStore, parseSignatureLocally } from './localStore';
 
@@ -294,8 +294,22 @@ export const ignoreDuplicate = (contactIds: string[]): Promise<IgnoreDuplicateRe
     method: 'POST', body: JSON.stringify({ contact_ids: contactIds }),
   }), () => localStore.ignoreDuplicate(contactIds));
 
-export const triggerSync = (): Promise<SyncResponse> =>
-  withFallback(() => apiFetch<SyncResponse>('/sync', { method: 'POST' }), localStore.triggerSync);
+export const getSyncStatus = (): Promise<SyncStatusSummary> =>
+  withFallback(
+    () => apiFetch<SyncStatusSummary>('/sync/status'),
+    () => ({ status: 'idle', pending_changes: 0, unsynced_contacts: 0, pending_deleted_contacts: 0, pending_deleted_groups: 0 }),
+  );
+
+export const getPendingChanges = (): Promise<PendingChangesResponse> =>
+  withFallback(
+    () => apiFetch<PendingChangesResponse>('/sync/pending'),
+    () => ({ total: 0, items: [] }),
+  );
+
+export const triggerSync = (provider?: string): Promise<SyncResponse> => {
+  const qs = provider ? `?provider=${encodeURIComponent(provider)}` : '';
+  return withFallback(() => apiFetch<SyncResponse>(`/sync${qs}`, { method: 'POST' }), localStore.triggerSync);
+};
 
 export const getAccounts = (): Promise<AccountConfig[]> =>
   withFallback(() => apiFetch<AccountConfig[]>('/accounts'), localStore.getAccounts);

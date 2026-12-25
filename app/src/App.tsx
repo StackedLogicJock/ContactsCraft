@@ -1,13 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { X } from 'lucide-react';
+import { AlertCircle, AlertTriangle, CheckCircle2, X } from 'lucide-react';
 import {
   bulkTagContacts, checkHealth, createContact, deleteContact, deleteGroup, deleteSmartFilter,
   getAccounts, getActivity, getBackups, getBridgeMode, getContacts, getDuplicates, getGroups, getSmartFilters,
-  importContactsFile, oauthConnectAccount, restoreBackup, triggerSync, updateContact, uploadContactAvatar,
+  getSyncStatus, importContactsFile, oauthConnectAccount, restoreBackup, triggerSync, updateContact, uploadContactAvatar,
 } from './api';
 import {
   AccountConfig, ActivityEvent, BackupEntry, BridgeMode, CanonicalContact, ContactGroup,
-  DuplicateCluster, EtagConflictError, ProviderId, SmartFilter, SmartFilterRule, ViewPreferences,
+  DuplicateCluster, EtagConflictError, ProviderId, SmartFilter, SmartFilterRule, SyncingTarget, SyncResponse, ViewPreferences,
 } from './types';
 import {
   buildRulesFromActiveView, computeCustomFilterCounts, computeGroupMemberCounts,
@@ -17,6 +17,12 @@ import {
   buildRulesFromColumnFilters, ColumnFilters, createEmptyColumnFilters,
   EMPTY_SOURCES_FILTER, sidebarSourceFromColumnFilter, sourcesFilterFromSidebar,
 } from './columnFilterUtils';
+import {
+  ColumnId, DEFAULT_VISIBLE_COLUMNS, loadVisibleColumns, saveVisibleColumns, toggleVisibleColumn,
+} from './tableColumns';
+import {
+  ColumnWidths, hasCustomColumnWidths, loadColumnWidths, saveColumnWidths,
+} from './tableColumnWidths';
 import { exportContactsCsv, exportContactsVcf } from './exportUtils';
 import { useTheme } from './useTheme';
 import { useResizableListWidth, useWorkspaceShortcuts } from './useWorkspaceKeyboard';
@@ -25,6 +31,7 @@ import { Sidebar, WorkspaceView } from './components/Sidebar';
 import { ContactsTable } from './components/ContactsTable';
 import { DashboardView, SmartFilterId } from './components/DashboardView';
 import { SyncSourcesView } from './components/SyncSourcesView';
+import { isMacOSPlatform } from './components/AccountSetupHelpers';
 import { BackupsView } from './components/BackupsView';
 import { AddSourceModal } from './components/AddSourceModal';
 import { InspectorDrawer } from './components/InspectorDrawer';
@@ -32,6 +39,7 @@ import { DedupeModal } from './components/DedupeModal';
 import { HelpModal } from './components/HelpModal';
 import { SmartFilterModal } from './components/SmartFilterModal';
 import { CreateGroupModal } from './components/CreateGroupModal';
+import { ConfirmDeleteGroupModal } from './components/ConfirmDeleteGroupModal';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
 import { BridgeStatusModal } from './components/BridgeStatusModal';
 import { LinkedInImportModal } from './components/LinkedInImportModal';
@@ -39,6 +47,8 @@ import { ReconnectBanner } from './components/ReconnectBanner';
 import { SyncActivityLogPanel } from './components/SyncActivityLogPanel';
 
 const PREFS_KEY = 'contactscraft_view_prefs';
+const AUTO_SYNC_EDITS_KEY = 'contactscraft_auto_sync_edits';
+const AUTO_SYNC_DEBOUNCE_MS = 10_000;
 const DEFAULT_PREFS: ViewPreferences = { nameFormat: 'first_last', sortBy: 'name' };
 const loadStored = <T,>(k: string, fb: T): T => {
   try {
@@ -72,8 +82,53 @@ const formatSortName = (c: CanonicalContact, fmt: ViewPreferences['nameFormat'])
     : `${first} ${last}`.trim() || 'Unnamed';
 };
 
+type ToastTone = 'default' | 'success' | 'warning' | 'error';
+
+interface ToastState {
+  id: number;
+  message: string;
+  tone: ToastTone;
+  durationMs: number;
+  undoBackup?: BackupEntry | null;
+}
+
+interface NotifyOptions {
+  undoBackup?: BackupEntry | null;
+  tone?: ToastTone;
+  durationMs?: number;
+}
+
+const formatSyncToast = (
+  res: SyncResponse,
+  providerLabel?: string,
+): { message: string; tone: ToastTone } => {
+  const accountValues = Object.values(res.accounts ?? {});
+  const pulled = res.totals?.pulled ?? accountValues.reduce((s, r) => s + (r?.pulled ?? 0), 0);
+  const pushed = res.totals?.pushed ?? accountValues.reduce((s, r) => s + (r?.pushed ?? 0), 0);
+  const conflicts = res.totals?.conflicts ?? accountValues.reduce((s, r) => s + (r?.conflicts ?? 0), 0);
+  const errors = accountValues.map((r) => r?.error).filter((e): e is string => Boolean(e && e.trim()));
+  const prefix = providerLabel ? `${providerLabel}: ` : '';
+
+  if (errors.length > 0) {
+    const detail = errors.length === 1 ? errors[0] : `${errors.length} sources reported errors (${errors[0]})`;
+    return { message: `${prefix}Sync error · ${detail}`, tone: 'error' };
+  }
+  if (conflicts > 0) {
+    return {
+      message: `${prefix}Sync finished with ${conflicts} conflict${conflicts === 1 ? '' : 's'} · ${pulled} pulled, ${pushed} pushed`,
+      tone: 'warning',
+    };
+  }
+  return {
+    message: `${prefix}Sync complete · ${pulled} pulled, ${pushed} pushed`,
+    tone: 'success',
+  };
+};
+
 const App: React.FC = () => {
   const [mode, setMode] = useState<BridgeMode>('local');
+  const [bridgePlatform, setBridgePlatform] = useState<string | null>(null);
+  const isMacOS = useMemo(() => isMacOSPlatform(bridgePlatform), [bridgePlatform]);
   const [contacts, setContacts] = useState<CanonicalContact[]>([]);
   const [groups, setGroups] = useState<ContactGroup[]>([]);
   const [customFilters, setCustomFilters] = useState<SmartFilter[]>([]);
@@ -88,15 +143,23 @@ const App: React.FC = () => {
   const [providerFilter, setProviderFilter] = useState<SourceFilterId>('');
   const [columnFilters, setColumnFilters] = useState<ColumnFilters>(() => createEmptyColumnFilters());
   const [viewPrefs, setViewPrefs] = useState<ViewPreferences>(() => loadStored(PREFS_KEY, DEFAULT_PREFS));
+  const [visibleColumns, setVisibleColumns] = useState<ColumnId[]>(() => loadVisibleColumns());
+  const [columnWidths, setColumnWidths] = useState<ColumnWidths>(() => loadColumnWidths());
   const [search, setSearch] = useState('');
   const [selectedContact, setSelectedContact] = useState<CanonicalContact | null>(null);
   const [isCreating, setIsCreating] = useState(false);
   const [openParseOnSelect, setOpenParseOnSelect] = useState(false);
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
-  const [syncing, setSyncing] = useState(false);
+  const [syncingTarget, setSyncingTarget] = useState<SyncingTarget>(null);
+  const syncing = syncingTarget !== null;
+  const syncingRef = useRef(false);
+  const [pendingChanges, setPendingChanges] = useState(0);
+  const [autoSyncEdits, setAutoSyncEdits] = useState<boolean>(() => loadStored(AUTO_SYNC_EDITS_KEY, false));
+  const [lastMutationAt, setLastMutationAt] = useState(0);
   const [saving, setSaving] = useState(false);
   const [conflictMsg, setConflictMsg] = useState<string | null>(null);
-  const [toast, setToast] = useState<{ message: string; undoBackup?: BackupEntry | null } | null>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const [toastHovered, setToastHovered] = useState(false);
   const [showPalette, setShowPalette] = useState(false);
   const [showDuplicates, setShowDuplicates] = useState(false);
   const [manualMergeIds, setManualMergeIds] = useState<string[] | null>(null);
@@ -111,16 +174,43 @@ const App: React.FC = () => {
     open: boolean; editing: SmartFilter | null; initialRules?: SmartFilterRule[]; initialMatchMode?: 'all' | 'any';
   }>({ open: false, editing: null });
   const [groupModal, setGroupModal] = useState<{ open: boolean; editing: ContactGroup | null; initialMembers?: string[] }>({ open: false, editing: null });
+  const [deleteGroupTarget, setDeleteGroupTarget] = useState<ContactGroup | null>(null);
+  const [deletingGroup, setDeletingGroup] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const toastTimerRef = useRef<number | null>(null);
+  const toastRemainingRef = useRef<number>(0);
+  const toastStartedAtRef = useRef<number>(0);
   const { listWidth, resizing, isDesktop, startResize, resetWidth } = useResizableListWidth();
   const { theme, setTheme, isDark, toggleTheme } = useTheme();
 
-  const notify = useCallback((message: string, undoBackup?: BackupEntry | null) => {
-    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    setToast({ message, undoBackup: undoBackup ?? null });
-    toastTimerRef.current = window.setTimeout(() => setToast(null), undoBackup ? 6500 : 3500);
+  const notify = useCallback((message: string, optsOrBackup?: BackupEntry | null | NotifyOptions) => {
+    const opts: NotifyOptions =
+      optsOrBackup && typeof optsOrBackup === 'object' && 'filename' in optsOrBackup
+        ? { undoBackup: optsOrBackup }
+        : (optsOrBackup as NotifyOptions | undefined) ?? {};
+    const undoBackup = opts.undoBackup ?? null;
+    const durationMs = opts.durationMs ?? (undoBackup ? 6500 : 3500);
+    toastRemainingRef.current = durationMs;
+    setToastHovered(false);
+    setToast({
+      id: Date.now(),
+      message,
+      tone: opts.tone ?? 'default',
+      durationMs,
+      undoBackup,
+    });
   }, []);
+
+  useEffect(() => {
+    if (!toast || toastHovered) return undefined;
+    const remaining = Math.max(500, toastRemainingRef.current);
+    toastStartedAtRef.current = Date.now();
+    const timer = window.setTimeout(() => {
+      setToast(null);
+    }, remaining);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [toast, toastHovered]);
 
   const clearSelection = useCallback(() => {
     setSelectedContact(null);
@@ -143,10 +233,13 @@ const App: React.FC = () => {
   const loadAll = useCallback(async () => {
     const health = await checkHealth();
     setMode(health.mode);
+    if (health.health?.platform) {
+      setBridgePlatform(health.health.platform);
+    }
     const results = await Promise.allSettled([
-      getContacts(), getGroups(), getSmartFilters(), getDuplicates(), getAccounts(), getActivity(), getBackups(),
+      getContacts(), getGroups(), getSmartFilters(), getDuplicates(), getAccounts(), getActivity(), getBackups(), getSyncStatus(),
     ]);
-    const [cRes, gRes, sfRes, dRes, aRes, actRes, bksRes] = results;
+    const [cRes, gRes, sfRes, dRes, aRes, actRes, bksRes, syncStatusRes] = results;
     const firstErr = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
     if (firstErr) {
       notify(firstErr.reason instanceof Error ? firstErr.reason.message : 'Failed to load some bridge data');
@@ -160,14 +253,58 @@ const App: React.FC = () => {
     if (actRes.status === 'fulfilled') setActivity(actRes.value);
     const bks = bksRes.status === 'fulfilled' ? bksRes.value : [];
     if (bksRes.status === 'fulfilled') setBackups(bksRes.value);
+    if (syncStatusRes.status === 'fulfilled') {
+      setPendingChanges(Math.max(0, Number(syncStatusRes.value.pending_changes ?? 0)));
+    } else if (typeof health.health?.pending_changes === 'number') {
+      setPendingChanges(Math.max(0, health.health.pending_changes));
+    }
     const currentMode = getBridgeMode();
     setMode(currentMode);
     setActivityRefreshKey((k) => k + 1);
     return { mode: currentMode, contacts: c, latestBackup: bks[0] ?? null };
   }, [notify]);
 
+  const markLocalMutation = useCallback(() => {
+    setLastMutationAt(Date.now());
+  }, []);
+
+  const handleToggleAutoSyncEdits = useCallback((enabled: boolean) => {
+    setAutoSyncEdits(enabled);
+    notify(enabled ? 'Auto-sync edits enabled (10s delay)' : 'Auto-sync edits disabled');
+  }, [notify]);
+
   useEffect(() => { loadAll(); }, [loadAll]);
   useEffect(() => { localStorage.setItem(PREFS_KEY, JSON.stringify(viewPrefs)); }, [viewPrefs]);
+  useEffect(() => {
+    try { localStorage.setItem(AUTO_SYNC_EDITS_KEY, JSON.stringify(autoSyncEdits)); } catch { /* noop */ }
+  }, [autoSyncEdits]);
+  useEffect(() => { saveVisibleColumns(visibleColumns); }, [visibleColumns]);
+  useEffect(() => { saveColumnWidths(columnWidths); }, [columnWidths]);
+
+  const handleToggleColumn = useCallback((col: ColumnId) => {
+    setVisibleColumns((prev) => toggleVisibleColumn(prev, col));
+  }, []);
+
+  const handleResetColumns = useCallback(() => {
+    setVisibleColumns([...DEFAULT_VISIBLE_COLUMNS]);
+  }, []);
+
+  const handleResizeColumn = useCallback((col: ColumnId, width: number) => {
+    setColumnWidths((prev) => (prev[col] === width ? prev : { ...prev, [col]: width }));
+  }, []);
+
+  const handleResetColumnWidth = useCallback((col: ColumnId) => {
+    setColumnWidths((prev) => {
+      if (prev[col] === undefined) return prev;
+      const next = { ...prev };
+      delete next[col];
+      return next;
+    });
+  }, []);
+
+  const handleResetColumnWidths = useCallback(() => {
+    setColumnWidths({});
+  }, []);
 
   useEffect(() => {
     if (mode === 'live') return;
@@ -195,12 +332,13 @@ const App: React.FC = () => {
     const text = await file.text();
     const res = await importContactsFile(file.name, text);
     await loadAll();
+    markLocalMutation();
     notify(
       res.skipped > 0
         ? `Imported ${res.imported} contacts from ${file.name} (${res.skipped} duplicates skipped)`
         : `Imported ${res.imported} contacts from ${file.name}`,
     );
-  }, [loadAll, notify]);
+  }, [loadAll, markLocalMutation, notify]);
 
   const handleImportFile = useCallback(async (file: File) => {
     try {
@@ -210,7 +348,25 @@ const App: React.FC = () => {
     }
   }, [runImportFile, notify]);
 
-  const directICloudEnabled = useMemo(() => accounts.some((a) => a.type === 'icloud' && a.enabled), [accounts]);
+  const activeProviders = useMemo<ProviderId[]>(
+    () =>
+      Array.from(
+        new Set(
+          accounts
+            .filter((a) => a.enabled && a.status !== 'paused' && !a.paused)
+            .map((a) => a.type)
+            .filter((t): t is ProviderId => t === 'google' || t === 'm365' || t === 'icloud' || t === 'macos'),
+        ),
+      ),
+    [accounts],
+  );
+  useEffect(() => {
+    if (providerFilter && providerFilter !== 'single_source' && !activeProviders.includes(providerFilter)) {
+      setProviderFilter('');
+      setColumnFilters((prev) => ({ ...prev, sources: { ...EMPTY_SOURCES_FILTER, providers: [] } }));
+    }
+  }, [providerFilter, activeProviders]);
+  const directICloudEnabled = useMemo(() => activeProviders.includes('icloud'), [activeProviders]);
   const hygiene = useMemo(() => computeHygieneCounts(contacts), [contacts]);
   const sourceCounts = useMemo(() => computeSourceCounts(contacts, directICloudEnabled), [contacts, directICloudEnabled]);
   const customFilterCounts = useMemo(() => computeCustomFilterCounts(contacts, customFilters, groups), [contacts, customFilters, groups]);
@@ -239,18 +395,56 @@ const App: React.FC = () => {
     });
   }, [filteredContacts, viewPrefs.nameFormat, viewPrefs.sortBy]);
 
-  const handleSync = useCallback(async () => {
-    setSyncing(true);
+  const runSync = useCallback(async (opts?: {
+    background?: boolean;
+    target?: 'all' | string;
+    provider?: ProviderId;
+    label?: string;
+  }) => {
+    if (syncingRef.current) return;
+    const background = Boolean(opts?.background);
+    const target: string = opts?.target ?? 'all';
+    syncingRef.current = true;
+    setSyncingTarget(target);
     try {
-      const res = await triggerSync();
-      await loadAll();
-      notify(`Sync completed (${res.status})`);
+      const res = await triggerSync(opts?.provider);
+      const refreshed = await loadAll();
+      setSelectedContact((prev) => {
+        if (!prev || isCreating) return prev;
+        return refreshed.contacts.find((c) => c.id === prev.id) ?? prev;
+      });
+      setLastMutationAt(0);
+      if (background) {
+        notify('Auto-synced local edits');
+      } else {
+        const summary = formatSyncToast(res, opts?.label);
+        notify(summary.message, { tone: summary.tone, durationMs: 4500 });
+      }
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Sync failed');
+      notify(err instanceof Error ? err.message : 'Sync failed', { tone: 'error', durationMs: 4500 });
     } finally {
-      setSyncing(false);
+      syncingRef.current = false;
+      setSyncingTarget(null);
     }
-  }, [loadAll, notify]);
+  }, [isCreating, loadAll, notify]);
+
+  const handleSync = useCallback(() => {
+    void runSync({ target: 'all' });
+  }, [runSync]);
+
+  const handleSyncProvider = useCallback((provider: ProviderId, label: string) => {
+    void runSync({ target: provider, provider, label });
+  }, [runSync]);
+
+  useEffect(() => {
+    if (!autoSyncEdits || pendingChanges <= 0 || lastMutationAt === 0 || syncing || mode !== 'live') {
+      return undefined;
+    }
+    const timer = window.setTimeout(() => {
+      void runSync({ background: true, target: 'all' });
+    }, AUTO_SYNC_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [autoSyncEdits, pendingChanges, lastMutationAt, syncing, mode, runSync]);
 
   const handleReconnectAccount = useCallback(async (acc: AccountConfig) => {
     const ptype = (acc.type || '').toLowerCase();
@@ -334,11 +528,12 @@ const App: React.FC = () => {
       ...draft,
       emails: draft.emails.filter((e) => e.email.trim()),
       phones: draft.phones.filter((p) => p.number.trim()),
-      addresses: (draft.addresses ?? []).filter((a) => (a.formatted ?? '').trim() || a.street || a.city || a.state || a.zip || a.country),
+      addresses: (draft.addresses ?? []).filter((a) => (a.formatted ?? a.raw ?? '').trim() || a.street || a.city || a.state || a.region || a.zip || a.postal_code || a.country),
     };
     try {
       const saved = isCreating ? await createContact(cleaned) : await updateContact(cleaned.id, cleaned);
       await loadAll();
+      markLocalMutation();
       selectContact(saved);
       notify(isCreating ? 'Contact created' : 'Contact saved');
     } catch (err) {
@@ -358,6 +553,7 @@ const App: React.FC = () => {
       return n;
     });
     const { latestBackup } = await loadAll();
+    markLocalMutation();
     notify('Contact deleted', latestBackup);
   };
 
@@ -367,6 +563,7 @@ const App: React.FC = () => {
     if (selectedContact && checkedIds.has(selectedContact.id)) clearSelection();
     setCheckedIds(new Set());
     const { latestBackup } = await loadAll();
+    markLocalMutation();
     notify(`Deleted ${ids.length} contact${ids.length === 1 ? '' : 's'}`, latestBackup);
   };
 
@@ -403,10 +600,26 @@ const App: React.FC = () => {
     try {
       const updated = await updateContact(contact.id, { ...contact, pinned: !contact.pinned });
       await loadAll();
+      markLocalMutation();
       if (selectedContact?.id === updated.id) setSelectedContact(updated);
       notify(updated.pinned ? 'Contact pinned' : 'Contact unpinned');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Could not update pin');
+    }
+  };
+
+  const handleInlineUpdate = async (draft: CanonicalContact) => {
+    setContacts((prev) => prev.map((c) => (c.id === draft.id ? draft : c)));
+    setSelectedContact((prev) => (prev?.id === draft.id ? draft : prev));
+    try {
+      const saved = await updateContact(draft.id, draft);
+      await loadAll();
+      markLocalMutation();
+      setSelectedContact((prev) => (prev?.id === saved.id ? saved : prev));
+      notify('Contact updated');
+    } catch (err) {
+      await loadAll();
+      notify(err instanceof Error ? err.message : 'Could not update contact');
     }
   };
 
@@ -421,14 +634,25 @@ const App: React.FC = () => {
     }
   };
 
-  const handleDeleteGroup = async (id: string) => {
+  const handleDeleteGroup = (id: string) => {
+    const target = groups.find((g) => g.id === id) ?? null;
+    if (target) setDeleteGroupTarget(target);
+  };
+
+  const handleConfirmDeleteGroup = async () => {
+    if (!deleteGroupTarget || deletingGroup) return;
+    setDeletingGroup(true);
     try {
-      await deleteGroup(id);
-      if (activeGroupId === id) setActiveGroupId(null);
+      await deleteGroup(deleteGroupTarget.id);
+      if (activeGroupId === deleteGroupTarget.id) setActiveGroupId(null);
       await loadAll();
-      notify('Group deleted');
+      markLocalMutation();
+      notify(`Deleted group "${deleteGroupTarget.name}"`);
+      setDeleteGroupTarget(null);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Could not delete group');
+    } finally {
+      setDeletingGroup(false);
     }
   };
 
@@ -451,7 +675,7 @@ const App: React.FC = () => {
     const rules = buildRulesFromActiveView({
       search, providerFilter, activeGroupId, smartFilter, groups, columnFilters,
     });
-    const { suggestAnyMatch } = buildRulesFromColumnFilters(columnFilters);
+    const { suggestAnyMatch } = buildRulesFromColumnFilters(columnFilters, groups);
     const onlyMultiProviderRules =
       suggestAnyMatch && !search.trim() && !activeGroupId && smartFilter === 'all';
     setSfModal({
@@ -497,6 +721,12 @@ const App: React.FC = () => {
     selectedId: selectedContact?.id ?? null,
     checkedIds,
     viewPrefs,
+    visibleColumns,
+    onToggleColumn: handleToggleColumn,
+    onResetColumns: handleResetColumns,
+    columnWidths,
+    onResizeColumn: handleResizeColumn,
+    onResetColumnWidth: handleResetColumnWidth,
     groups,
     directICloudEnabled,
     activeSourceFilter: providerFilter,
@@ -515,6 +745,7 @@ const App: React.FC = () => {
       checkedIds.size === filteredContacts.length ? new Set() : new Set(filteredContacts.map((c) => c.id)),
     ),
     onTogglePin: handleTogglePin,
+    onInlineUpdate: handleInlineUpdate,
     onCreateNew: () => startNewContact(false),
     onBulkAddToGroup: async (groupId: string) => {
       const selectedIds = Array.from(checkedIds);
@@ -527,6 +758,7 @@ const App: React.FC = () => {
         }
         setCheckedIds(new Set());
         const refreshed = await loadAll();
+        markLocalMutation();
         setSelectedContact((prev) => {
           if (!prev) return prev;
           return refreshed.contacts.find((c) => c.id === prev.id) ?? prev;
@@ -551,6 +783,10 @@ const App: React.FC = () => {
     const updated = await uploadContactAvatar(contactId, file);
     setContacts((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
     setSelectedContact((prev) => (prev?.id === updated.id ? updated : prev));
+    getSyncStatus()
+      .then((st) => setPendingChanges(Math.max(0, Number(st.pending_changes ?? 0))))
+      .catch(() => {});
+    markLocalMutation();
     setActivityRefreshKey((k) => k + 1);
     notify('Contact photo updated');
     return updated;
@@ -589,14 +825,18 @@ const App: React.FC = () => {
         searchInputRef={searchInputRef}
         mode={mode}
         syncing={syncing}
+        pendingChanges={pendingChanges}
         duplicateCount={duplicates.length}
         visibleCount={filteredContacts.length}
         viewPrefs={viewPrefs}
         onChangeViewPrefs={setViewPrefs}
+        visibleColumns={visibleColumns}
+        onToggleColumn={handleToggleColumn}
+        onResetColumns={handleResetColumns}
+        hasCustomColumnWidths={hasCustomColumnWidths(columnWidths)}
+        onResetColumnWidths={handleResetColumnWidths}
         theme={theme}
-        isDark={isDark}
         onChangeTheme={setTheme}
-        onToggleTheme={toggleTheme}
         onSyncNow={handleSync}
         onOpenBridgeSettings={() => setShowBridgeModal(true)}
         onOpenAccounts={() => setActiveView('sync_sources')}
@@ -615,6 +855,7 @@ const App: React.FC = () => {
           smartFilter={smartFilter}
           activeSourceFilter={providerFilter}
           sourceCounts={sourceCounts}
+          activeProviders={activeProviders}
           activeGroupId={activeGroupId}
           activeCustomFilterId={activeCustomFilterId}
           customFilters={customFilters}
@@ -627,7 +868,7 @@ const App: React.FC = () => {
           missingPhoneCount={hygiene.missingPhone}
           missingEmailCount={hygiene.missingEmail}
           noCompanyCount={hygiene.noCompany}
-          hasConnectedProviders={accounts.some((a) => a.enabled)}
+          hasConnectedProviders={activeProviders.length > 0}
           backupCount={backups.length}
           onSelectView={(v) => {
             setActiveView(v);
@@ -669,8 +910,15 @@ const App: React.FC = () => {
             {activeView === 'sync_sources' ? (
               <SyncSourcesView
                 mode={mode}
+                isMacOS={isMacOS}
                 accounts={accounts}
                 contacts={contacts}
+                pendingChanges={pendingChanges}
+                syncingTarget={syncingTarget}
+                autoSyncEdits={autoSyncEdits}
+                onToggleAutoSyncEdits={handleToggleAutoSyncEdits}
+                onSyncAll={handleSync}
+                onSyncProvider={handleSyncProvider}
                 onOpenAddSource={(p) => { setAddSourceProvider(p ?? null); setAddSourceOpen(true); }}
                 onOpenBridgeSettings={() => setShowBridgeModal(true)}
                 onImportFile={handleImportFile}
@@ -711,6 +959,7 @@ const App: React.FC = () => {
                   duplicateCount={duplicates.length}
                   activity={activity}
                   syncing={syncing}
+                  syncingTarget={syncingTarget}
                   onSyncAll={handleSync}
                   onOpenSyncSources={() => setActiveView('sync_sources')}
                   onOpenAddSource={() => { setAddSourceProvider(null); setAddSourceOpen(true); }}
@@ -833,6 +1082,7 @@ const App: React.FC = () => {
         onSaved={async (saved, isEdit) => {
           if (groupModal.initialMembers?.length) setCheckedIds(new Set());
           await loadAll();
+          markLocalMutation();
           if (!isEdit) {
             setActiveGroupId(saved.id);
             setSmartFilter('all');
@@ -841,6 +1091,13 @@ const App: React.FC = () => {
           }
           notify(isEdit ? `Updated group "${saved.name}"` : `Created group "${saved.name}"`);
         }}
+      />
+
+      <ConfirmDeleteGroupModal
+        group={deleteGroupTarget}
+        deleting={deletingGroup}
+        onClose={() => { if (!deletingGroup) setDeleteGroupTarget(null); }}
+        onConfirm={handleConfirmDeleteGroup}
       />
 
       <DedupeModal
@@ -854,12 +1111,14 @@ const App: React.FC = () => {
             clearSelection();
           }
           const { latestBackup } = await loadAll();
+          markLocalMutation();
           notify(manualMergeIds ? 'Selected contacts merged' : 'Duplicates updated', latestBackup);
         }}
       />
 
       <AddSourceModal
         open={addSourceOpen}
+        isMacOS={isMacOS}
         existingAccounts={accounts}
         initialProvider={addSourceProvider}
         onClose={() => setAddSourceOpen(false)}
@@ -871,6 +1130,7 @@ const App: React.FC = () => {
 
       <HelpModal
         open={showHelp}
+        isMacOS={isMacOS}
         onClose={() => setShowHelp(false)}
         onOpenAccounts={() => { setShowHelp(false); setActiveView('sync_sources'); }}
       />
@@ -892,16 +1152,40 @@ const App: React.FC = () => {
 
       {toast && (
         <div
+          key={toast.id}
           role="status"
           aria-live="polite"
-          className="fixed bottom-4 right-4 z-50 flex items-center gap-3 pl-3.5 pr-2 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-medium border border-slate-700/80 dark:bg-slate-800 dark:border-slate-600/80 shadow-[0_12px_32px_-8px_rgba(15,23,42,0.45)] animate-toast-in"
+          onMouseEnter={() => {
+            const elapsed = Date.now() - toastStartedAtRef.current;
+            toastRemainingRef.current = Math.max(1000, toastRemainingRef.current - elapsed);
+            setToastHovered(true);
+          }}
+          onMouseLeave={() => setToastHovered(false)}
+          className={`fixed bottom-4 right-4 z-50 flex items-center gap-2.5 pl-3.5 pr-2 py-2.5 rounded-xl text-xs font-medium border shadow-[0_12px_32px_-8px_rgba(15,23,42,0.22)] dark:shadow-[0_12px_32px_-8px_rgba(0,0,0,0.55)] animate-toast-in max-w-md ${
+            toast.tone === 'error'
+              ? 'bg-rose-50 text-rose-950 border-rose-200/90 dark:bg-rose-950/90 dark:text-rose-100 dark:border-rose-500/40'
+              : toast.tone === 'warning'
+                ? 'bg-amber-50 text-amber-950 border-amber-200/90 dark:bg-amber-950/90 dark:text-amber-100 dark:border-amber-500/40'
+                : toast.tone === 'success'
+                  ? 'bg-white text-slate-900 border-emerald-200/90 dark:bg-[#111827] dark:text-slate-100 dark:border-emerald-500/40'
+                  : 'bg-white text-slate-900 border-slate-200/90 dark:bg-slate-800 dark:text-slate-100 dark:border-slate-600/80'
+          }`}
         >
-          <span>{toast.message}</span>
+          {toast.tone === 'success' && (
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+          )}
+          {toast.tone === 'warning' && (
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" aria-hidden="true" />
+          )}
+          {toast.tone === 'error' && (
+            <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" aria-hidden="true" />
+          )}
+          <span className="leading-snug">{toast.message}</span>
           {toast.undoBackup && (
             <button
               type="button"
               onClick={() => handleUndoBackup(toast.undoBackup!)}
-              className="inline-flex items-center h-6 px-2.5 rounded-md bg-white text-slate-900 hover:bg-slate-100 text-[11px] font-semibold transition-colors shrink-0"
+              className="inline-flex items-center h-6 px-2.5 rounded-md bg-slate-900 text-white hover:bg-slate-800 dark:bg-white dark:text-slate-900 dark:hover:bg-slate-100 text-[11px] font-semibold transition-colors shrink-0"
             >
               Undo
             </button>
@@ -910,7 +1194,7 @@ const App: React.FC = () => {
             type="button"
             onClick={() => setToast(null)}
             aria-label="Dismiss notification"
-            className="p-1 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 transition-colors shrink-0"
+            className="p-1 rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:text-white dark:hover:bg-slate-700/70 transition-colors shrink-0"
           >
             <X className="w-3.5 h-3.5" />
           </button>

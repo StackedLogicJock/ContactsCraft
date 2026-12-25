@@ -4,6 +4,9 @@ import {
   SlidersHorizontal, Sparkles, Sun, X,
 } from 'lucide-react';
 import { BridgeMode, ViewPreferences } from '../types';
+import { ColumnId, DEFAULT_VISIBLE_COLUMNS } from '../tableColumns';
+import { ColumnsChecklist } from './ColumnsPickerPopover';
+import { PendingChangesPopover } from './PendingChangesPopover';
 import { ThemeMode } from '../useTheme';
 
 interface HeaderBarProps {
@@ -12,14 +15,18 @@ interface HeaderBarProps {
   searchInputRef?: React.Ref<HTMLInputElement>;
   mode: BridgeMode;
   syncing: boolean;
+  pendingChanges?: number;
   duplicateCount: number;
   visibleCount?: number;
   viewPrefs: ViewPreferences;
   onChangeViewPrefs: (next: ViewPreferences) => void;
+  visibleColumns?: ColumnId[];
+  onToggleColumn?: (col: ColumnId) => void;
+  onResetColumns?: () => void;
+  hasCustomColumnWidths?: boolean;
+  onResetColumnWidths?: () => void;
   theme: ThemeMode;
-  isDark: boolean;
   onChangeTheme: (next: ThemeMode) => void;
-  onToggleTheme: () => void;
   onSyncNow: () => void;
   onOpenBridgeSettings?: () => void;
   onOpenAccounts?: () => void;
@@ -53,8 +60,10 @@ const secondaryBtnCls =
   'inline-flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-lg text-xs font-medium text-slate-700 bg-white border border-slate-200/80 hover:bg-slate-50 hover:text-slate-900 hover:border-slate-300/90 dark:text-slate-200 dark:bg-slate-900 dark:border-slate-700/80 dark:hover:bg-slate-800 dark:hover:text-white dark:hover:border-slate-600 transition-colors shrink-0 tabular-nums';
 
 export const HeaderBar: React.FC<HeaderBarProps> = ({
-  searchQuery, onSearchChange, searchInputRef, mode, syncing, duplicateCount, visibleCount = 0,
-  viewPrefs, onChangeViewPrefs, theme, isDark, onChangeTheme, onToggleTheme,
+  searchQuery, onSearchChange, searchInputRef, mode, syncing, pendingChanges = 0, duplicateCount, visibleCount = 0,
+  viewPrefs, onChangeViewPrefs, visibleColumns = DEFAULT_VISIBLE_COLUMNS, onToggleColumn, onResetColumns,
+  hasCustomColumnWidths = false, onResetColumnWidths,
+  theme, onChangeTheme,
   onSyncNow, onOpenBridgeSettings, onOpenDuplicates, onOpenSmartFilter, onOpenCommandPalette,
   onExportCsv, onExportVcf, onOpenHelp, onNewContact,
 }) => {
@@ -79,7 +88,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   }, [openMenu]);
 
   return (
-    <header className="h-14 border-b border-slate-200/80 bg-white dark:bg-[#111827] dark:border-slate-800 px-4 flex items-center justify-between gap-3 shrink-0 z-20 transition-colors">
+    <header className="relative h-14 border-b border-slate-200/80 bg-white dark:bg-[#111827] dark:border-slate-800 px-4 flex items-center justify-between gap-3 shrink-0 z-40 transition-colors">
       <div className="flex items-center gap-2 flex-1 max-w-xl min-w-0">
         <div className="relative flex-1 min-w-0">
           <Search className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -158,7 +167,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                 <span className="hidden lg:inline">Export</span>
               </button>
               {openMenu === 'export' && (
-                <div className="absolute right-0 mt-1.5 w-52 rounded-xl bg-white border border-slate-200/80 shadow-lg dark:bg-[#111827] dark:border-slate-700/80 dark:shadow-[0_12px_32px_-8px_rgba(0,0,0,0.6)] p-1.5 z-40">
+                <div className="absolute right-0 mt-1.5 w-52 rounded-xl bg-white border border-slate-200/80 shadow-lg dark:bg-[#111827] dark:border-slate-700/80 dark:shadow-[0_12px_32px_-8px_rgba(0,0,0,0.6)] p-1.5 z-50">
                   <div className="px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 tabular-nums">
                     Export {visibleCount} visible
                   </div>
@@ -196,7 +205,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               <span className="hidden md:inline">Display</span>
             </button>
             {openMenu === 'prefs' && (
-              <div className="absolute right-0 mt-1.5 w-60 rounded-xl bg-white border border-slate-200/80 shadow-lg dark:bg-[#111827] dark:border-slate-700/80 dark:shadow-[0_12px_32px_-8px_rgba(0,0,0,0.6)] p-3 z-40 space-y-3">
+              <div className="absolute right-0 mt-1.5 w-64 max-h-[80vh] overflow-y-auto custom-scrollbar rounded-xl bg-white border border-slate-200/80 shadow-lg dark:bg-[#111827] dark:border-slate-700/80 dark:shadow-[0_12px_32px_-8px_rgba(0,0,0,0.6)] p-3 z-50 space-y-3">
                 <div>
                   <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-1.5">Appearance</div>
                   <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-slate-100/90 border border-slate-200/60 dark:bg-slate-900 dark:border-slate-700/80">
@@ -266,20 +275,67 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                     })}
                   </div>
                 </div>
+                {onToggleColumn && (
+                  <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800">
+                    <ColumnsChecklist
+                      visibleColumns={visibleColumns}
+                      onToggleColumn={onToggleColumn}
+                      onResetColumns={onResetColumns}
+                      hasCustomWidths={hasCustomColumnWidths}
+                      onResetWidths={onResetColumnWidths}
+                      showHeader
+                      showLockedName
+                    />
+                  </div>
+                )}
               </div>
             )}
           </div>
         </div>
 
+        {pendingChanges > 0 && !syncing && (
+          <PendingChangesPopover
+            pendingChanges={pendingChanges}
+            syncing={syncing}
+            onSyncNow={onSyncNow}
+            align="right"
+            className="hidden md:inline-flex"
+          />
+        )}
+
         <button
           type="button"
           onClick={onSyncNow}
           disabled={syncing}
-          title="Sync all connected sources (S)"
-          className={`${secondaryBtnCls} disabled:opacity-60`}
+          title={
+            pendingChanges > 0
+              ? `Sync ${pendingChanges} pending local ${pendingChanges === 1 ? 'change' : 'changes'} (S)`
+              : 'Sync all connected sources (S)'
+          }
+          className={
+            pendingChanges > 0 && !syncing
+              ? 'inline-flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-lg text-xs font-medium text-amber-800 bg-amber-50/90 border border-amber-300/90 hover:bg-amber-100/90 hover:text-amber-900 hover:border-amber-400 dark:text-amber-200 dark:bg-amber-500/15 dark:border-amber-500/40 dark:hover:bg-amber-500/25 dark:hover:text-amber-100 transition-colors shrink-0 tabular-nums disabled:opacity-60'
+              : `${secondaryBtnCls} disabled:opacity-60`
+          }
         >
-          <RefreshCw className={`w-3.5 h-3.5 text-slate-500 dark:text-slate-400 ${syncing ? 'animate-spin' : ''}`} />
-          <span className="hidden sm:inline">{syncing ? 'Syncing...' : 'Sync Now'}</span>
+          {pendingChanges > 0 && !syncing && (
+            <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" aria-hidden="true" />
+          )}
+          <RefreshCw
+            className={`w-3.5 h-3.5 ${
+              pendingChanges > 0 && !syncing
+                ? 'text-amber-600 dark:text-amber-400'
+                : 'text-slate-500 dark:text-slate-400'
+            } ${syncing ? 'animate-spin' : ''}`}
+          />
+          <span className="hidden sm:inline">
+            {syncing ? 'Syncing...' : pendingChanges > 0 ? `Sync Now (${pendingChanges})` : 'Sync Now'}
+          </span>
+          {!syncing && pendingChanges > 0 && (
+            <span className="sm:hidden inline-flex items-center justify-center min-w-[16px] h-4 px-1 rounded-full text-[10px] font-semibold bg-amber-500 text-white">
+              {pendingChanges}
+            </span>
+          )}
         </button>
 
         <div className="w-px h-5 bg-slate-200/80 dark:bg-slate-700/80 mx-0.5 hidden sm:block" />
@@ -292,16 +348,6 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         >
           <Plus className="w-3.5 h-3.5 stroke-[2.25]" />
           <span>New</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          title={isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-          aria-label={isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-          className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-slate-500 bg-transparent hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100 transition-colors shrink-0"
-        >
-          {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
         </button>
 
         <button

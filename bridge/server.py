@@ -1,9 +1,12 @@
+import asyncio
 import csv
 import datetime
+import hashlib
 import io
 import json
 import os
 import re
+import sys
 import tempfile
 from typing import Any, Dict, List, Optional, Set, Tuple
 from uuid import UUID, uuid4
@@ -17,6 +20,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
+_sync_lock: Optional[asyncio.Lock] = None
+_is_syncing: bool = False
+
+
+def _get_sync_lock() -> asyncio.Lock:
+    global _sync_lock
+    if _sync_lock is None:
+        _sync_lock = asyncio.Lock()
+    return _sync_lock
+
 from bridge.audit_helpers import (
     compute_account_health,
     compute_contact_field_changes,
@@ -24,6 +37,8 @@ from bridge.audit_helpers import (
     infer_contact_provider,
 )
 from bridge.avatars import (
+    avatar_file_path,
+    avatar_original_path,
     extract_vcard_photo,
     read_contact_avatar,
     save_contact_avatar,
@@ -311,6 +326,7 @@ def _write_hub_collections(state_path: str) -> None:
             payload = {}
 
     payload["groups"] = [g.model_dump(mode="json") for g in groups_db]
+    payload["deleted_groups"] = [dg.model_dump(mode="json") for dg in sync_engine.deleted_groups]
     payload["smart_filters"] = [sf.model_dump(mode="json") for sf in smart_filters_db]
 
     state_dir = os.path.dirname(state_path)
@@ -327,7 +343,10 @@ def _write_hub_collections(state_path: str) -> None:
                 pass
 
 
-groups_db, smart_filters_db = _load_hub_collections(sync_engine.state_path)
+_loaded_groups, smart_filters_db = _load_hub_collections(sync_engine.state_path)
+if not sync_engine.groups and _loaded_groups:
+    sync_engine.groups.extend(_loaded_groups)
+groups_db: List[ContactGroup] = sync_engine.groups
 
 _orig_sync_engine_save_state = sync_engine.save_state
 
@@ -340,11 +359,71 @@ def _save_hub_state_with_collections() -> str:
 
 sync_engine.save_state = _save_hub_state_with_collections  # type: ignore[method-assign]
 
+_APPLE_MUTUALLY_EXCLUSIVE_PAIRS: Dict[str, str] = {
+    "macos": "icloud",
+    "icloud": "macos",
+}
+
+
+def _is_account_active(acc: Optional[AccountConfig]) -> bool:
+    if acc is None:
+        return False
+    if acc.paused is True:
+        return False
+    return bool(acc.enabled) and str(acc.status or "").strip().lower() != "paused"
+
+
+def _enforce_apple_mutual_exclusion(active_provider: str) -> Optional[str]:
+    """Pause the sibling Apple provider (macos <-> icloud) whenever active_provider becomes active."""
+    active_key = str(active_provider or "").strip().lower()
+    other_key = _APPLE_MUTUALLY_EXCLUSIVE_PAIRS.get(active_key)
+    if not other_key:
+        return None
+    paused_any = False
+    for acc_id, acc in list(sync_engine.accounts.items()):
+        acc_type = str(acc.type or acc_id or "").strip().lower()
+        if acc_type == other_key and _is_account_active(acc):
+            sync_engine.accounts[acc_id] = acc.model_copy(
+                update={"enabled": False, "paused": True, "status": "paused", "last_error": None}
+            )
+            paused_any = True
+    if paused_any:
+        sync_engine.save_state()
+        log_event(
+            "INFO",
+            "system",
+            "provider_switch",
+            f"Paused '{other_key}' because '{active_key}' was activated",
+            category="sync",
+            details={"paused_provider": other_key, "activated_provider": active_key},
+        )
+        return other_key
+    return None
+
+
+def _reconcile_startup_apple_exclusivity() -> None:
+    """On startup, if both macos and icloud are active in state, automatically pause icloud."""
+    macos_active = any(
+        str(acc.type or acc_id or "").strip().lower() == "macos" and _is_account_active(acc)
+        for acc_id, acc in sync_engine.accounts.items()
+    )
+    icloud_active = any(
+        str(acc.type or acc_id or "").strip().lower() == "icloud" and _is_account_active(acc)
+        for acc_id, acc in sync_engine.accounts.items()
+    )
+    if macos_active and icloud_active:
+        _enforce_apple_mutual_exclusion("macos")
+
+
+_reconcile_startup_apple_exclusivity()
+
 _ACCOUNT_META_KEYS = {
     "id",
     "name",
     "type",
     "enabled",
+    "paused",
+    "status",
     "sync_direction",
     "auto_sync_minutes",
     "push_icloud_contacts",
@@ -747,6 +826,44 @@ def _parse_csv_contacts(content: str) -> List[CanonicalContact]:
             note_segments.append(f"Connected on LinkedIn: {connected_on}")
         notes_raw = "\n".join(note_segments) if note_segments else None
         tags: List[str] = ["LinkedIn"] if connected_on else []
+        raw_groups = (
+            norm_row.get("groups")
+            or norm_row.get("group")
+            or norm_row.get("tags")
+            or norm_row.get("tag")
+            or ""
+        )
+        if raw_groups:
+            for grp in re.split(r"[;|,]", raw_groups):
+                cleaned_grp = grp.strip()
+                if cleaned_grp and cleaned_grp not in tags:
+                    tags.append(cleaned_grp)
+
+        street = norm_row.get("street") or norm_row.get("address") or norm_row.get("street address") or None
+        city = norm_row.get("city") or None
+        state = norm_row.get("state") or norm_row.get("province") or norm_row.get("region") or None
+        postal = (
+            norm_row.get("postal code")
+            or norm_row.get("zip")
+            or norm_row.get("zip code")
+            or norm_row.get("postcode")
+            or None
+        )
+        country = norm_row.get("country") or None
+        addresses: List[AddressEntry] = []
+        if any((street, city, state, postal, country)):
+            formatted_parts = [p for p in (street, city, state, postal, country) if p]
+            addresses.append(
+                AddressEntry(
+                    label="Work",
+                    street=street,
+                    city=city,
+                    state=state,
+                    zip=postal,
+                    country=country,
+                    formatted=", ".join(formatted_parts) or None,
+                )
+            )
 
         emails: List[EmailEntry] = []
         seen_emails: Set[str] = set()
@@ -786,6 +903,7 @@ def _parse_csv_contacts(content: str) -> List[CanonicalContact]:
                 last_name=last_name,
                 emails=emails,
                 phones=phones,
+                addresses=addresses,
                 tags=tags,
                 notes=_compose_notes(company=company, title=title, notes=notes_raw),
                 last_modified=now_ts,
@@ -878,21 +996,218 @@ def _auth_guidance(provider_key: str, status_code: Optional[int] = None) -> str:
     )
 
 
+PHOTOS_CACHE_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), ".state", "photos"
+)
+_PHOTO_EXTENSIONS: Tuple[Tuple[str, str], ...] = (
+    (".jpg", "image/jpeg"),
+    (".jpeg", "image/jpeg"),
+    (".png", "image/png"),
+    (".webp", "image/webp"),
+)
+_SAFE_PHOTO_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def _is_safe_photo_key(value: str) -> bool:
+    cleaned = (value or "").strip()
+    return bool(cleaned and cleaned not in (".", "..") and _SAFE_PHOTO_ID_RE.match(cleaned))
+
+
+def _is_external_http_url(url: Optional[str]) -> bool:
+    cleaned = (url or "").strip().lower()
+    return cleaned.startswith("http://") or cleaned.startswith("https://")
+
+
+def _detect_image_media_type(data: bytes, default: str = "image/jpeg") -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    return default
+
+
+def _lookup_photo_in_dir(base_key: str) -> Optional[Tuple[str, str]]:
+    if not _is_safe_photo_key(base_key):
+        return None
+    for ext, media_type in _PHOTO_EXTENSIONS:
+        candidate = os.path.join(PHOTOS_CACHE_DIR, f"{base_key}{ext}")
+        if os.path.isfile(candidate):
+            try:
+                if os.path.getsize(candidate) > 0:
+                    return candidate, media_type
+            except OSError:
+                continue
+    return None
+
+
+def _find_contact_by_id_str(contact_id: str) -> Optional[CanonicalContact]:
+    target = str(contact_id or "").strip()
+    if not target:
+        return None
+    for contact in sync_engine.contacts:
+        if str(contact.id) == target:
+            return contact
+    return None
+
+
+def _find_cached_photo_file(
+    contact_id: str,
+    contact: Optional[CanonicalContact] = None,
+) -> Optional[Tuple[str, str]]:
+    """Locate cached photo file in bridge/.state/photos/ (or bridge/.state/avatars/ fallback)."""
+    cid = str(contact_id or "").strip()
+    direct = _lookup_photo_in_dir(cid)
+    if direct:
+        return direct
+
+    if contact and contact.avatar_hash:
+        by_hash = _lookup_photo_in_dir(contact.avatar_hash)
+        if by_hash:
+            return by_hash
+
+    if _is_safe_photo_key(cid):
+        for av_path in (avatar_file_path(cid), avatar_original_path(cid)):
+            if os.path.isfile(av_path):
+                try:
+                    if os.path.getsize(av_path) > 0:
+                        return av_path, "image/jpeg"
+                except OSError:
+                    continue
+
+    if contact:
+        seen_keys: Set[str] = set()
+        linked_keys: List[str] = []
+
+        def _add_key(raw: str) -> None:
+            k = (raw or "").strip()
+            if k and k not in seen_keys:
+                seen_keys.add(k)
+                linked_keys.append(k)
+
+        for prov, link in (contact.links or {}).items():
+            if link.last_synced_avatar_hash:
+                _add_key(link.last_synced_avatar_hash)
+            rid = (link.remote_id or "").strip()
+            if rid:
+                _add_key(rid)
+                for raw_id in (
+                    rid,
+                    f"{prov}:{rid}",
+                    f"https://graph.microsoft.com/v1.0/me/contacts/{rid}/photo/$value",
+                ):
+                    _add_key(hashlib.sha256(raw_id.encode("utf-8")).hexdigest())
+
+        for prov, ext_id in (contact.source_accounts or {}).items():
+            rid = str(ext_id or "").strip()
+            if rid:
+                _add_key(rid)
+                for raw_id in (rid, f"{prov}:{rid}"):
+                    _add_key(hashlib.sha256(raw_id.encode("utf-8")).hexdigest())
+
+        for key in linked_keys:
+            found = _lookup_photo_in_dir(key)
+            if found:
+                return found
+
+    return None
+
+
+def _serialize_contact_with_photo(contact: CanonicalContact) -> CanonicalContact:
+    cid = str(contact.id)
+    is_unsynced = sync_engine.is_contact_unsynced(contact)
+    found = _find_cached_photo_file(cid, contact)
+    if found:
+        file_path, _ = found
+        if contact.avatar_hash:
+            version = contact.avatar_hash[:12]
+        else:
+            try:
+                st = os.stat(file_path)
+                version = hashlib.sha256(
+                    f"{st.st_mtime_ns}:{st.st_size}".encode("utf-8")
+                ).hexdigest()[:12]
+            except OSError:
+                version = "1"
+        photo_url = f"/api/photos/{cid}?v={version}"
+        return contact.model_copy(
+            update={"photo_url": photo_url, "avatar_url": photo_url, "is_unsynced": is_unsynced}
+        )
+
+    external_url: Optional[str] = None
+    if _is_external_http_url(contact.photo_url):
+        external_url = (contact.photo_url or "").strip()
+    elif _is_external_http_url(contact.avatar_url):
+        external_url = (contact.avatar_url or "").strip()
+
+    if external_url:
+        return contact.model_copy(
+            update={"photo_url": external_url, "avatar_url": external_url, "is_unsynced": is_unsynced}
+        )
+    return contact.model_copy(update={"is_unsynced": is_unsynced})
+
+
+def _build_photo_response(contact_id: str) -> Response:
+    if not _is_safe_photo_key(contact_id):
+        raise HTTPException(status_code=400, detail="Invalid contact ID")
+    contact = _find_contact_by_id_str(contact_id)
+    found = _find_cached_photo_file(contact_id, contact)
+    if not found:
+        raise HTTPException(status_code=404, detail="Photo not found")
+    file_path, default_media_type = found
+    try:
+        with open(file_path, "rb") as f:
+            data = f.read()
+    except OSError:
+        raise HTTPException(status_code=404, detail="Photo not found")
+    if not data:
+        raise HTTPException(status_code=404, detail="Photo not found")
+    media_type = _detect_image_media_type(data, default=default_media_type)
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    pending = sync_engine.compute_pending_changes()
+    return {
+        "status": "ok",
+        "pending_changes": pending["pending_changes"],
+        "is_syncing": bool(_is_syncing),
+        "platform": sys.platform,
+    }
 
 
 @app.get("/contacts", response_model=List[CanonicalContact])
+@app.get("/api/contacts", response_model=List[CanonicalContact])
 async def get_contacts():
-    return sync_engine.contacts
+    return [_serialize_contact_with_photo(c) for c in sync_engine.contacts]
+
+
+@app.get("/contacts/{contact_id}", response_model=CanonicalContact)
+@app.get("/api/contacts/{contact_id}", response_model=CanonicalContact)
+async def get_contact(contact_id: UUID):
+    for existing in sync_engine.contacts:
+        if existing.id == contact_id:
+            return _serialize_contact_with_photo(existing)
+    raise HTTPException(status_code=404, detail="Contact not found")
 
 
 @app.post("/contacts", response_model=CanonicalContact)
 async def create_contact(contact: CanonicalContact):
+    now_ts = datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
+    contact.updated_at = now_ts
+    contact.last_modified = now_ts
     sync_engine.contacts.append(contact)
     sync_engine.save_state()
-    return contact
+    return _serialize_contact_with_photo(contact)
 
 
 @app.put("/contacts/{contact_id}", response_model=CanonicalContact)
@@ -917,6 +1232,21 @@ async def update_contact(contact_id: UUID, contact: CanonicalContact):
                     contact.avatar_width = existing.avatar_width
                 if contact.avatar_height is None:
                     contact.avatar_height = existing.avatar_height
+            now_ts = datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
+            contact.updated_at = now_ts
+            contact.last_modified = now_ts
+            if contact.last_pushed_at is None:
+                contact.last_pushed_at = existing.last_pushed_at
+            for pkey, existing_link in (existing.links or {}).items():
+                if pkey in contact.links:
+                    if contact.links[pkey].last_pushed_at is None:
+                        contact.links[pkey].last_pushed_at = existing_link.last_pushed_at
+                    if not contact.links[pkey].read_only and existing_link.read_only:
+                        contact.links[pkey].read_only = existing_link.read_only
+                        if not contact.links[pkey].read_only_reason:
+                            contact.links[pkey].read_only_reason = existing_link.read_only_reason
+                else:
+                    contact.links[pkey] = existing_link
             sync_engine.contacts[i] = contact
             contact_group_set = set(contact.groups or [])
             for grp in groups_db:
@@ -958,23 +1288,28 @@ async def update_contact(contact_id: UUID, contact: CanonicalContact):
                         )
                     except Exception:
                         pass
-            return contact
+            return _serialize_contact_with_photo(contact)
     raise HTTPException(status_code=404, detail="Contact not found")
+
+
+@app.get("/api/photos/{contact_id}")
+async def get_contact_photo(contact_id: str):
+    return _build_photo_response(contact_id)
 
 
 @app.get("/avatars/{contact_id}")
 async def get_contact_avatar(contact_id: str):
     data = read_contact_avatar(contact_id)
-    if not data:
-        raise HTTPException(status_code=404, detail="Avatar not found")
-    return Response(
-        content=data,
-        media_type="image/jpeg",
-        headers={
-            "Cache-Control": "public, max-age=86400",
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
+    if data:
+        return Response(
+            content=data,
+            media_type=_detect_image_media_type(data, default="image/jpeg"),
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    return _build_photo_response(contact_id)
 
 
 @app.post("/contacts/{contact_id}/avatar", response_model=CanonicalContact)
@@ -1002,17 +1337,30 @@ async def upload_contact_avatar(contact_id: UUID, file: UploadFile = File(...)):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid image upload: {exc}")
 
+    try:
+        os.makedirs(PHOTOS_CACHE_DIR, exist_ok=True)
+        direct_photo_path = os.path.join(PHOTOS_CACHE_DIR, f"{target.id}.jpg")
+        tmp_photo_path = f"{direct_photo_path}.tmp"
+        with open(tmp_photo_path, "wb") as f:
+            f.write(saved["orig_bytes"])
+        os.replace(tmp_photo_path, direct_photo_path)
+    except OSError:
+        pass
+
     old_photo = (
         f"{target.avatar_width}x{target.avatar_height} ({target.avatar_source or 'existing'})"
         if (target.avatar_hash and target.avatar_width and target.avatar_height)
         else ("existing photo" if target.avatar_hash else None)
     )
-    target.avatar_url = saved["avatar_url"]
+    target.avatar_url = f"/api/photos/{target.id}?v={saved['avatar_hash'][:12]}"
+    target.photo_url = target.avatar_url
     target.avatar_hash = saved["avatar_hash"]
     target.avatar_width = saved["width"]
     target.avatar_height = saved["height"]
     target.avatar_source = "manual"
-    target.last_modified = datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
+    now_ts = datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
+    target.updated_at = now_ts
+    target.last_modified = now_ts
     sync_engine.save_state()
     cname = contact_display_name(target)
     new_photo = f"{saved['width']}x{saved['height']} (manual)"
@@ -1030,14 +1378,14 @@ async def upload_contact_avatar(contact_id: UUID, file: UploadFile = File(...)):
             "new_value": new_photo,
         }],
     )
-    return target
+    return _serialize_contact_with_photo(target)
 
 
 @app.delete("/contacts/{contact_id}")
 async def delete_contact(contact_id: UUID):
-    sync_engine.contacts = [c for c in sync_engine.contacts if c.id != contact_id]
+    deleted = sync_engine.delete_contacts([contact_id])
     sync_engine.save_state()
-    return {"status": "deleted"}
+    return {"status": "deleted", "deleted_count": deleted}
 
 
 @app.post("/contacts/bulk-delete")
@@ -1060,9 +1408,7 @@ async def bulk_delete_contacts(
             },
         )
 
-    before = len(sync_engine.contacts)
-    sync_engine.contacts = [c for c in sync_engine.contacts if c.id not in unique_ids]
-    deleted = before - len(sync_engine.contacts)
+    deleted = sync_engine.delete_contacts(unique_ids)
     sync_engine.save_state()
     return {"status": "deleted", "deleted_count": deleted}
 
@@ -1107,6 +1453,12 @@ async def import_contacts(payload: ImportContactsRequest):
         if full_name:
             existing_names.append(full_name)
 
+    groups_by_name_lower: Dict[str, ContactGroup] = {
+        (g.name or "").strip().lower(): g
+        for g in groups_db
+        if (g.name or "").strip()
+    }
+
     imported = 0
     skipped = 0
     for candidate in parsed_contacts:
@@ -1125,6 +1477,25 @@ async def import_contacts(payload: ImportContactsRequest):
                     candidate.avatar_source = "import"
                 except Exception:
                     pass
+        for raw_tag in candidate.tags or []:
+            tag_name = str(raw_tag or "").strip()
+            if not tag_name:
+                continue
+            tag_key = tag_name.lower()
+            grp = groups_by_name_lower.get(tag_key)
+            if grp is None:
+                grp = ContactGroup(
+                    name=tag_name,
+                    origin="import",
+                    provider="all",
+                    members=[],
+                )
+                groups_db.append(grp)
+                groups_by_name_lower[tag_key] = grp
+            if candidate.id not in grp.members:
+                grp.members.append(candidate.id)
+            if grp.id not in candidate.groups:
+                candidate.groups.append(grp.id)
         sync_engine.contacts.append(candidate)
         emails, phones, full_name = _contact_match_keys(candidate)
         existing_emails.update(emails)
@@ -1229,7 +1600,12 @@ async def _patch_m365_contact_categories(
 async def _sync_m365_categories_into_groups() -> None:
     """Pull Microsoft Graph contact `categories` into unified `groups_db` (`provider='m365'`)."""
     adapter = sync_engine.adapters.get("m365")
-    if adapter is None or not _is_provider_connected("m365"):
+    account = sync_engine.accounts.get("m365")
+    if (
+        adapter is None
+        or not _is_provider_connected("m365")
+        or (account is not None and account.sync_direction in ("push_only", "push"))
+    ):
         return
     try:
         creds = await sync_engine.ensure_fresh_credentials("m365")
@@ -1256,7 +1632,11 @@ async def _sync_m365_categories_into_groups() -> None:
                     contact = by_remote.get(rid)
                     if contact is None:
                         continue
-                    cats = extract_graph_categories(item)
+                    cats = [
+                        c
+                        for c in extract_graph_categories(item)
+                        if not sync_engine.is_group_tombstoned("m365", c)
+                    ]
                     categories_by_contact[contact.id] = cats
                     apply_graph_categories_to_contact(
                         contact,
@@ -1265,11 +1645,15 @@ async def _sync_m365_categories_into_groups() -> None:
                     )
                 url = payload.get("@odata.nextLink")
 
-        m365_groups = build_contact_groups_from_m365_categories(
-            contacts=sync_engine.contacts,
-            existing_groups=groups_db,
-            categories_by_contact=categories_by_contact,
-        )
+        m365_groups = [
+            grp
+            for grp in build_contact_groups_from_m365_categories(
+                contacts=sync_engine.contacts,
+                existing_groups=groups_db,
+                categories_by_contact=categories_by_contact,
+            )
+            if not sync_engine.is_group_tombstoned("m365", grp.name)
+        ]
         non_m365 = [g for g in groups_db if g.provider != "m365"]
         groups_db[:] = non_m365 + m365_groups
         _deduplicate_groups_by_name()
@@ -1604,24 +1988,26 @@ async def _sync_group_delete_to_single_provider(
     provider: str,
     group: ContactGroup,
     member_contacts: Optional[List[CanonicalContact]] = None,
-) -> None:
+) -> bool:
     if not _is_provider_connected(provider):
-        return
+        return False
     remote_id = _get_group_remote_id(group, provider)
-    if provider != "m365" and not remote_id:
-        return
+    if provider not in ("m365", "macos") and not remote_id:
+        return False
     creds = await sync_engine.ensure_fresh_credentials(provider)
     try:
         if provider == "google" and remote_id:
             adapter = sync_engine.adapters.get("google")
             if adapter is None:
-                return
+                return False
             async with httpx.AsyncClient(timeout=10.0) as client:
                 token = await adapter._resolve_token(client, creds)  # type: ignore[attr-defined]
-                await client.delete(
+                resp = await client.delete(
                     f"https://people.googleapis.com/v1/{remote_id}",
+                    params={"deleteContacts": "false"},
                     headers={"Authorization": f"Bearer {token}"},
                 )
+                return resp.status_code in (200, 204, 404)
         elif provider == "m365":
             targets = member_contacts if member_contacts is not None else [
                 c for c in sync_engine.contacts
@@ -1630,31 +2016,48 @@ async def _sync_group_delete_to_single_provider(
             m365_targets = [c for c in targets if _extract_m365_remote_id(c)]
             if m365_targets:
                 await _patch_m365_contact_categories(m365_targets, exclude_group_id=group.id)
+            return True
         elif provider == "icloud" and remote_id:
             adapter = sync_engine.adapters.get("icloud")
             if adapter is None:
-                return
+                return False
             auth, _ = adapter._auth_and_base(creds)  # type: ignore[attr-defined]
             async with httpx.AsyncClient(auth=auth, timeout=10.0, follow_redirects=True) as client:
-                await client.delete(remote_id)
-        elif provider == "macos" and remote_id:
+                resp = await client.delete(remote_id)
+                return resp.status_code in (200, 204, 404)
+        elif provider == "macos":
             mac_provider = MacOSContactsProvider()
-            await run_in_threadpool(mac_provider.delete_group_sync, remote_id)
+            return bool(
+                await run_in_threadpool(
+                    mac_provider.delete_group_sync,
+                    remote_id or "",
+                    None,
+                    None,
+                    group.name,
+                )
+            )
     except Exception as exc:
         log_event("WARN", provider, "group", f"Group delete sync failed for '{group.name}': {exc}")
-        return
+        return False
+    return False
 
 
 async def _sync_group_delete_to_provider(
     group: ContactGroup,
     member_contacts: Optional[List[CanonicalContact]] = None,
-) -> None:
+) -> List[str]:
     target_providers = _target_providers_for_group(group)
     for prov in (group.remote_ids or {}).keys():
         if prov not in target_providers and _is_provider_connected(prov):
             target_providers.append(prov)
+    if "macos" not in target_providers and _is_provider_connected("macos"):
+        target_providers.append("macos")
+    succeeded: List[str] = []
     for provider in target_providers:
-        await _sync_group_delete_to_single_provider(provider, group, member_contacts)
+        ok = await _sync_group_delete_to_single_provider(provider, group, member_contacts)
+        if ok:
+            succeeded.append(provider)
+    return succeeded
 
 
 def _deduplicate_groups_by_name() -> List[ContactGroup]:
@@ -1684,6 +2087,10 @@ def _deduplicate_groups_by_name() -> List[ContactGroup]:
                 clean_rid = str(grp.remote_id).strip()
                 if clean_rid:
                     merged_remote_ids.setdefault(grp.provider, clean_rid)
+
+        # Preserve origin precedence: sync > import > local
+        origin_rank = {"sync": 2, "import": 1, "local": 0}
+        winning_origin = max(bucket, key=lambda g: origin_rank.get(g.origin, 0)).origin
 
         seen_members: Set[UUID] = set()
         merged_members: List[UUID] = []
@@ -1716,6 +2123,9 @@ def _deduplicate_groups_by_name() -> List[ContactGroup]:
             changed = True
             if primary.provider != "all":
                 primary.provider = "all"
+        if primary.origin != winning_origin:
+            primary.origin = winning_origin
+            changed = True
         if merged_remote_ids != (primary.remote_ids or {}):
             primary.remote_ids = merged_remote_ids
             changed = True
@@ -1801,6 +2211,7 @@ async def create_group(payload: CreateGroupRequest):
     member_uuids = _parse_member_uuids(payload.member_ids)
     new_group = ContactGroup(
         name=name,
+        origin=payload.origin or "local",
         provider=payload.provider or "all",
         members=member_uuids,
     )
@@ -1908,18 +2319,64 @@ async def delete_group(group_id: UUID):
         raise HTTPException(status_code=404, detail="Group not found")
 
     removed_group = groups_db.pop(target_index)
+    tombstone = sync_engine.queue_group_deletion(removed_group)
+    clean_group_name = (removed_group.name or "").strip()
+    if clean_group_name:
+        tombstone.name = clean_group_name
+
+    group_id_str = str(group_id)
     former_members = [
         c for c in sync_engine.contacts
-        if group_id in c.groups or c.id in removed_group.members
+        if group_id in (c.groups or [])
+        or any(str(gid) == group_id_str for gid in (c.groups or []))
+        or c.id in (removed_group.members or [])
     ]
-    await _sync_group_delete_to_provider(removed_group, member_contacts=former_members)
-
+    cleared_contacts = 0
     for contact in sync_engine.contacts:
-        if group_id in contact.groups:
-            contact.groups = [gid for gid in contact.groups if gid != group_id]
+        before_groups = list(contact.groups or [])
+        filtered_groups = [
+            gid for gid in before_groups if gid != group_id and str(gid) != group_id_str
+        ]
+        if len(filtered_groups) != len(before_groups):
+            contact.groups = filtered_groups
+            cleared_contacts += 1
+        raw_group_ids = getattr(contact, "group_ids", None)
+        if isinstance(raw_group_ids, list):
+            filtered_gids = [
+                gid for gid in raw_group_ids if gid != group_id and str(gid) != group_id_str
+            ]
+            if len(filtered_gids) != len(raw_group_ids):
+                setattr(contact, "group_ids", filtered_gids)
 
+    deleted_providers = await _sync_group_delete_to_provider(
+        removed_group, member_contacts=former_members
+    )
+    for prov in deleted_providers:
+        sync_engine._clear_group_tombstone_provider(tombstone, prov)
+
+    log_event(
+        "INFO",
+        "local",
+        "group",
+        f"Deleted local group '{tombstone.name}' (cleared from {cleared_contacts} contact(s), remote deleted: {deleted_providers or 'queued'})",
+        details={
+            "group_id": group_id_str,
+            "name": tombstone.name,
+            "remote_ids": dict(tombstone.remote_ids or {}),
+            "deleted_providers": deleted_providers,
+            "cleared_contacts": cleared_contacts,
+        },
+        category="sync",
+    )
     sync_engine.save_state()
-    return {"status": "deleted", "id": str(group_id)}
+    return {
+        "status": "deleted",
+        "id": group_id_str,
+        "name": tombstone.name,
+        "tombstoned": True,
+        "deleted_providers": deleted_providers,
+        "cleared_contacts": cleared_contacts,
+    }
 
 
 @app.get("/smart-filters", response_model=List[SmartFilter])
@@ -2069,7 +2526,9 @@ async def merge_duplicate_cluster(req: MergeDuplicatesRequest):
             merged.notes = req.resolved_contact.notes
         merged.pinned = req.resolved_contact.pinned or merged.pinned
 
-    merged.last_modified = datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
+    now_ts = datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
+    merged.updated_at = now_ts
+    merged.last_modified = now_ts
     removed_ids = {m.id for m in members if m.id != merged.id}
     new_contacts: List[CanonicalContact] = []
     for c in sync_engine.contacts:
@@ -2164,6 +2623,7 @@ async def get_accounts():
         acc_status, has_creds, is_expired = compute_account_health(acc, creds, _is_token_expired)
         updates: Dict[str, Any] = {
             "status": acc_status,
+            "paused": acc_status == "paused",
             "credentials_present": has_creds,
             "credentials_expired": is_expired,
         }
@@ -2572,7 +3032,11 @@ async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
         raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
 
     sync_direction = config.get("sync_direction", "two_way")
-    enabled = bool(config.get("enabled", True))
+    if "paused" in config and config["paused"] is not None:
+        enabled = not bool(config["paused"])
+    else:
+        enabled = bool(config.get("enabled", True))
+    paused_flag = not enabled
 
     auto_sync_minutes = config.get("auto_sync_minutes", 15)
     push_icloud_contacts = bool(config.get("push_icloud_contacts", False))
@@ -2627,10 +3091,12 @@ async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
         type=provider_key,
         credentials={},
         enabled=enabled,
+        paused=paused_flag,
         sync_direction=sync_direction,
         auto_sync_minutes=auto_sync_minutes,
         push_icloud_contacts=push_icloud_contacts,
         last_error=last_error,
+        status="paused" if paused_flag else None,
         stats=stats,
         bridged_containers=bridged_containers,
     )
@@ -2644,6 +3110,8 @@ async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
         if credentials:
             merged_credentials.update(credentials)
         saved = sync_engine.upsert_account(new_account, credentials=merged_credentials)
+        if enabled and provider_key in _APPLE_MUTUALLY_EXCLUSIVE_PAIRS:
+            _enforce_apple_mutual_exclusion(provider_key)
         _save_credentials_store()
     if provider_key == "macos":
         return saved.model_copy(update={"bridged_containers": bridged_containers})
@@ -2664,6 +3132,28 @@ async def disconnect_account(provider: str):
     return {"status": "disconnected", "provider": provider_key}
 
 
+@app.get("/sync/status")
+@app.get("/api/sync/status")
+async def get_sync_status():
+    summary = sync_engine.compute_pending_changes()
+    return {
+        "status": "syncing" if _is_syncing else "idle",
+        "is_syncing": bool(_is_syncing),
+        "pending_changes": summary["pending_changes"],
+        "unsynced_contacts": summary["unsynced_contacts"],
+        "pending_deleted_contacts": summary["pending_deleted_contacts"],
+        "pending_deleted_groups": summary["pending_deleted_groups"],
+        "active_push_providers": summary["active_push_providers"],
+        "last_synced": summary["last_synced"],
+    }
+
+
+@app.get("/sync/pending")
+@app.get("/api/sync/pending")
+async def get_sync_pending():
+    return sync_engine.compute_pending_details()
+
+
 @app.post("/sync")
 async def run_sync(
     force: bool = Query(default=False),
@@ -2671,106 +3161,119 @@ async def run_sync(
     provider: Optional[str] = Query(default=None),
     body: Optional[SyncRequest] = Body(default=None),
 ):
-    effective_force = force or (body.force if body else False)
-    effective_deletions = max(planned_deletions, body.planned_deletions if body else 0)
-    effective_provider = provider or (body.provider if body else None)
+    global _is_syncing
+    sync_lock = _get_sync_lock()
+    if _is_syncing or sync_lock.locked():
+        raise HTTPException(status_code=409, detail="Sync already in progress")
 
-    backup_settings = load_backup_settings()
-    pre_sync_backups: List[BackupEntry] = []
-    if backup_settings.auto_backup_before_sync:
-        providers_to_snapshot: List[str] = []
-        if effective_provider:
-            norm_provider = effective_provider.strip().lower()
-            if norm_provider in CLOUD_PROVIDERS:
-                providers_to_snapshot.append(norm_provider)
-        else:
-            enabled_providers = [
-                acc.id
-                for acc in sync_engine.accounts.values()
-                if acc.enabled and acc.id in CLOUD_PROVIDERS
-            ]
-            providers_to_snapshot.extend(enabled_providers)
-            for prov in CLOUD_PROVIDERS:
-                if prov not in providers_to_snapshot and filter_contacts_for_provider(
-                    sync_engine.contacts, prov
-                ):
-                    providers_to_snapshot.append(prov)
+    async with sync_lock:
+        if _is_syncing:
+            raise HTTPException(status_code=409, detail="Sync already in progress")
+        _is_syncing = True
+        try:
+            effective_force = force or (body.force if body else False)
+            effective_deletions = max(planned_deletions, body.planned_deletions if body else 0)
+            effective_provider = provider or (body.provider if body else None)
 
-        for prov in providers_to_snapshot:
-            scoped_contacts = filter_contacts_for_provider(sync_engine.contacts, prov)
-            entry = create_provider_snapshot(
-                prov,
-                scoped_contacts,
-                reason="pre_sync",
-                settings=backup_settings,
-            )
-            pre_sync_backups.append(entry)
+            backup_settings = load_backup_settings()
+            pre_sync_backups: List[BackupEntry] = []
+            if backup_settings.auto_backup_before_sync:
+                providers_to_snapshot: List[str] = []
+                if effective_provider:
+                    norm_provider = effective_provider.strip().lower()
+                    if norm_provider in CLOUD_PROVIDERS:
+                        providers_to_snapshot.append(norm_provider)
+                else:
+                    enabled_providers = [
+                        acc.id
+                        for acc in sync_engine.accounts.values()
+                        if acc.enabled and acc.id in CLOUD_PROVIDERS
+                    ]
+                    providers_to_snapshot.extend(enabled_providers)
+                    for prov in CLOUD_PROVIDERS:
+                        if prov not in providers_to_snapshot and filter_contacts_for_provider(
+                            sync_engine.contacts, prov
+                        ):
+                            providers_to_snapshot.append(prov)
 
-        unified_entry = create_provider_snapshot(
-            "unified",
-            sync_engine.contacts,
-            reason="pre_sync",
-            settings=backup_settings,
-        )
-        pre_sync_backups.append(unified_entry)
+                for prov in providers_to_snapshot:
+                    scoped_contacts = filter_contacts_for_provider(sync_engine.contacts, prov)
+                    entry = create_provider_snapshot(
+                        prov,
+                        scoped_contacts,
+                        reason="pre_sync",
+                        settings=backup_settings,
+                    )
+                    pre_sync_backups.append(entry)
 
-    try:
-        result = await sync_engine.sync(
-            force=effective_force,
-            planned_deletions=effective_deletions,
-            provider_filter=effective_provider,
-        )
-    except MassDeletionBlockedError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
+                unified_entry = create_provider_snapshot(
+                    "unified",
+                    sync_engine.contacts,
+                    reason="pre_sync",
+                    settings=backup_settings,
+                )
+                pre_sync_backups.append(unified_entry)
 
-    if effective_provider in (None, "m365") and _is_provider_connected("m365"):
-        await _sync_m365_categories_into_groups()
+            try:
+                result = await sync_engine.sync(
+                    force=effective_force,
+                    planned_deletions=effective_deletions,
+                    provider_filter=effective_provider,
+                    manual=True,
+                )
+            except MassDeletionBlockedError as exc:
+                raise HTTPException(status_code=409, detail=str(exc))
 
-    if pre_sync_backups:
-        result["pre_sync_backups"] = [entry.model_dump(mode="json") for entry in pre_sync_backups]
-        _record_activity(
-            "backup",
-            f"Pre-sync snapshots saved ({len(pre_sync_backups)} partition(s))",
-            counts={"contacts": len(sync_engine.contacts), "snapshots": len(pre_sync_backups)},
-            details={
-                "trigger": "sync",
-                "providers": [entry.provider for entry in pre_sync_backups],
-                "filenames": [entry.filename for entry in pre_sync_backups],
-            },
-        )
-    else:
-        backup_path = result.get("backup_path")
-        if backup_path:
+            if effective_provider in (None, "m365") and _is_provider_connected("m365"):
+                await _sync_m365_categories_into_groups()
+
+            if pre_sync_backups:
+                result["pre_sync_backups"] = [entry.model_dump(mode="json") for entry in pre_sync_backups]
+                _record_activity(
+                    "backup",
+                    f"Pre-sync snapshots saved ({len(pre_sync_backups)} partition(s))",
+                    counts={"contacts": len(sync_engine.contacts), "snapshots": len(pre_sync_backups)},
+                    details={
+                        "trigger": "sync",
+                        "providers": [entry.provider for entry in pre_sync_backups],
+                        "filenames": [entry.filename for entry in pre_sync_backups],
+                    },
+                )
+            else:
+                backup_path = result.get("backup_path")
+                if backup_path:
+                    _record_activity(
+                        "backup",
+                        f"Pre-sync backup saved ({os.path.basename(backup_path)})",
+                        counts={"contacts": len(sync_engine.contacts)},
+                        details={"filename": os.path.basename(backup_path), "trigger": "sync"},
+                    )
+
+            totals = result.get("totals") or {}
+            pulled = int(totals.get("pulled", 0))
+            pushed = int(totals.get("pushed", 0))
+            conflicts = int(totals.get("conflicts", 0))
+            deleted = int(totals.get("deleted", 0))
+            active_accounts = int(result.get("active_accounts", 0))
+            target_label = effective_provider or "all accounts"
             _record_activity(
-                "backup",
-                f"Pre-sync backup saved ({os.path.basename(backup_path)})",
-                counts={"contacts": len(sync_engine.contacts)},
-                details={"filename": os.path.basename(backup_path), "trigger": "sync"},
+                "sync",
+                f"Synced {target_label}: {pulled} pulled, {pushed} pushed, {conflicts} conflicts",
+                counts={
+                    "pulled": pulled,
+                    "pushed": pushed,
+                    "conflicts": conflicts,
+                    "deleted": deleted,
+                    "active_accounts": active_accounts,
+                },
+                details={
+                    "provider": effective_provider,
+                    "status": result.get("status", "completed"),
+                },
             )
-
-    totals = result.get("totals") or {}
-    pulled = int(totals.get("pulled", 0))
-    pushed = int(totals.get("pushed", 0))
-    conflicts = int(totals.get("conflicts", 0))
-    deleted = int(totals.get("deleted", 0))
-    active_accounts = int(result.get("active_accounts", 0))
-    target_label = effective_provider or "all accounts"
-    _record_activity(
-        "sync",
-        f"Synced {target_label}: {pulled} pulled, {pushed} pushed, {conflicts} conflicts",
-        counts={
-            "pulled": pulled,
-            "pushed": pushed,
-            "conflicts": conflicts,
-            "deleted": deleted,
-            "active_accounts": active_accounts,
-        },
-        details={
-            "provider": effective_provider,
-            "status": result.get("status", "completed"),
-        },
-    )
-    return result
+            return result
+        finally:
+            _is_syncing = False
 
 
 @app.get("/activity", response_model=List[ActivityEvent])

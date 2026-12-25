@@ -1,9 +1,11 @@
 import React from 'react';
 import { Filter, Unlink2, X } from 'lucide-react';
+import { ContactGroup } from '../types';
 import {
   ColumnFilterKey,
   ColumnFilters,
   describeActiveColumnFilters,
+  EMPTY_GROUPS_FILTER,
   EMPTY_SOURCES_FILTER,
   EMPTY_TEXT_FILTER,
   hasActiveColumnFilters,
@@ -25,7 +27,7 @@ const SOURCE_FILTER_META: Record<Exclude<SourceFilterId, ''>, { label: string; p
     pillCls: 'bg-sky-50/90 dark:bg-sky-500/15 text-sky-700 dark:text-sky-300 ring-sky-200/90 dark:ring-sky-500/35',
   },
   macos: {
-    label: 'macOS',
+    label: 'macOS (Local)',
     pillCls: 'bg-slate-100/90 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 ring-slate-200/90 dark:ring-slate-700/80',
   },
   single_source: {
@@ -38,6 +40,7 @@ interface ActiveFiltersBarProps {
   resultCount: number;
   activeSourceFilter: SourceFilterId;
   columnFilters: ColumnFilters;
+  groups?: ContactGroup[];
   onClearSourceFilter?: () => void;
   onChangeColumnFilters?: (next: ColumnFilters) => void;
   onClearColumnFilters?: () => void;
@@ -47,6 +50,7 @@ export const ActiveFiltersBar: React.FC<ActiveFiltersBarProps> = ({
   resultCount,
   activeSourceFilter,
   columnFilters,
+  groups = [],
   onClearSourceFilter,
   onChangeColumnFilters,
   onClearColumnFilters,
@@ -55,7 +59,7 @@ export const ActiveFiltersBar: React.FC<ActiveFiltersBarProps> = ({
   const colActive = hasActiveColumnFilters(columnFilters);
   if (!activeSourceMeta && !colActive) return null;
 
-  const columnPills = describeActiveColumnFilters(columnFilters).filter(
+  const columnPills = describeActiveColumnFilters(columnFilters, groups).filter(
     (pill) => !(pill.key === 'sources' && activeSourceMeta),
   );
 
@@ -63,6 +67,8 @@ export const ActiveFiltersBar: React.FC<ActiveFiltersBarProps> = ({
     if (!onChangeColumnFilters) return;
     if (key === 'sources') {
       onChangeColumnFilters({ ...columnFilters, sources: { ...EMPTY_SOURCES_FILTER, providers: [] } });
+    } else if (key === 'groups') {
+      onChangeColumnFilters({ ...columnFilters, groups: { ...EMPTY_GROUPS_FILTER, groupIds: [] } });
     } else {
       onChangeColumnFilters({ ...columnFilters, [key]: { ...EMPTY_TEXT_FILTER } });
     }

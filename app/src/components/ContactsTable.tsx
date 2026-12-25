@@ -1,22 +1,62 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, ArrowUpDown, GitMerge, Pin, Plus, Trash2, Users, X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDown, ArrowUp, ArrowUpDown, ChevronLeft, ChevronRight, GitMerge, Pin, Plus, Trash2, Users, X } from 'lucide-react';
 import { CanonicalContact, ContactGroup, ViewPreferences } from '../types';
 import { SourceFilterId } from '../smartFilterUtils';
 import {
   ColumnFilterKey,
   ColumnFilters,
   createEmptyColumnFilters,
+  GroupsColumnFilter,
   hasActiveColumnFilters,
   SourcesColumnFilter,
   TextColumnFilter,
   TextColumnKey,
 } from '../columnFilterUtils';
+import {
+  ColumnId,
+  DEFAULT_VISIBLE_COLUMNS,
+  getContactAddressSummary,
+  getContactCity,
+  getContactCountry,
+  getContactGroupEntries,
+  getContactRegion,
+  getContactUpdatedMs,
+  normalizeVisibleColumns,
+} from '../tableColumns';
+import {
+  ACTIONS_COLUMN_WIDTH,
+  CHECKBOX_COLUMN_WIDTH,
+  clampColumnWidth,
+  COLUMN_WIDTH_SPECS,
+  ColumnWidths,
+  computeRenderedColumnWidths,
+} from '../tableColumnWidths';
 import { ContactAvatar } from './ContactAvatar';
-import { ProviderBadges } from './InspectorHelpers';
 import { ActiveFiltersBar } from './ActiveFiltersBar';
 import { ColumnFilterTrigger } from './ColumnFilterPopover';
+import { ColumnsPickerButton } from './ColumnsPickerPopover';
+import { ContactExtraCell } from './ContactTableCells';
+import {
+  applyInlineEdit,
+  getInlineFieldValue,
+  InlineEditableCell,
+  InlineEditField,
+} from './InlineEditableCell';
 
-export type SortField = 'name' | 'company' | 'email' | 'phone' | 'updated_at';
+export type SortField =
+  | 'name'
+  | 'company'
+  | 'email'
+  | 'phone'
+  | 'groups'
+  | 'city'
+  | 'region'
+  | 'country'
+  | 'address'
+  | 'title'
+  | 'birthday'
+  | 'notes'
+  | 'updated_at';
 const EMPTY_COL_FILTERS = createEmptyColumnFilters();
 
 interface ContactsTableProps {
@@ -26,6 +66,12 @@ interface ContactsTableProps {
   compact?: boolean;
   isWide?: boolean;
   viewPrefs?: ViewPreferences;
+  visibleColumns?: ColumnId[];
+  onToggleColumn?: (col: ColumnId) => void;
+  onResetColumns?: () => void;
+  columnWidths?: ColumnWidths;
+  onResizeColumn?: (col: ColumnId, width: number) => void;
+  onResetColumnWidth?: (col: ColumnId) => void;
   groups?: ContactGroup[];
   directICloudEnabled?: boolean;
   activeSourceFilter?: SourceFilterId;
@@ -37,6 +83,7 @@ interface ContactsTableProps {
   onToggleCheck: (contactId: string) => void;
   onToggleCheckAll: () => void;
   onTogglePin: (contact: CanonicalContact) => void;
+  onInlineUpdate?: (updated: CanonicalContact) => Promise<void> | void;
   onCreateNew: () => void;
   onBulkAddToGroup?: (groupId: string) => void;
   onCreateGroupForSelected?: () => void;
@@ -61,48 +108,263 @@ const firstLetter = (c: CanonicalContact, fmt: ViewPreferences['nameFormat']) =>
   return ch >= 'A' && ch <= 'Z' ? ch : '#';
 };
 
-const sortKey = (c: CanonicalContact, field: SortField, fmt: ViewPreferences['nameFormat']): string => {
-  if (field === 'company') return (c.company ?? '').toLowerCase();
-  if (field === 'email') return (c.emails[0]?.email ?? '').toLowerCase();
-  if (field === 'phone') return (c.phones[0]?.number ?? '').toLowerCase();
-  return formatName(c, fmt).toLowerCase();
+const sortKey = (
+  c: CanonicalContact,
+  field: SortField,
+  fmt: ViewPreferences['nameFormat'],
+  groups: ContactGroup[],
+): string => {
+  switch (field) {
+    case 'company':
+      return (c.company ?? '').toLowerCase();
+    case 'email':
+      return (c.emails[0]?.email ?? '').toLowerCase();
+    case 'phone':
+      return (c.phones[0]?.number ?? '').toLowerCase();
+    case 'groups':
+      return getContactGroupEntries(c, groups).map((g) => g.name).join(', ').toLowerCase();
+    case 'city':
+      return getContactCity(c).toLowerCase();
+    case 'region':
+      return getContactRegion(c).toLowerCase();
+    case 'country':
+      return getContactCountry(c).toLowerCase();
+    case 'address':
+      return getContactAddressSummary(c).toLowerCase();
+    case 'title':
+      return (c.title ?? '').toLowerCase();
+    case 'birthday':
+      return (c.birthday ?? '').toLowerCase();
+    case 'notes':
+      return (c.notes ?? '').toLowerCase();
+    default:
+      return formatName(c, fmt).toLowerCase();
+  }
 };
 
 export const ContactsTable: React.FC<ContactsTableProps> = ({
-  contacts, selectedId, checkedIds, compact = false, isWide = false, viewPrefs = DEFAULT_PREFS, groups = [],
+  contacts, selectedId, checkedIds, viewPrefs = DEFAULT_PREFS,
+  visibleColumns = DEFAULT_VISIBLE_COLUMNS, onToggleColumn, onResetColumns,
+  columnWidths = {}, onResizeColumn, onResetColumnWidth, groups = [],
   directICloudEnabled = false, activeSourceFilter = '', onClearSourceFilter,
   columnFilters = EMPTY_COL_FILTERS, onChangeColumnFilters, onClearColumnFilters,
-  onSelectContact, onToggleCheck, onToggleCheckAll, onTogglePin, onCreateNew,
+  onSelectContact, onToggleCheck, onToggleCheckAll, onTogglePin, onInlineUpdate, onCreateNew,
   onBulkAddToGroup, onCreateGroupForSelected, onBulkDelete, onMergeSelected, onClearChecked,
 }) => {
   const [sortField, setSortField] = useState<SortField>(viewPrefs.sortBy);
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>(viewPrefs.sortBy === 'updated_at' ? 'desc' : 'asc');
   const [openFilterCol, setOpenFilterCol] = useState<ColumnFilterKey | null>(null);
+  const [editingCell, setEditingCell] = useState<{ contactId: string; field: InlineEditField } | null>(null);
+  const [inlineSaving, setInlineSaving] = useState(false);
+  const [containerWidth, setContainerWidth] = useState(0);
+  const [resizingCol, setResizingCol] = useState<ColumnId | null>(null);
+  const [hScroll, setHScroll] = useState({ left: 0, client: 0, total: 0 });
   const rowRefs = useRef<Record<string, HTMLTableRowElement | null>>({});
-  const showExtraCols = isWide || !compact;
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const hTrackRef = useRef<HTMLDivElement | null>(null);
+  const headerRefs = useRef<Partial<Record<ColumnId, HTMLTableCellElement | null>>>({});
+  const clickTimerRef = useRef<number | null>(null);
+
+  const activeColumns = useMemo<ColumnId[]>(
+    () => normalizeVisibleColumns(visibleColumns),
+    [visibleColumns],
+  );
+
+  const extraColumns = useMemo<Exclude<ColumnId, 'name'>[]>(
+    () => activeColumns.filter((col): col is Exclude<ColumnId, 'name'> => col !== 'name'),
+    [activeColumns],
+  );
+
+  const showingTitleColumn = extraColumns.includes('title');
+
+  const { widths: colWidths, tableWidth } = useMemo(
+    () => computeRenderedColumnWidths(activeColumns, columnWidths, containerWidth, Boolean(onToggleColumn)),
+    [activeColumns, columnWidths, containerWidth, onToggleColumn],
+  );
+
+  const syncHScroll = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const left = el.scrollLeft;
+    const client = el.clientWidth;
+    const total = el.scrollWidth;
+    setHScroll((prev) =>
+      prev.left === left && prev.client === client && prev.total === total
+        ? prev
+        : { left, client, total },
+    );
+  }, []);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const measure = () => {
+      setContainerWidth(el.clientWidth);
+      syncHScroll();
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', measure);
+      return () => window.removeEventListener('resize', measure);
+    }
+    const obs = new ResizeObserver((entries) => {
+      const next = entries[0]?.contentRect?.width ?? el.clientWidth;
+      setContainerWidth(Math.round(next));
+      syncHScroll();
+    });
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [syncHScroll]);
+
+  useEffect(() => {
+    syncHScroll();
+  }, [tableWidth, activeColumns, syncHScroll]);
+
+  const canScrollH = hScroll.total > hScroll.client + 2;
+  const maxScrollLeft = Math.max(1, hScroll.total - hScroll.client);
+  const thumbWidthPct = canScrollH
+    ? Math.max(12, Math.min(100, (hScroll.client / Math.max(1, hScroll.total)) * 100))
+    : 100;
+  const thumbLeftPct = canScrollH
+    ? Math.min(100 - thumbWidthPct, (hScroll.left / maxScrollLeft) * (100 - thumbWidthPct))
+    : 0;
+
+  const scrollHorizontallyBy = (delta: number) => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    el.scrollBy({ left: delta, behavior: 'smooth' });
+  };
+
+  const handleHTrackMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    const el = scrollContainerRef.current;
+    const track = hTrackRef.current;
+    if (!el || !track || !canScrollH) return;
+    e.preventDefault();
+    const rect = track.getBoundingClientRect();
+    const trackW = Math.max(1, rect.width);
+    const thumbPx = (thumbWidthPct / 100) * trackW;
+    const usableTrack = Math.max(1, trackW - thumbPx);
+
+    const jumpToClientX = (clientX: number) => {
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left - thumbPx / 2) / usableTrack));
+      el.scrollLeft = ratio * maxScrollLeft;
+    };
+
+    jumpToClientX(e.clientX);
+    const onMove = (ev: MouseEvent) => jumpToClientX(ev.clientX);
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const startColumnResize = (e: React.MouseEvent, col: ColumnId) => {
+    if (!onResizeColumn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const measured = headerRefs.current[col]?.getBoundingClientRect().width;
+    const startWidth = measured && measured > 0
+      ? measured
+      : (colWidths[col] ?? COLUMN_WIDTH_SPECS[col].defaultWidth);
+
+    setResizingCol(col);
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
+    const onMouseMove = (moveEv: MouseEvent) => {
+      const nextW = clampColumnWidth(col, startWidth + (moveEv.clientX - startX));
+      onResizeColumn(col, nextW);
+    };
+
+    const onMouseUp = () => {
+      setResizingCol(null);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+  };
 
   useEffect(() => {
     setSortField(viewPrefs.sortBy);
     setSortDir(viewPrefs.sortBy === 'updated_at' ? 'desc' : 'asc');
   }, [viewPrefs.sortBy]);
-
   useEffect(() => {
     if (!selectedId) return;
     const el = rowRefs.current[selectedId];
     if (el) el.scrollIntoView({ block: 'nearest' });
   }, [selectedId]);
 
+  useEffect(() => {
+    return () => {
+      if (clickTimerRef.current !== null) window.clearTimeout(clickTimerRef.current);
+    };
+  }, []);
+
+  const clearPendingRowClick = () => {
+    if (clickTimerRef.current !== null) {
+      window.clearTimeout(clickTimerRef.current);
+      clickTimerRef.current = null;
+    }
+  };
+
+  const handleEditableCellClick = (e: React.MouseEvent, contact: CanonicalContact) => {
+    e.stopPropagation();
+    clearPendingRowClick();
+    if (e.detail >= 2) return;
+    clickTimerRef.current = window.setTimeout(() => {
+      clickTimerRef.current = null;
+      onSelectContact(contact);
+    }, 180);
+  };
+
+  const handleStartInlineEdit = (contactId: string, field: InlineEditField) => {
+    clearPendingRowClick();
+    setEditingCell({ contactId, field });
+  };
+
+  const handleCancelInlineEdit = () => {
+    setEditingCell(null);
+  };
+
+  const handleCommitInlineEdit = async (
+    contact: CanonicalContact,
+    field: InlineEditField,
+    nextValue: string,
+  ) => {
+    setEditingCell(null);
+    if (!onInlineUpdate) return;
+    const updated = applyInlineEdit(contact, field, nextValue, viewPrefs.nameFormat);
+    if (!updated) return;
+    setInlineSaving(true);
+    try {
+      await onInlineUpdate(updated);
+    } finally {
+      setInlineSaving(false);
+    }
+  };
+
   const sorted = useMemo(() => {
     const dir = sortDir === 'asc' ? 1 : -1;
     return [...contacts].sort((a, b) => {
       if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
       if (sortField === 'updated_at') {
-        const diff = (a.last_modified ?? 0) - (b.last_modified ?? 0);
+        const diff = getContactUpdatedMs(a) - getContactUpdatedMs(b);
         if (diff !== 0) return diff * dir;
       }
-      return sortKey(a, sortField, viewPrefs.nameFormat).localeCompare(sortKey(b, sortField, viewPrefs.nameFormat)) * dir;
+      return sortKey(a, sortField, viewPrefs.nameFormat, groups).localeCompare(
+        sortKey(b, sortField, viewPrefs.nameFormat, groups),
+      ) * dir;
     });
-  }, [contacts, sortField, sortDir, viewPrefs.nameFormat]);
+  }, [contacts, sortField, sortDir, viewPrefs.nameFormat, groups]);
 
   const firstIndexByLetter = useMemo(() => {
     const map: Record<string, string> = {};
@@ -136,32 +398,156 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
   const updateTextFilter = (key: TextColumnKey, next: TextColumnFilter) => {
     onChangeColumnFilters?.({ ...columnFilters, [key]: next });
   };
+  const updateGroupsFilter = (next: GroupsColumnFilter) => {
+    onChangeColumnFilters?.({ ...columnFilters, groups: next });
+  };
   const updateSourcesFilter = (next: SourcesColumnFilter) => {
     onChangeColumnFilters?.({ ...columnFilters, sources: next });
   };
-  const renderTextColHeader = (key: TextColumnKey, label: string) => (
-    <div className="inline-flex items-center gap-1">
-      <button
-        type="button"
-        onClick={() => handleSort(key)}
-        className="inline-flex items-center gap-1 hover:text-slate-800 dark:hover:text-slate-100 transition-colors"
-      >
-        <span>{label}</span>
-        {renderSortIcon(key)}
-      </button>
-      {onChangeColumnFilters && (
-        <ColumnFilterTrigger
-          column={key}
-          label={label}
-          isOpen={openFilterCol === key}
-          textFilter={columnFilters[key]}
-          onToggle={() => toggleFilterCol(key)}
-          onClose={() => setOpenFilterCol(null)}
-          onChangeTextFilter={(next) => updateTextFilter(key, next)}
-        />
-      )}
-    </div>
+  const handleClickGroupPill = (groupId: string) => {
+    if (!onChangeColumnFilters) return;
+    const currentIds = columnFilters.groups.groupIds;
+    const nextIds = currentIds.includes(groupId)
+      ? currentIds.filter((id) => id !== groupId)
+      : [...currentIds, groupId];
+    updateGroupsFilter({
+      ...columnFilters.groups,
+      presence: nextIds.length > 0 && columnFilters.groups.presence === 'empty' ? 'all' : columnFilters.groups.presence,
+      groupIds: nextIds,
+    });
+  };
+
+  const renderSortButton = (field: SortField, label: string) => (
+    <button
+      type="button"
+      onClick={() => handleSort(field)}
+      className="inline-flex items-center gap-1 whitespace-nowrap hover:text-slate-800 dark:hover:text-slate-100 transition-colors"
+    >
+      <span>{label}</span>
+      {renderSortIcon(field)}
+    </button>
   );
+
+  const renderTextColHeader = (key: TextColumnKey, label: string, sortBy?: SortField) => {
+    const field: SortField = sortBy ?? (key === 'updated' ? 'updated_at' : key);
+    return (
+      <div className="inline-flex items-center gap-1">
+        {renderSortButton(field, label)}
+        {onChangeColumnFilters && (
+          <ColumnFilterTrigger
+            column={key}
+            label={label}
+            isOpen={openFilterCol === key}
+            textFilter={columnFilters[key]}
+            onToggle={() => toggleFilterCol(key)}
+            onClose={() => setOpenFilterCol(null)}
+            onChangeTextFilter={(next) => updateTextFilter(key, next)}
+          />
+        )}
+      </div>
+    );
+  };
+
+  const headerCellCls = 'relative group/th py-2 px-2 bg-[#F8FAFC] dark:bg-[#0B0F17] border-b border-slate-200/80 dark:border-slate-800 whitespace-nowrap';
+
+  const renderResizeHandle = (col: ColumnId, label: string) => (
+    onResizeColumn ? (
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label={`Resize ${label} column`}
+        title="Drag to resize · Double-click to reset"
+        onClick={(e) => e.stopPropagation()}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          onResetColumnWidth?.(col);
+        }}
+        onMouseDown={(e) => startColumnResize(e, col)}
+        className="absolute top-0 right-0 bottom-0 w-2 -mr-1 z-20 cursor-col-resize select-none group/resize flex items-center justify-center"
+      >
+        <span
+          className={`w-[2px] h-4 rounded-full transition-colors ${
+            resizingCol === col
+              ? 'bg-[#2563EB]'
+              : 'bg-transparent group-hover/th:bg-slate-300/80 dark:group-hover/th:bg-slate-700/80 group-hover/resize:bg-[#2563EB]'
+          }`}
+        />
+      </div>
+    ) : null
+  );
+
+  const renderExtraHeader = (col: Exclude<ColumnId, 'name'>) => {
+    const setHeaderRef = (el: HTMLTableCellElement | null) => {
+      headerRefs.current[col] = el;
+    };
+    switch (col) {
+      case 'company':
+        return <th ref={setHeaderRef} key={col} className={headerCellCls}>{renderTextColHeader('company', 'Company')}{renderResizeHandle(col, 'Company')}</th>;
+      case 'email':
+        return <th ref={setHeaderRef} key={col} className={headerCellCls}>{renderTextColHeader('email', 'Email')}{renderResizeHandle(col, 'Email')}</th>;
+      case 'phone':
+        return <th ref={setHeaderRef} key={col} className={headerCellCls}>{renderTextColHeader('phone', 'Phone')}{renderResizeHandle(col, 'Phone')}</th>;
+      case 'groups':
+        return (
+          <th ref={setHeaderRef} key={col} className={headerCellCls}>
+            <div className="inline-flex items-center gap-1">
+              {renderSortButton('groups', 'Groups / Lists')}
+              {onChangeColumnFilters && (
+                <ColumnFilterTrigger
+                  column="groups"
+                  label="Groups / Lists"
+                  isOpen={openFilterCol === 'groups'}
+                  groupsFilter={columnFilters.groups}
+                  groups={groups}
+                  onToggle={() => toggleFilterCol('groups')}
+                  onClose={() => setOpenFilterCol(null)}
+                  onChangeGroupsFilter={updateGroupsFilter}
+                />
+              )}
+            </div>
+            {renderResizeHandle(col, 'Groups / Lists')}
+          </th>
+        );
+      case 'city':
+        return <th ref={setHeaderRef} key={col} className={headerCellCls}>{renderTextColHeader('city', 'City')}{renderResizeHandle(col, 'City')}</th>;
+      case 'region':
+        return <th ref={setHeaderRef} key={col} className={headerCellCls}>{renderTextColHeader('region', 'State / Province')}{renderResizeHandle(col, 'State / Province')}</th>;
+      case 'country':
+        return <th ref={setHeaderRef} key={col} className={headerCellCls}>{renderTextColHeader('country', 'Country')}{renderResizeHandle(col, 'Country')}</th>;
+      case 'address':
+        return <th ref={setHeaderRef} key={col} className={headerCellCls}>{renderTextColHeader('address', 'Address')}{renderResizeHandle(col, 'Address')}</th>;
+      case 'title':
+        return <th ref={setHeaderRef} key={col} className={headerCellCls}>{renderTextColHeader('title', 'Job Title')}{renderResizeHandle(col, 'Job Title')}</th>;
+      case 'birthday':
+        return <th ref={setHeaderRef} key={col} className={headerCellCls}>{renderTextColHeader('birthday', 'Birthday')}{renderResizeHandle(col, 'Birthday')}</th>;
+      case 'notes':
+        return <th ref={setHeaderRef} key={col} className={headerCellCls}>{renderTextColHeader('notes', 'Notes')}{renderResizeHandle(col, 'Notes')}</th>;
+      case 'updated':
+        return <th ref={setHeaderRef} key={col} className={headerCellCls}>{renderTextColHeader('updated', 'Last Updated', 'updated_at')}{renderResizeHandle(col, 'Last Updated')}</th>;
+      case 'sources':
+        return (
+          <th ref={setHeaderRef} key={col} className="relative group/th py-2 pl-2 pr-3 text-right bg-[#F8FAFC] dark:bg-[#0B0F17] border-b border-slate-200/80 dark:border-slate-800 whitespace-nowrap">
+            <div className="inline-flex items-center justify-end gap-1">
+              <span>Sources</span>
+              {onChangeColumnFilters && (
+                <ColumnFilterTrigger
+                  column="sources"
+                  label="Sources"
+                  align="right"
+                  isOpen={openFilterCol === 'sources'}
+                  sourcesFilter={columnFilters.sources}
+                  onToggle={() => toggleFilterCol('sources')}
+                  onClose={() => setOpenFilterCol(null)}
+                  onChangeSourcesFilter={updateSourcesFilter}
+                />
+              )}
+            </div>
+            {renderResizeHandle(col, 'Sources')}
+          </th>
+        );
+    }
+  };
+
   const allChecked = sorted.length > 0 && sorted.every((c) => checkedIds.has(c.id));
 
   return (
@@ -170,6 +556,7 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
         resultCount={sorted.length}
         activeSourceFilter={activeSourceFilter}
         columnFilters={columnFilters}
+        groups={groups}
         onClearSourceFilter={onClearSourceFilter}
         onChangeColumnFilters={onChangeColumnFilters}
         onClearColumnFilters={onClearColumnFilters}
@@ -232,11 +619,25 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
       )}
 
       <div className="relative flex-1 flex min-w-0 min-h-0 overflow-hidden">
-        <div className="flex-1 overflow-auto custom-scrollbar">
-          <table className="w-full text-left border-collapse">
-            <thead className="sticky top-0 z-10 bg-[#F8FAFC]/95 dark:bg-[#0B0F17]/95 backdrop-blur-sm border-b border-slate-200/80 dark:border-slate-800">
+        <div
+          ref={scrollContainerRef}
+          onScroll={syncHScroll}
+          className="flex-1 min-w-0 overflow-x-auto overflow-y-auto custom-scrollbar"
+        >
+          <table
+            style={{ width: `${tableWidth}px`, minWidth: `${tableWidth}px` }}
+            className="table-fixed text-left border-separate border-spacing-0"
+          >
+            <colgroup>
+              <col style={{ width: `${CHECKBOX_COLUMN_WIDTH}px` }} />
+              {activeColumns.map((col) => (
+                <col key={col} style={{ width: `${colWidths[col]}px` }} />
+              ))}
+              {onToggleColumn && <col style={{ width: `${ACTIONS_COLUMN_WIDTH}px` }} />}
+            </colgroup>
+            <thead className="sticky top-0 z-20 bg-[#F8FAFC] dark:bg-[#0B0F17]">
               <tr className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
-                <th className="py-2 pl-3 pr-1.5 w-8">
+                <th className="sticky left-0 z-30 py-2 pl-3 pr-1.5 w-9 min-w-[36px] bg-[#F8FAFC] dark:bg-[#0B0F17] border-b border-slate-200/80 dark:border-slate-800">
                   <input
                     type="checkbox"
                     checked={allChecked}
@@ -245,52 +646,39 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
                     className="rounded border-slate-300 dark:border-slate-700 text-blue-600 dark:text-blue-400 focus:ring-blue-500/30"
                   />
                 </th>
-                <th className="py-2 px-2">
+                <th
+                  ref={(el) => { headerRefs.current.name = el; }}
+                  className="sticky left-9 z-30 group/th py-2 px-2 bg-[#F8FAFC] dark:bg-[#0B0F17] border-b border-r border-slate-200/80 dark:border-slate-800 whitespace-nowrap"
+                >
                   {renderTextColHeader('name', 'Name')}
+                  {renderResizeHandle('name', 'Name')}
                 </th>
-                {showExtraCols && (
-                  <>
-                    <th className="py-2 px-2">
-                      {renderTextColHeader('company', 'Company')}
-                    </th>
-                    <th className="py-2 px-2">
-                      {renderTextColHeader('email', 'Email')}
-                    </th>
-                    <th className="py-2 px-2">
-                      {renderTextColHeader('phone', 'Phone')}
-                    </th>
-                  </>
+                {extraColumns.map((col) => renderExtraHeader(col))}
+                {onToggleColumn && (
+                  <th className="sticky right-0 z-30 py-2 pl-2 pr-3 text-right whitespace-nowrap bg-[#F8FAFC] dark:bg-[#0B0F17] border-b border-l border-slate-200/80 dark:border-slate-800">
+                    <ColumnsPickerButton
+                      visibleColumns={visibleColumns}
+                      onToggleColumn={onToggleColumn}
+                      onResetColumns={onResetColumns}
+                    />
+                  </th>
                 )}
-                <th className="py-2 pl-2 pr-3 text-right">
-                  <div className="inline-flex items-center justify-end gap-1">
-                    {showExtraCols ? (
-                      <span>Sources</span>
-                    ) : (
-                      <span className="tabular-nums text-slate-400 dark:text-slate-500">{sorted.length}</span>
-                    )}
-                    {onChangeColumnFilters && (
-                      <ColumnFilterTrigger
-                        column="sources"
-                        label="Sources"
-                        align="right"
-                        isOpen={openFilterCol === 'sources'}
-                        sourcesFilter={columnFilters.sources}
-                        onToggle={() => toggleFilterCol('sources')}
-                        onClose={() => setOpenFilterCol(null)}
-                        onChangeSourcesFilter={updateSourcesFilter}
-                      />
-                    )}
-                  </div>
-                </th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100/90 dark:divide-slate-800/80">
+            <tbody>
               {sorted.map((contact) => {
                 const isSelected = selectedId === contact.id;
                 const isChecked = checkedIds.has(contact.id);
                 const displayName = formatName(contact, viewPrefs.nameFormat);
                 const primaryEmail = contact.emails[0]?.email ?? '';
                 const primaryPhone = contact.phones[0]?.number ?? '';
+                const rowEditingField = editingCell?.contactId === contact.id ? editingCell.field : null;
+                const isEditingName = rowEditingField === 'name';
+                const stickyRowBg = isSelected
+                  ? 'bg-blue-50 dark:bg-[#172540]'
+                  : isChecked
+                    ? 'bg-slate-50 dark:bg-slate-900'
+                    : 'bg-white dark:bg-[#111827] group-hover:bg-slate-50 dark:group-hover:bg-slate-800';
                 return (
                   <tr
                     key={contact.id}
@@ -298,13 +686,18 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
                     onClick={() => onSelectContact(contact)}
                     className={`group cursor-pointer transition-colors ${
                       isSelected
-                        ? 'bg-blue-50/55 dark:bg-blue-500/15 shadow-[inset_2px_0_0_#2563EB]'
+                        ? 'bg-blue-50 dark:bg-[#172540]'
                         : isChecked
-                          ? 'bg-slate-50/90 dark:bg-slate-900/80'
-                          : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/70'
+                          ? 'bg-slate-50 dark:bg-slate-900'
+                          : 'bg-white dark:bg-[#111827] hover:bg-slate-50 dark:hover:bg-slate-800'
                     }`}
                   >
-                    <td className="py-2 pl-3 pr-1.5" onClick={(e) => e.stopPropagation()}>
+                    <td
+                      className={`sticky left-0 z-10 w-9 min-w-[36px] py-2 pl-3 pr-1.5 border-b border-slate-100/90 dark:border-slate-800/80 transition-colors ${stickyRowBg} ${
+                        isSelected ? 'shadow-[inset_2px_0_0_#2563EB]' : ''
+                      }`}
+                      onClick={(e) => e.stopPropagation()}
+                    >
                       <input
                         type="checkbox"
                         checked={isChecked}
@@ -315,54 +708,101 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
                         }`}
                       />
                     </td>
-                    <td className="py-2 px-2 min-w-0">
+                    <td
+                      className={`sticky left-9 z-10 py-2 px-2 min-w-0 border-b border-r border-slate-100/90 dark:border-slate-800/80 border-r-slate-100 dark:border-r-slate-800/80 transition-colors ${stickyRowBg}`}
+                      onClick={
+                        onInlineUpdate
+                          ? (e) => {
+                              if (isEditingName) {
+                                e.stopPropagation();
+                                return;
+                              }
+                              handleEditableCellClick(e, contact);
+                            }
+                          : undefined
+                      }
+                      onDoubleClick={
+                        onInlineUpdate
+                          ? (e) => {
+                              e.stopPropagation();
+                              handleStartInlineEdit(contact.id, 'name');
+                            }
+                          : undefined
+                      }
+                    >
                       <div className="flex items-center gap-2.5 min-w-0">
                         <ContactAvatar contact={contact} size="sm" selected={isSelected} />
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1">
-                            <span className={`text-[13px] leading-tight truncate ${isSelected ? 'font-semibold text-slate-950 dark:text-slate-50' : 'font-medium text-slate-900 dark:text-slate-100'}`}>
-                              {displayName}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={(e) => { e.stopPropagation(); onTogglePin(contact); }}
-                              title={contact.pinned ? 'Unpin' : 'Pin to top'}
-                              aria-label={contact.pinned ? `Unpin ${displayName}` : `Pin ${displayName}`}
-                              className={`p-0.5 rounded shrink-0 transition-opacity ${
-                                contact.pinned
-                                  ? 'text-amber-500 opacity-100'
-                                  : 'text-slate-300 dark:text-slate-600 opacity-0 group-hover:opacity-100 hover:text-slate-600 dark:hover:text-slate-300'
-                              }`}
-                            >
-                              <Pin className="w-3 h-3" />
-                            </button>
+                          <div className="flex items-center gap-1 min-w-0">
+                            {onInlineUpdate ? (
+                              <InlineEditableCell
+                                isEditing={isEditingName}
+                                value={getInlineFieldValue(contact, 'name', viewPrefs.nameFormat)}
+                                ariaLabel="Name"
+                                placeholder="Full name"
+                                saving={inlineSaving}
+                                className="flex-1 min-w-0"
+                                inputClassName="text-[13px] font-medium"
+                                onStartEdit={() => handleStartInlineEdit(contact.id, 'name')}
+                                onCommit={(nextVal) => { void handleCommitInlineEdit(contact, 'name', nextVal); }}
+                                onCancel={handleCancelInlineEdit}
+                              >
+                                <span className={`block text-[13px] leading-tight truncate ${isSelected ? 'font-semibold text-slate-950 dark:text-slate-50' : 'font-medium text-slate-900 dark:text-slate-100'}`}>
+                                  {displayName}
+                                </span>
+                              </InlineEditableCell>
+                            ) : (
+                              <span className={`text-[13px] leading-tight truncate ${isSelected ? 'font-semibold text-slate-950 dark:text-slate-50' : 'font-medium text-slate-900 dark:text-slate-100'}`}>
+                                {displayName}
+                              </span>
+                            )}
+                            {!isEditingName && (
+                              <button
+                                type="button"
+                                onClick={(e) => { e.stopPropagation(); onTogglePin(contact); }}
+                                onDoubleClick={(e) => e.stopPropagation()}
+                                title={contact.pinned ? 'Unpin' : 'Pin to top'}
+                                aria-label={contact.pinned ? `Unpin ${displayName}` : `Pin ${displayName}`}
+                                className={`p-0.5 rounded shrink-0 transition-opacity ${
+                                  contact.pinned
+                                    ? 'text-amber-500 opacity-100'
+                                    : 'text-slate-300 dark:text-slate-600 opacity-0 group-hover:opacity-100 hover:text-slate-600 dark:hover:text-slate-300'
+                                }`}
+                              >
+                                <Pin className="w-3 h-3" />
+                              </button>
+                            )}
                           </div>
-                          <div className={`text-[11px] leading-tight mt-0.5 truncate ${showExtraCols ? 'text-slate-400 dark:text-slate-500' : 'text-slate-500 dark:text-slate-400'}`}>
-                            {showExtraCols
-                              ? (contact.title || '—')
-                              : (contact.company || primaryEmail || primaryPhone || 'No details')}
-                          </div>
+                          {!showingTitleColumn && (
+                            <div className="text-[11px] leading-tight mt-0.5 truncate text-slate-400 dark:text-slate-500">
+                              {extraColumns.length > 0
+                                ? (contact.title || '—')
+                                : (contact.company || primaryEmail || primaryPhone || 'No details')}
+                            </div>
+                          )}
                         </div>
                       </div>
                     </td>
-                    {showExtraCols && (
-                      <>
-                        <td className="py-2 px-2 text-xs text-slate-700 dark:text-slate-300 truncate max-w-[150px]">
-                          {contact.company || <span className="text-slate-300 dark:text-slate-600">—</span>}
-                        </td>
-                        <td className="py-2 px-2 text-xs text-slate-600 dark:text-slate-400 truncate max-w-[190px]">
-                          {primaryEmail || <span className="text-slate-300 dark:text-slate-600">—</span>}
-                        </td>
-                        <td className="py-2 px-2 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                          {primaryPhone || <span className="text-slate-300 dark:text-slate-600 font-sans">—</span>}
-                        </td>
-                      </>
+                    {extraColumns.map((col) => (
+                      <ContactExtraCell
+                        key={col}
+                        col={col}
+                        contact={contact}
+                        groups={groups}
+                        directICloudEnabled={directICloudEnabled}
+                        activeGroupFilterIds={columnFilters.groups.groupIds}
+                        onClickGroupPill={onChangeColumnFilters ? handleClickGroupPill : undefined}
+                        editingField={rowEditingField}
+                        inlineSaving={inlineSaving}
+                        onEditableCellClick={onInlineUpdate ? handleEditableCellClick : undefined}
+                        onStartInlineEdit={onInlineUpdate ? handleStartInlineEdit : undefined}
+                        onCommitInlineEdit={onInlineUpdate ? (c, f, v) => { void handleCommitInlineEdit(c, f, v); } : undefined}
+                        onCancelInlineEdit={onInlineUpdate ? handleCancelInlineEdit : undefined}
+                      />
+                    ))}
+                    {onToggleColumn && (
+                      <td className={`sticky right-0 z-10 w-px p-0 border-b border-slate-100/90 dark:border-slate-800/80 border-l border-l-slate-100/70 dark:border-l-slate-800/70 transition-colors ${stickyRowBg}`} />
                     )}
-                    <td className="py-2 pl-2 pr-3 text-right">
-                      <div className="flex justify-end">
-                        <ProviderBadges contact={contact} compact directICloudEnabled={directICloudEnabled} />
-                      </div>
-                    </td>
                   </tr>
                 );
               })}
@@ -409,32 +849,70 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
         </div>
 
         {sorted.length > 0 && (
-        <nav
-          aria-label="A to Z contact index"
-          className="w-5 shrink-0 border-l border-slate-100 dark:border-slate-800/80 bg-[#F8FAFC]/80 dark:bg-[#0B0F17]/80 flex flex-col items-center justify-center py-1 select-none"
-        >
-          {ALPHABET.map((letter) => {
-            const targetId = firstIndexByLetter[letter];
-            return (
-              <button
-                key={letter}
-                type="button"
-                disabled={!targetId}
-                onClick={() => targetId && rowRefs.current[targetId]?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
-                title={targetId ? `Jump to ${letter}` : `No contacts under ${letter}`}
-                className={`w-4 h-[15px] text-[9px] font-semibold leading-none rounded flex items-center justify-center transition-colors ${
-                  targetId
-                    ? 'text-slate-500 dark:text-slate-400 hover:bg-slate-200/90 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white cursor-pointer'
-                    : 'text-slate-300/70 dark:text-slate-700 cursor-default'
-                }`}
-              >
-                {letter}
-              </button>
-            );
-          })}
-        </nav>
+          <nav
+            aria-label="A to Z contact index"
+            className="w-5 shrink-0 border-l border-slate-100 dark:border-slate-800/80 bg-[#F8FAFC]/80 dark:bg-[#0B0F17]/80 flex flex-col items-center justify-center py-1 select-none"
+          >
+            {ALPHABET.map((letter) => {
+              const targetId = firstIndexByLetter[letter];
+              return (
+                <button
+                  key={letter}
+                  type="button"
+                  disabled={!targetId}
+                  onClick={() => targetId && rowRefs.current[targetId]?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                  title={targetId ? `Jump to ${letter}` : `No contacts under ${letter}`}
+                  className={`w-4 h-[15px] text-[9px] font-semibold leading-none rounded flex items-center justify-center transition-colors ${
+                    targetId
+                      ? 'text-slate-500 dark:text-slate-400 hover:bg-slate-200/90 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white cursor-pointer'
+                      : 'text-slate-300/70 dark:text-slate-700 cursor-default'
+                  }`}
+                >
+                  {letter}
+                </button>
+              );
+            })}
+          </nav>
         )}
       </div>
+      {canScrollH && (
+        <div className="h-6 px-2 border-t border-slate-200/80 dark:border-slate-800 bg-[#F8FAFC] dark:bg-[#0B0F17] flex items-center gap-1.5 shrink-0 select-none">
+          <button
+            type="button"
+            aria-label="Scroll columns left"
+            disabled={hScroll.left <= 1}
+            onClick={() => scrollHorizontallyBy(-Math.max(160, Math.round(hScroll.client * 0.5)))}
+            className="w-5 h-4 rounded flex items-center justify-center text-slate-500 hover:text-slate-800 hover:bg-slate-200/70 disabled:opacity-35 disabled:pointer-events-none dark:text-slate-400 dark:hover:text-slate-100 dark:hover:bg-slate-800 transition-colors"
+          >
+            <ChevronLeft className="w-3.5 h-3.5" />
+          </button>
+          <div
+            ref={hTrackRef}
+            role="scrollbar"
+            aria-orientation="horizontal"
+            aria-label="Horizontal columns scrollbar"
+            aria-valuemin={0}
+            aria-valuemax={maxScrollLeft}
+            aria-valuenow={Math.round(hScroll.left)}
+            onMouseDown={handleHTrackMouseDown}
+            className="flex-1 h-2.5 rounded-full bg-slate-200/80 dark:bg-slate-800 relative cursor-pointer overflow-hidden"
+          >
+            <div
+              style={{ width: `${thumbWidthPct}%`, left: `${thumbLeftPct}%` }}
+              className="absolute top-0.5 bottom-0.5 rounded-full bg-slate-400/90 hover:bg-slate-500 dark:bg-slate-600 dark:hover:bg-slate-500 transition-colors"
+            />
+          </div>
+          <button
+            type="button"
+            aria-label="Scroll columns right"
+            disabled={hScroll.left + hScroll.client >= hScroll.total - 1}
+            onClick={() => scrollHorizontallyBy(Math.max(160, Math.round(hScroll.client * 0.5)))}
+            className="w-5 h-4 rounded flex items-center justify-center text-slate-500 hover:text-slate-800 hover:bg-slate-200/70 disabled:opacity-35 disabled:pointer-events-none dark:text-slate-400 dark:hover:text-slate-100 dark:hover:bg-slate-800 transition-colors"
+          >
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
     </div>
   );
 };

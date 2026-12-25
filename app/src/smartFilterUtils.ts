@@ -5,6 +5,9 @@ import type { ColumnFilters } from './columnFilterUtils';
 import {
   buildRulesFromColumnFilters, isSourcesColumnFilterActive, matchesColumnFilters,
 } from './columnFilterUtils';
+import {
+  getContactAddressSummary, getContactCity, getContactCountry, getContactRegion, getContactUpdatedSearchText,
+} from './tableColumns';
 
 export type SourceFilterId = '' | ProviderId | 'single_source';
 
@@ -73,9 +76,15 @@ export const SMART_FILTER_FIELDS: { value: SmartFilterField; label: string }[] =
   { value: 'phone', label: 'Phone' },
   { value: 'email', label: 'Email' },
   { value: 'company', label: 'Company' },
+  { value: 'city', label: 'City' },
+  { value: 'region', label: 'State / Province' },
+  { value: 'country', label: 'Country' },
+  { value: 'address', label: 'Address' },
   { value: 'notes', label: 'Notes' },
   { value: 'name', label: 'Name' },
-  { value: 'title', label: 'Title' },
+  { value: 'title', label: 'Job Title' },
+  { value: 'birthday', label: 'Birthday' },
+  { value: 'updated', label: 'Last Updated' },
   { value: 'pinned', label: 'Pinned' },
 ];
 
@@ -91,7 +100,7 @@ export const PROVIDER_CHOICES: { value: string; label: string }[] = [
   { value: 'google', label: 'Google' },
   { value: 'm365', label: 'Microsoft 365' },
   { value: 'icloud', label: 'iCloud' },
-  { value: 'macos', label: 'macOS' },
+  { value: 'macos', label: 'macOS (Local)' },
   { value: 'single_source', label: 'Single-Source Only' },
   { value: 'multi_source', label: 'Multi-Source' },
 ];
@@ -151,6 +160,28 @@ const getFieldValues = (
     }
     case 'title':
       return (contact.title ?? '').trim() ? [(contact.title ?? '').trim()] : [];
+    case 'city': {
+      const val = getContactCity(contact);
+      return val ? [val] : [];
+    }
+    case 'region': {
+      const val = getContactRegion(contact);
+      return val ? [val] : [];
+    }
+    case 'country': {
+      const val = getContactCountry(contact);
+      return val ? [val] : [];
+    }
+    case 'address': {
+      const val = getContactAddressSummary(contact);
+      return val ? [val] : [];
+    }
+    case 'birthday':
+      return (contact.birthday ?? '').trim() ? [(contact.birthday ?? '').trim()] : [];
+    case 'updated': {
+      const val = getContactUpdatedSearchText(contact);
+      return val ? [val] : [];
+    }
     case 'pinned':
       return contact.pinned ? ['true'] : [];
     default:
@@ -249,7 +280,7 @@ export function buildRulesFromActiveView(opts: {
   else if (opts.smartFilter === 'no_company') addRule({ field: 'company', operator: 'is_empty', value: '' });
   if (opts.search.trim()) addRule({ field: 'name', operator: 'contains', value: opts.search.trim() });
   if (opts.columnFilters) {
-    for (const rule of buildRulesFromColumnFilters(opts.columnFilters).rules) {
+    for (const rule of buildRulesFromColumnFilters(opts.columnFilters, opts.groups).rules) {
       addRule(rule);
     }
   }
@@ -312,7 +343,7 @@ export const filterContactsView = (
         if (!providers.includes(key as ProviderId) && !(c.source_accounts?.[key] || c.links?.[key])) return false;
       }
     }
-    if (opts.columnFilters && !matchesColumnFilters(c, opts.columnFilters, directICloud)) return false;
+    if (opts.columnFilters && !matchesColumnFilters(c, opts.columnFilters, directICloud, groups)) return false;
     if (opts.activeGroupId && !c.groups.includes(opts.activeGroupId) && !activeGrp?.members.includes(c.id)) return false;
     if (opts.smartFilter === 'pinned' && !c.pinned) return false;
     if (opts.smartFilter === 'missing_phone' && c.phones.some((p) => p.number.trim())) return false;

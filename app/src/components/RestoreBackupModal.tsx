@@ -15,7 +15,7 @@ interface RestoreBackupModalProps {
 
 const PROVIDER_LABELS: Record<BackupProvider, string> = {
   unified: 'All / Unified',
-  macos: 'macOS Contacts',
+  macos: 'Local macOS Contacts',
   icloud: 'iCloud Contacts',
   google: 'Google Contacts',
   m365: 'Outlook / Microsoft 365',

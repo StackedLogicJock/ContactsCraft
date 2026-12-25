@@ -40,18 +40,22 @@ export const SYNC_MODES: { value: SyncDirection; label: string; short: string; d
   },
 ];
 
-export const isMacOSPlatform = (): boolean =>
-  typeof navigator !== 'undefined' && /Mac|Darwin/i.test(`${navigator.platform} ${navigator.userAgent}`);
+export const isMacOSPlatform = (bridgePlatform?: string | null): boolean => {
+  if (typeof bridgePlatform === 'string' && bridgePlatform.trim().length > 0) {
+    return bridgePlatform.trim().toLowerCase() === 'darwin';
+  }
+  return typeof navigator !== 'undefined' && /Mac|Darwin/i.test(`${navigator.platform} ${navigator.userAgent}`);
+};
 
 export const PROVIDERS: Record<ProviderId, ProviderMeta> = {
   macos: {
-    title: 'macOS Contacts (iCloud / Exchange / Google)',
-    shortLabel: 'macOS Contacts',
-    subtitle: 'Zero-credential sync via macOS Native Contacts (iCloud, Google, Exchange, On My Mac)',
+    title: 'Local macOS Contacts',
+    shortLabel: 'Local macOS Contacts',
+    subtitle: 'Optional macOS fallback for zero-setup iCloud / "On My Mac" cards or pulling from IT-restricted Exchange/Google accounts where third-party OAuth is blocked.',
     fields: [],
     steps: [
       'Ensure iCloud, Google, or Exchange accounts are enabled in macOS System Settings -> Internet Accounts.',
-      'Click Connect macOS Contacts and allow ContactsCraft when macOS prompts for Contacts permission.',
+      'Click Connect Local macOS Contacts and allow ContactsCraft when macOS prompts for Contacts permission.',
       'ContactsCraft syncs contacts, lists (CNGroup), and container names automatically with zero passwords.',
     ],
     remediationHint: 'Open System Settings -> Privacy & Security -> Contacts and enable ContactsCraft / Terminal.',
@@ -59,7 +63,7 @@ export const PROVIDERS: Record<ProviderId, ProviderMeta> = {
   icloud: {
     title: 'Apple iCloud CardDAV',
     shortLabel: 'iCloud',
-    subtitle: 'Apple ID + App-Specific Password with automatic CardDAV discovery',
+    subtitle: 'Direct cloud sync to iCloud via app-specific password—avoids local macOS unified-container lag when Google or M365 are also connected.',
     fields: [
       { key: 'apple_id', label: 'Apple ID', placeholder: 'you@icloud.com' },
       { key: 'app_password', label: 'App-Specific Password', placeholder: 'xxxx-xxxx-xxxx-xxxx', secret: true },

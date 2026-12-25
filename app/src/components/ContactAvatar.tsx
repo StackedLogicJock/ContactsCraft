@@ -48,7 +48,7 @@ export const ContactAvatar: React.FC<ContactAvatarProps> = ({
   onClick,
   title,
 }) => {
-  const src = resolveAvatarUrl(contact.avatar_url);
+  const src = resolveAvatarUrl(contact.photo_url || contact.avatar_url);
   const [imgFailed, setImgFailed] = useState(false);
 
   useEffect(() => {

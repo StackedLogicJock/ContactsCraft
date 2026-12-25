@@ -4,9 +4,10 @@ from pydantic import BaseModel, EmailStr, Field
 
 ProviderType = Literal["macos", "icloud", "google", "m365", "local"]
 GroupProviderType = Literal["all", "macos", "icloud", "google", "m365", "local"]
+GroupOriginType = Literal["local", "sync", "import"]
 BackupProvider = Union[ProviderType, Literal["unified"]]
 BackupReason = Literal["pre_sync", "pre_merge", "pre_import", "manual"]
-SyncDirection = Literal["two_way", "pull_only", "push_only"]
+SyncDirection = Literal["two_way", "pull_only", "push_only", "pull", "push"]
 
 
 class ProviderLink(BaseModel):
@@ -15,7 +16,12 @@ class ProviderLink(BaseModel):
     etag: Optional[str] = None
     last_synced_hash: Optional[str] = None
     last_synced_avatar_hash: Optional[str] = None
+    last_pushed_photo_hash: Optional[str] = None
+    last_pushed_at: Optional[float] = None
     raw_vcard: Optional[str] = None
+    read_only: bool = False
+    read_only_reason: Optional[str] = None
+    metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
 class AddressEntry(BaseModel):
@@ -42,14 +48,26 @@ class EmailEntry(BaseModel):
 class ContactGroup(BaseModel):
     id: UUID = Field(default_factory=uuid4)
     name: str
+    origin: GroupOriginType = "local"
     provider: GroupProviderType = "all"
     remote_id: Optional[str] = None
     remote_ids: Dict[str, str] = Field(default_factory=dict)
     members: List[UUID] = Field(default_factory=list)
 
 
+class DeletedGroupTombstone(BaseModel):
+    group_id: str
+    name: str
+    origin: GroupOriginType = "local"
+    provider: GroupProviderType = "all"
+    remote_ids: Dict[str, str] = Field(default_factory=dict)
+    deleted_provider_ids: Dict[str, str] = Field(default_factory=dict)
+    deleted_at: str
+
+
 class CreateGroupRequest(BaseModel):
     name: str
+    origin: GroupOriginType = "local"
     provider: GroupProviderType = "all"
     member_ids: List[str] = Field(default_factory=list)
 
@@ -96,6 +114,8 @@ class CanonicalContact(BaseModel):
     first_name: str
     last_name: str
     nick_name: Optional[str] = None
+    company: Optional[str] = None
+    title: Optional[str] = None
     emails: List[EmailEntry] = Field(default_factory=list)
     phones: List[PhoneEntry] = Field(default_factory=list)
     addresses: List[AddressEntry] = Field(default_factory=list)
@@ -108,8 +128,12 @@ class CanonicalContact(BaseModel):
     raw_vcard: Optional[str] = None
     etag: Optional[str] = None
     last_modified: Optional[float] = None
+    updated_at: Optional[float] = None
+    last_pushed_at: Optional[float] = None
+    is_unsynced: bool = False
     source_accounts: Dict[str, str] = Field(default_factory=dict)  # provider_id -> external_id
     pinned: bool = False
+    photo_url: Optional[str] = None
     avatar_url: Optional[str] = None
     avatar_hash: Optional[str] = None
     avatar_source: Optional[str] = None
@@ -118,6 +142,19 @@ class CanonicalContact(BaseModel):
     links: Dict[str, ProviderLink] = Field(default_factory=dict)
     dirty_providers: List[str] = Field(default_factory=list)
     create_in_providers: List[str] = Field(default_factory=list)
+
+
+class DeletedContactTombstone(BaseModel):
+    contact_id: str
+    display_name: Optional[str] = None
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
+    emails: List[str] = Field(default_factory=list)
+    phones: List[str] = Field(default_factory=list)
+    provider_ids: Dict[str, str] = Field(default_factory=dict)
+    links: Dict[str, ProviderLink] = Field(default_factory=dict)
+    deleted_provider_ids: Dict[str, str] = Field(default_factory=dict)
+    deleted_at: str
 
 
 class DuplicateCluster(BaseModel):
@@ -179,7 +216,8 @@ class AccountConfig(BaseModel):
     type: str
     credentials: Dict[str, Any] = Field(default_factory=dict)
     enabled: bool = True
-    sync_direction: Literal["two_way", "pull_only", "push_only"] = "two_way"
+    paused: Optional[bool] = None
+    sync_direction: SyncDirection = "two_way"
     auto_sync_minutes: int = 15
     push_icloud_contacts: bool = False
     last_error: Optional[str] = None
@@ -187,6 +225,6 @@ class AccountConfig(BaseModel):
     credentials_present: Optional[bool] = None
     credentials_expired: Optional[bool] = None
     stats: Dict[str, int] = Field(
-        default_factory=lambda: {"pulled": 0, "pushed": 0, "conflicts": 0}
+        default_factory=lambda: {"pulled": 0, "pushed": 0, "conflicts": 0, "deleted": 0}
     )
     bridged_containers: List[BridgedContainer] = Field(default_factory=list)

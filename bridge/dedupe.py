@@ -406,8 +406,8 @@ def merge_contacts(
         (a.formatted or f"{a.street or ''}|{a.city or ''}").strip().lower()
         for a in merged.addresses
     }
-    tags_seen = {t.lower(): t for t in merged.tags}
-    groups_seen = {g.lower(): g for g in merged.groups}
+    tags_seen = {str(t).strip().lower(): t for t in (merged.tags or []) if t is not None}
+    groups_seen = {str(g).strip().lower(): g for g in (merged.groups or []) if g is not None}
     notes_parts: List[str] = [merged.notes.strip()] if (merged.notes and merged.notes.strip()) else []
     merged_links: Dict[str, ProviderLink] = dict(merged.links)
     merged_sources: Dict[str, str] = dict(merged.source_accounts)
@@ -434,12 +434,18 @@ def merge_contacts(
             if akey and akey not in seen_addrs:
                 seen_addrs.add(akey)
                 merged.addresses.append(a.model_copy(deep=True))
-        for t in other.tags:
-            if t.lower() not in tags_seen:
-                tags_seen[t.lower()] = t
-        for g in other.groups:
-            if g.lower() not in groups_seen:
-                groups_seen[g.lower()] = g
+        for t in (other.tags or []):
+            if t is None:
+                continue
+            t_key = str(t).strip().lower()
+            if t_key and t_key not in tags_seen:
+                tags_seen[t_key] = t
+        for g in (other.groups or []):
+            if g is None:
+                continue
+            g_key = str(g).strip().lower()
+            if g_key and g_key not in groups_seen:
+                groups_seen[g_key] = g
         if other.notes and other.notes.strip() and other.notes.strip() not in notes_parts:
             notes_parts.append(other.notes.strip())
         if other.pinned:

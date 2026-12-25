@@ -184,11 +184,14 @@ def parse_group_vcard(
                 seen_uuids.add(matched_id)
                 resolved_members.append(matched_id)
 
+    resolved_rid = remote_id or uid_value
     group = ContactGroup(
         id=group_uuid,
         name=group_name,
+        origin="sync",
         provider="icloud",
-        remote_id=remote_id or uid_value,
+        remote_id=resolved_rid,
+        remote_ids={"icloud": resolved_rid} if resolved_rid else {},
         members=resolved_members,
     )
     return group, member_uids

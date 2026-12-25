@@ -1,11 +1,12 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Filter, Layers, Unlink2, X } from 'lucide-react';
-import { ProviderId } from '../types';
+import { ContactGroup, ProviderId } from '../types';
 import {
-  ColumnFilterKey, EMPTY_SOURCES_FILTER, EMPTY_TEXT_FILTER, isSourcesColumnFilterActive,
+  ColumnFilterKey, EMPTY_GROUPS_FILTER, EMPTY_SOURCES_FILTER, EMPTY_TEXT_FILTER,
+  GroupsColumnFilter, isGroupsColumnFilterActive, isSourcesColumnFilterActive,
   isTextColumnFilterActive, PROVIDER_FILTER_LIST, SourceMultiplicityFilter,
-  SourcesColumnFilter, TextColumnFilter, TextPresenceFilter,
+  SourcesColumnFilter, TEXT_COLUMN_META, TextColumnFilter, TextColumnKey, TextPresenceFilter,
 } from '../columnFilterUtils';
 import { ProviderIcon } from './ProviderIcon';
 
@@ -15,24 +16,36 @@ interface ColumnFilterTriggerProps {
   isOpen: boolean;
   align?: 'left' | 'right';
   textFilter?: TextColumnFilter;
+  groupsFilter?: GroupsColumnFilter;
   sourcesFilter?: SourcesColumnFilter;
+  groups?: ContactGroup[];
   onToggle: () => void;
   onClose: () => void;
   onChangeTextFilter?: (next: TextColumnFilter) => void;
+  onChangeGroupsFilter?: (next: GroupsColumnFilter) => void;
   onChangeSourcesFilter?: (next: SourcesColumnFilter) => void;
 }
 
-const PRESENCE_OPTIONS: { value: TextPresenceFilter; label: string }[] = [
+const GROUP_PRESENCE_OPTIONS: { value: TextPresenceFilter; label: string }[] = [
   { value: 'all', label: 'All' },
-  { value: 'present', label: 'Has value' },
-  { value: 'empty', label: 'Missing / Empty' },
+  { value: 'present', label: 'Grouped' },
+  { value: 'empty', label: 'Ungrouped' },
 ];
-const POPOVER_WIDTH = 256;
+const POPOVER_WIDTH = 280;
+
+const getTextPresenceOptions = (column: ColumnFilterKey): { value: TextPresenceFilter; label: string }[] => {
+  const meta = column !== 'groups' && column !== 'sources' ? TEXT_COLUMN_META[column as TextColumnKey] : null;
+  return [
+    { value: 'all', label: 'All' },
+    { value: 'present', label: meta?.presentLabel ?? 'Has value' },
+    { value: 'empty', label: meta?.emptyLabel ?? 'Missing' },
+  ];
+};
 
 export const ColumnFilterTrigger: React.FC<ColumnFilterTriggerProps> = ({
   column, label, isOpen, align = 'left',
-  textFilter = EMPTY_TEXT_FILTER, sourcesFilter = EMPTY_SOURCES_FILTER,
-  onToggle, onClose, onChangeTextFilter, onChangeSourcesFilter,
+  textFilter = EMPTY_TEXT_FILTER, groupsFilter = EMPTY_GROUPS_FILTER, sourcesFilter = EMPTY_SOURCES_FILTER,
+  groups = [], onToggle, onClose, onChangeTextFilter, onChangeGroupsFilter, onChangeSourcesFilter,
 }) => {
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
@@ -40,7 +53,12 @@ export const ColumnFilterTrigger: React.FC<ColumnFilterTriggerProps> = ({
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
 
   const isSources = column === 'sources';
-  const active = isSources ? isSourcesColumnFilterActive(sourcesFilter) : isTextColumnFilterActive(textFilter);
+  const isGroups = column === 'groups';
+  const active = isSources
+    ? isSourcesColumnFilterActive(sourcesFilter)
+    : isGroups
+      ? isGroupsColumnFilterActive(groupsFilter)
+      : isTextColumnFilterActive(textFilter);
 
   useLayoutEffect(() => {
     if (!isOpen) { setPos(null); return; }
@@ -49,7 +67,7 @@ export const ColumnFilterTrigger: React.FC<ColumnFilterTriggerProps> = ({
       if (!rect) return;
       const rawLeft = align === 'right' ? rect.right - POPOVER_WIDTH : rect.left;
       const left = Math.max(8, Math.min(rawLeft, window.innerWidth - POPOVER_WIDTH - 8));
-      const top = Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 240));
+      const top = Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 280));
       setPos({ top, left });
     };
     updatePosition();
@@ -93,6 +111,31 @@ export const ColumnFilterTrigger: React.FC<ColumnFilterTriggerProps> = ({
       contains,
     });
 
+  const handleGroupPresence = (presence: TextPresenceFilter) =>
+    onChangeGroupsFilter?.({
+      presence,
+      groupIds: presence === 'empty' ? [] : groupsFilter.groupIds,
+      contains: presence === 'empty' ? '' : groupsFilter.contains,
+    });
+
+  const handleToggleGroup = (groupId: string) => {
+    const groupIds = groupsFilter.groupIds.includes(groupId)
+      ? groupsFilter.groupIds.filter((id) => id !== groupId)
+      : [...groupsFilter.groupIds, groupId];
+    onChangeGroupsFilter?.({
+      ...groupsFilter,
+      presence: groupIds.length > 0 && groupsFilter.presence === 'empty' ? 'all' : groupsFilter.presence,
+      groupIds,
+    });
+  };
+
+  const handleGroupContains = (contains: string) =>
+    onChangeGroupsFilter?.({
+      ...groupsFilter,
+      presence: contains && groupsFilter.presence === 'empty' ? 'all' : groupsFilter.presence,
+      contains,
+    });
+
   const handleToggleProvider = (provider: ProviderId) => {
     const providers = sourcesFilter.providers.includes(provider)
       ? sourcesFilter.providers.filter((p) => p !== provider)
@@ -103,10 +146,11 @@ export const ColumnFilterTrigger: React.FC<ColumnFilterTriggerProps> = ({
   const handleMultiplicity = (mode: Exclude<SourceMultiplicityFilter, 'any'>) =>
     onChangeSourcesFilter?.({ ...sourcesFilter, multiplicity: sourcesFilter.multiplicity === mode ? 'any' : mode });
 
-  const handleReset = () =>
-    isSources
-      ? onChangeSourcesFilter?.({ providers: [], multiplicity: 'any' })
-      : onChangeTextFilter?.({ ...EMPTY_TEXT_FILTER });
+  const handleReset = () => {
+    if (isSources) onChangeSourcesFilter?.({ providers: [], multiplicity: 'any' });
+    else if (isGroups) onChangeGroupsFilter?.({ groupIds: [], presence: 'all', contains: '' });
+    else onChangeTextFilter?.({ ...EMPTY_TEXT_FILTER });
+  };
 
   return (
     <>
@@ -152,17 +196,76 @@ export const ColumnFilterTrigger: React.FC<ColumnFilterTriggerProps> = ({
             </div>
           </div>
 
-          {!isSources ? (
+          {isGroups ? (
+            <div className="space-y-2.5">
+              <div>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-1.5">Membership</div>
+                <div className="grid grid-cols-3 gap-1 bg-slate-100/90 dark:bg-slate-900 p-0.5 rounded-lg border border-slate-200/70 dark:border-slate-800">
+                  {GROUP_PRESENCE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => handleGroupPresence(opt.value)}
+                      className={`px-1.5 py-1 rounded-md text-[11px] font-medium leading-tight transition-colors ${
+                        groupsFilter.presence === opt.value
+                          ? 'bg-white dark:bg-[#111827] text-blue-700 dark:text-blue-300 shadow-sm ring-1 ring-slate-200/80 dark:ring-slate-700'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {groups.length > 0 && (
+                <div>
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-1">Groups / Lists</div>
+                  <div className="max-h-36 overflow-y-auto space-y-0.5 pr-0.5 custom-scrollbar">
+                    {groups.map((grp) => (
+                      <label key={grp.id} className="flex items-center gap-2 px-2 py-1 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={groupsFilter.groupIds.includes(grp.id)}
+                          onChange={() => handleToggleGroup(grp.id)}
+                          className="rounded border-slate-300 dark:border-slate-600 text-blue-600 focus:ring-blue-500/30"
+                        />
+                        <span className="truncate">{grp.name}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <div>
+                <label className="block text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-1">Group name</label>
+                <div className="relative">
+                  <input
+                    ref={inputRef}
+                    type="text"
+                    value={groupsFilter.contains}
+                    onChange={(e) => handleGroupContains(e.target.value)}
+                    placeholder="Contains..."
+                    aria-label="Groups contains"
+                    className="w-full h-8 pl-2.5 pr-7 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50/90 dark:bg-slate-900/90 border border-slate-200/90 dark:border-slate-700/80 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500/60 focus:bg-white dark:focus:bg-slate-900"
+                  />
+                  {groupsFilter.contains && (
+                    <button type="button" onClick={() => handleGroupContains('')} aria-label="Clear groups search" className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800">
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : !isSources ? (
             <div className="space-y-2.5">
               <div>
                 <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-1.5">Presence</div>
-                <div className="grid grid-cols-3 gap-1 bg-slate-100/90 dark:bg-slate-900 p-0.5 rounded-lg border border-slate-200/70 dark:border-slate-800">
-                  {PRESENCE_OPTIONS.map((opt) => (
+                <div className="grid grid-cols-[auto_1fr_1fr] gap-1 bg-slate-100/90 dark:bg-slate-900 p-0.5 rounded-lg border border-slate-200/70 dark:border-slate-800">
+                  {getTextPresenceOptions(column).map((opt) => (
                     <button
                       key={opt.value}
                       type="button"
                       onClick={() => handlePresence(opt.value)}
-                      className={`px-1.5 py-1 rounded-md text-[11px] font-medium leading-tight transition-colors ${
+                      className={`px-2 py-1 rounded-md text-[11px] font-medium leading-tight whitespace-nowrap transition-colors ${
                         textFilter.presence === opt.value
                           ? 'bg-white dark:bg-[#111827] text-blue-700 dark:text-blue-300 shadow-sm ring-1 ring-slate-200/80 dark:ring-slate-700'
                           : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
@@ -181,7 +284,7 @@ export const ColumnFilterTrigger: React.FC<ColumnFilterTriggerProps> = ({
                     type="text"
                     value={textFilter.contains}
                     onChange={(e) => handleContains(e.target.value)}
-                    placeholder="Contains..."
+                    placeholder={TEXT_COLUMN_META[column as TextColumnKey]?.placeholder ?? 'Contains...'}
                     aria-label={`${label} contains`}
                     className="w-full h-8 pl-2.5 pr-7 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50/90 dark:bg-slate-900/90 border border-slate-200/90 dark:border-slate-700/80 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500/60 focus:bg-white dark:focus:bg-slate-900"
                   />
