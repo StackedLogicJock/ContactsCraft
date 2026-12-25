@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/contacts-workspace.png" alt="ContactsCraft Workspace & Inspector" width="880" />
+  <img src="docs/images/contactscraft-demo.gif" alt="ContactsCraft Walkthrough" width="880" />
 </p>
 
 ---
@@ -30,9 +30,9 @@
 
 ## Screenshots
 
-| Dashboard & Data Hygiene | Sync Sources & Multi-Account Controls |
-| :---: | :---: |
-| <img src="docs/images/dashboard.png" alt="ContactsCraft Dashboard" width="440" /> | <img src="docs/images/sync-sources.png" alt="ContactsCraft Sync Sources" width="440" /> |
+| All Contacts & Inspector | Dashboard & Data Hygiene | Sync Sources |
+| :---: | :---: | :---: |
+| <img src="docs/images/contacts-workspace.png" alt="ContactsCraft Workspace & Inspector" width="290" /> | <img src="docs/images/dashboard.png" alt="ContactsCraft Dashboard" width="290" /> | <img src="docs/images/sync-sources.png" alt="ContactsCraft Sync Sources" width="290" /> |
 
 ---
 
