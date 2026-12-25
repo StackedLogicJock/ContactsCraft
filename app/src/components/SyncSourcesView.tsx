@@ -93,7 +93,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
     setBusyId(acc.id);
     try {
       const payload = patch.enabled === false ? { ...acc, ...patch, paused: true, last_error: null } : { ...acc, ...patch, paused: false };
-      await connectAccount(p, payload);
+      await connectAccount((acc.id || p) as ProviderId, payload);
       await onRefreshAll();
       onNotify(label);
     } catch (err) {
@@ -234,7 +234,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
     const p = asProvider(acc.type);
     setBusyId(acc.id);
     try {
-      await disconnectAccount(p);
+      await disconnectAccount((acc.id || p) as ProviderId);
       await onRefreshAll();
       onNotify(`Disconnected ${PROVIDERS[p].shortLabel}`);
     } finally { setBusyId(null); }
@@ -451,7 +451,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2 flex-wrap">
                             <span className="text-sm font-bold text-slate-900 dark:text-slate-50">
-                              {PROVIDERS[p].title}
+                              {acc.name || PROVIDERS[p].title}
                             </span>
                             {hasErr ? (
                               <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-500/30">
@@ -613,7 +613,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                         </div>
                         <div className="min-w-0">
                           <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-sm font-semibold text-slate-700 dark:text-slate-200">{PROVIDERS[p].title}</span>
+                            <span className="text-sm font-semibold text-slate-700 dark:text-slate-200">{acc.name || PROVIDERS[p].title}</span>
                             {handledViaMacOS ? (
                               <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-sky-50 dark:bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-200/80 dark:border-sky-500/30">
                                 <CheckCircle2 className="w-3 h-3" /> Handled via Local macOS Contacts

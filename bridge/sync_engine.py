@@ -4071,14 +4071,17 @@ class HubSyncEngine:
                 return True
         return False
 
-    def _find_matching_contact(self, rec: RemoteContactRecord) -> Optional[CanonicalContact]:
+    def _find_matching_contact(
+        self, rec: RemoteContactRecord, link_key: Optional[str] = None
+    ) -> Optional[CanonicalContact]:
         """Match an inbound remote record by remote_id, normalized email, or E.164 phone + compatible name."""
+        lkey = str(link_key or rec.provider or "").strip().lower()
         # 1. Exact ProviderLink or source_accounts remote_id match
         for contact in self.contacts:
-            link = contact.links.get(rec.provider)
+            link = contact.links.get(lkey)
             if link and link.remote_id == rec.remote_id:
                 return contact
-            if contact.source_accounts.get(rec.provider) == rec.remote_id:
+            if contact.source_accounts.get(lkey) == rec.remote_id:
                 return contact
 
         # 2. Exact normalized lowercase email match
@@ -4460,10 +4463,11 @@ class HubSyncEngine:
 
         for acc in accounts:
             provider_key = str(acc.type or "").strip().lower()
-            if not provider_key:
+            link_key = str(acc.id or acc.type or "").strip().lower()
+            if not provider_key or not link_key:
                 continue
             creds = self._credentials.get(acc.id, {})
-            existing_link = contact.links.get(provider_key)
+            existing_link = contact.links.get(link_key)
             if self._should_skip_macos_push(acc, creds, contact, existing_link):
                 continue
             if self._is_link_read_only(existing_link):
@@ -4560,10 +4564,11 @@ class HubSyncEngine:
                 display_name = contact_display_name(contact)
                 for acc in push_accounts:
                     provider_key = str(acc.type or "").strip().lower()
-                    if not provider_key:
+                    link_key = str(acc.id or acc.type or "").strip().lower()
+                    if not provider_key or not link_key:
                         continue
                     creds = self._credentials.get(acc.id, {})
-                    existing_link = contact.links.get(provider_key)
+                    existing_link = contact.links.get(link_key)
                     if self._should_skip_macos_push(acc, creds, contact, existing_link):
                         continue
                     if self._is_link_read_only(existing_link):
@@ -4598,7 +4603,7 @@ class HubSyncEngine:
                             {
                                 "contact_id": str(contact.id),
                                 "name": display_name,
-                                "provider": provider_key,
+                                "provider": link_key,
                                 "reason": reason,
                             }
                         )
@@ -5475,24 +5480,25 @@ class HubSyncEngine:
 
             result = pull_results[acc.id]
             provider_key: ProviderType = acc.type  # type: ignore[assignment]
+            link_key = str(acc.id or acc.type or "").strip().lower()
             report = account_reports[acc.id]
             pulled_contacts: List[Dict[str, str]] = []
             pull_field_changes: List[Dict[str, Any]] = []
 
             # Process remote tombstones
             for remote_id in result.deleted_remote_ids:
-                self._mark_remote_deleted_in_tombstones(provider_key, remote_id)
+                self._mark_remote_deleted_in_tombstones(link_key, remote_id)
                 remaining: List[CanonicalContact] = []
                 for contact in self.contacts:
-                    link = contact.links.get(provider_key)
+                    link = contact.links.get(link_key)
                     matches = (link and link.remote_id == remote_id) or (
-                        contact.source_accounts.get(provider_key) == remote_id
+                        contact.source_accounts.get(link_key) == remote_id
                     )
                     if not matches:
                         remaining.append(contact)
                         continue
-                    contact.links.pop(provider_key, None)
-                    contact.source_accounts.pop(provider_key, None)
+                    contact.links.pop(link_key, None)
+                    contact.source_accounts.pop(link_key, None)
                     if contact.pinned or contact.links:
                         remaining.append(contact)
                     else:
@@ -5509,15 +5515,17 @@ class HubSyncEngine:
             for rec in result.records:
                 if rec.deleted:
                     continue
-                if self.is_remote_id_tombstoned(provider_key, rec.remote_id):
+                if self.is_remote_id_tombstoned(link_key, rec.remote_id) or (
+                    link_key != provider_key and self.is_remote_id_tombstoned(provider_key, rec.remote_id)
+                ):
                     continue
                 candidate = self._record_to_canonical(rec)
                 remote_hash = compute_contact_hash(candidate)
                 remote_content_hash = compute_contact_content_hash(candidate)
-                matched = self._find_matching_contact(rec)
+                matched = self._find_matching_contact(rec, link_key=link_key)
 
                 if matched is not None:
-                    existing_link = matched.links.get(provider_key)
+                    existing_link = matched.links.get(link_key)
                     existing_meta = (
                         existing_link.metadata
                         if (existing_link and isinstance(existing_link.metadata, dict))
@@ -5717,7 +5725,7 @@ class HubSyncEngine:
                     kept_pushed_photo = prev_pushed_photo or kept_avatar_hash
                     if kept_pushed_photo:
                         prev_meta["last_pushed_photo_hash"] = kept_pushed_photo
-                    matched.links[provider_key] = ProviderLink(
+                    matched.links[link_key] = ProviderLink(
                         provider=provider_key,
                         remote_id=rec.remote_id,
                         etag=rec.etag,
@@ -5745,7 +5753,7 @@ class HubSyncEngine:
                         ),
                         metadata=prev_meta,
                     )
-                    matched.source_accounts[provider_key] = rec.remote_id
+                    matched.source_accounts[link_key] = rec.remote_id
                     if (
                         existing_link is None
                         or hub_hash != before_hub_hash
@@ -5784,7 +5792,7 @@ class HubSyncEngine:
                         new_meta["last_synced_remote_avatar_hash"] = rec.avatar_hash
                     if candidate.avatar_hash:
                         new_meta["last_pushed_photo_hash"] = candidate.avatar_hash
-                    candidate.links[provider_key] = ProviderLink(
+                    candidate.links[link_key] = ProviderLink(
                         provider=provider_key,
                         remote_id=rec.remote_id,
                         etag=rec.etag,
@@ -5796,7 +5804,7 @@ class HubSyncEngine:
                         metadata=new_meta,
                     )
                     candidate.last_pushed_at = pull_ts
-                    candidate.source_accounts[provider_key] = rec.remote_id
+                    candidate.source_accounts[link_key] = rec.remote_id
                     pass_name_winners[str(candidate.id)] = (
                         _provider_sync_priority(provider_key),
                         rec.updated_at,
@@ -6063,7 +6071,8 @@ class HubSyncEngine:
 
             for contact in self.contacts:
                 current_hash = compute_contact_hash(contact)
-                existing_link = contact.links.get(provider_key)
+                link_key = str(acc.id or acc.type or "").strip().lower()
+                existing_link = contact.links.get(link_key)
                 if (
                     existing_link is not None
                     and getattr(existing_link, "read_only", False)
@@ -6246,7 +6255,7 @@ class HubSyncEngine:
                         if ro_av:
                             ro_meta["last_pushed_photo_hash"] = ro_av
                         ro_meta["last_synced_remote_hash"] = compute_contact_content_hash(contact)
-                        contact.links[provider_key] = ProviderLink(
+                        contact.links[link_key] = ProviderLink(
                             provider=provider_key,
                             remote_id=preserved_rid,
                             etag=ro_etag,
@@ -6280,7 +6289,7 @@ class HubSyncEngine:
                 )
                 now_push_ts = datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
                 push_ts = max(now_push_ts, contact.updated_at or now_push_ts)
-                latest_link = contact.links.get(provider_key) or existing_link
+                latest_link = contact.links.get(link_key) or existing_link
                 link_meta: Dict[str, Any] = (
                     dict(latest_link.metadata)
                     if (latest_link and isinstance(latest_link.metadata, dict))
@@ -6294,7 +6303,7 @@ class HubSyncEngine:
                 if synced_av_hash:
                     link_meta["last_pushed_photo_hash"] = synced_av_hash
                     link_meta["last_synced_remote_avatar_hash"] = synced_av_hash
-                contact.links[provider_key] = ProviderLink(
+                contact.links[link_key] = ProviderLink(
                     provider=provider_key,
                     remote_id=push_result.remote_id,
                     etag=push_result.etag or (latest_link.etag if latest_link else None),

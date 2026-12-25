@@ -162,6 +162,7 @@ export interface AccountConfig {
   include_other_contacts?: boolean;
   sync_labels?: boolean;
   bridged_containers?: BridgedContainer[];
+  add_new?: boolean;
 }
 
 export interface ViewPreferences { nameFormat: 'first_last' | 'last_first'; sortBy: 'name' | 'company' | 'updated_at'; }

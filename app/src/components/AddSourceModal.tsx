@@ -17,6 +17,8 @@ interface AddSourceModalProps {
   onConnected: () => void;
 }
 
+const MAX_ACCOUNTS_PER_PROVIDER = 5;
+
 const PROVIDER_CARDS: {
   id: ProviderId; name: string; subtitle: string; badge: string;
   accent: string; featured?: boolean;
@@ -136,11 +138,13 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
     if (exclusivityMsg) { setStatus({ ok: false, message: exclusivityMsg }); return; }
     setOauthLoading(true); setStatus(null);
     try {
+      const hasExistingOfProvider = existingAccounts.some((a) => a.type === provider);
       await oauthConnectAccount(provider, {
         client_id: creds.client_id || undefined,
         client_secret: creds.client_secret || undefined,
         tenant_id: creds.tenant_id || undefined,
         sync_direction: syncDirection,
+        add_new: hasExistingOfProvider && !initialProvider,
         ...(provider === 'google' ? { sync_labels: syncLabels, include_other_contacts: includeOther } : {}),
       });
       onConnected();
@@ -176,8 +180,16 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
         : isICloud
           ? { apple_id: creds.apple_id ?? '', app_password: creds.app_password ?? '' }
           : creds;
+      const hasExistingOfProvider = existingAccounts.some((a) => a.type === provider);
+      const icloudLabel = isICloud && creds.apple_id ? `Apple iCloud (${creds.apple_id})` : meta.title;
       await connectAccount(provider, {
-        name: meta.title, enabled: true, paused: false, sync_direction: syncDirection, credentials, ...extra,
+        name: icloudLabel,
+        enabled: true,
+        paused: false,
+        sync_direction: syncDirection,
+        credentials,
+        add_new: hasExistingOfProvider && !initialProvider,
+        ...extra,
       });
       setAppleSwitchConfirm(null);
       onConnected(); onClose();
@@ -248,11 +260,14 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
         {step === 1 ? (
           <div className="p-6 space-y-3 overflow-y-auto">
             {PROVIDER_CARDS.filter((c) => onMac || c.id !== 'macos').map(({ id, name, subtitle, badge, accent, featured }) => {
-              const existingAcc = existingAccounts.find((a) => a.type === id);
-              const linked = Boolean(existingAcc && existingAcc.enabled && existingAcc.status !== 'paused' && !existingAcc.paused);
+              const sameTypeAccounts = existingAccounts.filter((a) => a.type === id);
+              const accountCount = sameTypeAccounts.length;
+              const existingAcc = sameTypeAccounts[0];
+              const linked = sameTypeAccounts.some((a) => a.enabled && a.status !== 'paused' && !a.paused);
               const isOff = Boolean(existingAcc && !linked);
+              const atSoftCap = id !== 'macos' && accountCount >= MAX_ACCOUNTS_PER_PROVIDER;
               const blockMsg = getProviderExclusivityMessage(id, existingAccounts);
-              const disabled = saving || Boolean(blockMsg);
+              const disabled = saving || Boolean(blockMsg) || atSoftCap;
               const isDisconnected = !existingAcc;
               return (
                 <button key={id} type="button" disabled={disabled} onClick={() => handleChooseProvider(id)}
@@ -274,7 +289,11 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
                       <span className={`inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full ${featured && !blockMsg ? 'bg-blue-100 dark:bg-blue-500/20 text-blue-700 dark:text-blue-300' : 'bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-400'}`}>
                         {featured && !blockMsg && <Sparkles className="w-2.5 h-2.5" />} {badge}
                       </span>
-                      {linked ? (
+                      {atSoftCap ? (
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-100/80 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-200/80 dark:border-amber-500/30">Limit Reached ({accountCount}/{MAX_ACCOUNTS_PER_PROVIDER})</span>
+                      ) : linked && id !== 'macos' ? (
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30">Connected ({accountCount}/{MAX_ACCOUNTS_PER_PROVIDER}) · Add Another</span>
+                      ) : linked ? (
                         <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30">Connected · Syncing</span>
                       ) : blockMsg ? (
                         <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-300/60 dark:border-slate-700">Handled via macOS</span>

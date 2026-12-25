@@ -481,6 +481,72 @@ class TestFastAPIWithoutMacOS(unittest.TestCase):
                 "Expected automatic initial pull to import remote iCloud contact",
             )
 
+    def test_multi_account_creation_and_soft_cap_of_5(self):
+        with patch("os.makedirs"):
+            server_mod = importlib.import_module("bridge.server")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            icloud = _FakeCloudAdapter("icloud")
+            dedupe = ContactDeduplicator(
+                backup_dir=os.path.join(tmpdir, "backups"),
+                ignored_state_path=os.path.join(tmpdir, "ignored.json"),
+            )
+            isolated_engine = HubSyncEngine(
+                state_path=os.path.join(tmpdir, "hub_state.json"),
+                backup_dir=os.path.join(tmpdir, "backups"),
+                deduplicator=dedupe,
+                adapters={"icloud": icloud},
+                seed_contacts=[],
+            )
+            isolated_settings = BackupSettings(
+                backup_dir=os.path.join(tmpdir, "backups"),
+                auto_backup_before_sync=False,
+            )
+
+            with patch.object(server_mod, "sync_engine", isolated_engine), patch.object(
+                server_mod, "groups_db", []
+            ), patch.object(
+                server_mod, "smart_filters_db", []
+            ), patch.object(
+                server_mod, "_save_credentials_store"
+            ), patch.object(
+                server_mod, "load_backup_settings", return_value=isolated_settings
+            ), patch.object(
+                server_mod, "log_event"
+            ), patch(
+                "bridge.logger.log_event"
+            ):
+                client = TestClient(server_mod.app)
+                for i in range(1, 6):
+                    resp = client.post(
+                        "/accounts/icloud",
+                        json={
+                            "name": f"Apple iCloud (user{i}@example.com)",
+                            "apple_id": f"user{i}@example.com",
+                            "app_password": "fake-app-password",
+                            "sync_direction": "two_way",
+                            "paused": False,
+                            "add_new": i > 1,
+                        },
+                    )
+                    self.assertEqual(resp.status_code, 200, resp.text)
+
+                self.assertEqual(len(isolated_engine.accounts), 5)
+
+                # 6th account hits soft cap of 5
+                over_cap = client.post(
+                    "/accounts/icloud",
+                    json={
+                        "name": "Apple iCloud (user6@example.com)",
+                        "apple_id": "user6@example.com",
+                        "app_password": "fake-app-password",
+                        "sync_direction": "two_way",
+                        "paused": False,
+                        "add_new": True,
+                    },
+                )
+                self.assertEqual(over_cap.status_code, 400)
+                self.assertIn("Soft limit of 5", over_cap.json()["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

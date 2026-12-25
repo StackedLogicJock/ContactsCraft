@@ -2640,6 +2640,58 @@ async def get_accounts():
     return enriched
 
 
+MAX_ACCOUNTS_PER_PROVIDER = 5
+
+
+def _provider_from_account_id(account_id: str) -> str:
+    raw = str(account_id or "").strip().lower()
+    return raw.split(":", 1)[0] if ":" in raw else raw
+
+
+def _resolve_account_id(
+    provider_key: str,
+    email_or_user: Optional[str] = None,
+    explicit_id: Optional[str] = None,
+) -> str:
+    """Resolve a unique AccountConfig.id for single or multi-account cloud setups (soft cap 5 per provider)."""
+    pkey = str(provider_key or "").strip().lower()
+    if pkey == "macos":
+        return "macos"
+    if explicit_id:
+        clean_id = str(explicit_id).strip().lower()
+        if clean_id == pkey or clean_id.startswith(f"{pkey}:"):
+            return clean_id
+
+    ident = str(email_or_user or "").strip().lower()
+    same_type = [a for a in sync_engine.accounts.values() if a.type.lower() == pkey]
+
+    if ident:
+        for acc in same_type:
+            creds = sync_engine.get_credentials(acc.id) or {}
+            acc_ident = str(
+                creds.get("email") or creds.get("apple_id") or creds.get("username") or ""
+            ).strip().lower()
+            if acc_ident == ident or acc.id.lower() == f"{pkey}:{ident}":
+                return acc.id
+
+    if not same_type:
+        return pkey
+
+    if len(same_type) >= MAX_ACCOUNTS_PER_PROVIDER:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Soft limit of {MAX_ACCOUNTS_PER_PROVIDER} {pkey} accounts reached.",
+        )
+
+    base = f"{pkey}:{ident}" if ident else f"{pkey}:{len(same_type) + 1}"
+    candidate = base
+    suffix = 2
+    while candidate in sync_engine.accounts:
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+    return candidate
+
+
 @app.post("/accounts/oauth/{provider}", response_model=AccountConfig)
 async def oauth_connect_account(provider: str, payload: Dict[str, Any] = Body(default={})):
     """Trigger interactive browser OAuth 2.0 loopback flow for google or m365 and connect the account."""
@@ -2650,7 +2702,26 @@ async def oauth_connect_account(provider: str, payload: Dict[str, Any] = Body(de
             detail=f"Browser OAuth is only supported for google and m365, not: {provider}",
         )
 
-    saved_creds = dict(sync_engine.get_credentials(provider_key))
+    explicit_id = payload.get("account_id")
+    add_new = bool(payload.get("add_new"))
+    if add_new:
+        same_type = [a for a in sync_engine.accounts.values() if a.type.lower() == provider_key]
+        if len(same_type) >= MAX_ACCOUNTS_PER_PROVIDER:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Soft limit of {MAX_ACCOUNTS_PER_PROVIDER} {provider_key} accounts reached.",
+            )
+
+    lookup_id = str(explicit_id).strip().lower() if explicit_id else provider_key
+    raw_saved = dict(sync_engine.get_credentials(lookup_id)) if not add_new else {}
+    saved_creds: Dict[str, Any] = {}
+    if add_new:
+        base_creds = sync_engine.get_credentials(provider_key) or {}
+        for k in ("client_id", "client_secret", "tenant_id"):
+            if base_creds.get(k):
+                saved_creds[k] = base_creds[k]
+    else:
+        saved_creds = raw_saved
     payload_creds = payload.get("credentials")
     merged_input: Dict[str, Any] = dict(saved_creds)
     if isinstance(payload_creds, dict):
@@ -2718,8 +2789,9 @@ async def oauth_connect_account(provider: str, payload: Dict[str, Any] = Body(de
         log_event("ERROR", provider_key, "oauth", f"Browser OAuth sign-in failed for {provider_key}: {exc}")
         raise HTTPException(status_code=502, detail=f"Browser OAuth sign-in failed: {exc}")
 
-    existing = sync_engine.accounts.get(provider_key)
     email = oauth_result.get("email")
+    target_id = _resolve_account_id(provider_key, email_or_user=email, explicit_id=explicit_id)
+    existing = sync_engine.accounts.get(target_id)
     requested_name = (payload.get("name") or "").strip() if isinstance(payload.get("name"), str) else ""
     if requested_name:
         account_name = requested_name
@@ -2734,7 +2806,7 @@ async def oauth_connect_account(provider: str, payload: Dict[str, Any] = Body(de
     auto_sync_minutes = payload.get("auto_sync_minutes") or (existing.auto_sync_minutes if existing else 15)
 
     account = AccountConfig(
-        id=provider_key,
+        id=target_id,
         name=account_name,
         type=provider_key,
         credentials={},
@@ -2771,12 +2843,22 @@ async def start_account_oauth(provider: str, payload: Dict[str, Any] = Body(defa
     display_name = payload.get("name") or ("Google Contacts" if provider_key == "google" else "Microsoft 365")
 
     def _on_tokens(creds: Dict[str, Any]) -> None:
-        existing = sync_engine.accounts.get(provider_key)
-        merged_creds = dict(sync_engine.get_credentials(provider_key))
+        target_id = _resolve_account_id(
+            provider_key,
+            email_or_user=creds.get("email"),
+            explicit_id=payload.get("account_id"),
+        )
+        existing = sync_engine.accounts.get(target_id)
+        merged_creds = dict(sync_engine.get_credentials(target_id))
         merged_creds.update(creds)
+        resolved_name = (
+            existing.name
+            if existing
+            else (f"{display_name} ({creds['email']})" if creds.get("email") else display_name)
+        )
         account = AccountConfig(
-            id=provider_key,
-            name=existing.name if existing else display_name,
+            id=target_id,
+            name=resolved_name,
             type=provider_key,
             credentials={},
             enabled=True,
@@ -2814,7 +2896,8 @@ async def account_oauth_status(provider: str):
 
 @app.post("/accounts/{provider}/test")
 async def test_account(provider: str, config: Dict[str, Any] = Body(default={})):
-    provider_key = provider.lower()
+    account_id = provider.lower()
+    provider_key = _provider_from_account_id(account_id)
     if provider_key not in {"macos", "icloud", "google", "m365"}:
         raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
 
@@ -3066,10 +3149,17 @@ async def _trigger_initial_pull_reconcile(provider_key: str) -> None:
 
 @app.post("/accounts/{provider}", response_model=AccountConfig)
 async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
-    provider_key = provider.lower()
+    raw_id = provider.lower()
+    provider_key = _provider_from_account_id(raw_id)
     if provider_key not in {"macos", "icloud", "google", "m365"}:
         raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
-    prev_acc = sync_engine.accounts.get(provider_key)
+    target_id = raw_id
+    if raw_id == provider_key and provider_key == "icloud":
+        raw_creds = config.get("credentials") if isinstance(config.get("credentials"), dict) else config
+        apple_ident = raw_creds.get("apple_id") or raw_creds.get("username") if isinstance(raw_creds, dict) else None
+        if apple_ident or config.get("add_new"):
+            target_id = _resolve_account_id("icloud", email_or_user=apple_ident, explicit_id=config.get("account_id"))
+    prev_acc = sync_engine.accounts.get(target_id)
     was_active = bool(prev_acc and prev_acc.enabled and not prev_acc.paused)
 
     sync_direction = config.get("sync_direction", "two_way")
@@ -3141,7 +3231,7 @@ async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
         credentials["auto_discover"] = True
 
     new_account = AccountConfig(
-        id=provider_key,
+        id=target_id,
         name=name,
         type=provider_key,
         credentials={},
@@ -3157,11 +3247,11 @@ async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
     )
     should_disconnect = bool(config.get("disconnect") or config.get("clear_credentials"))
     if should_disconnect:
-        sync_engine.remove_credentials(provider_key, persist=False)
+        sync_engine.remove_credentials(target_id, persist=False)
         saved = sync_engine.upsert_account(new_account, credentials={})
         _save_credentials_store()
     else:
-        merged_credentials = dict(sync_engine.get_credentials(provider_key))
+        merged_credentials = dict(sync_engine.get_credentials(target_id))
         if credentials:
             merged_credentials.update(credentials)
         saved = sync_engine.upsert_account(new_account, credentials=merged_credentials)
@@ -3169,7 +3259,7 @@ async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
             _enforce_apple_mutual_exclusion(provider_key)
         _save_credentials_store()
         if enabled and not was_active and sync_direction not in ("push", "push_only"):
-            asyncio.create_task(_trigger_initial_pull_reconcile(provider_key))
+            asyncio.create_task(_trigger_initial_pull_reconcile(target_id))
     if provider_key == "macos":
         saved_creds = sync_engine.get_credentials(provider_key)
         return saved.model_copy(
@@ -3187,16 +3277,17 @@ async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
 
 @app.delete("/accounts/{provider}")
 async def disconnect_account(provider: str):
-    provider_key = provider.lower()
+    target_id = provider.lower()
+    provider_key = _provider_from_account_id(target_id)
     if provider_key not in {"macos", "icloud", "google", "m365"}:
         raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
-    sync_engine.remove_credentials(provider_key, persist=False)
-    if provider_key in sync_engine.accounts:
-        sync_engine.accounts.pop(provider_key, None)
+    sync_engine.remove_credentials(target_id, persist=False)
+    if target_id in sync_engine.accounts:
+        sync_engine.accounts.pop(target_id, None)
         sync_engine.save_state()
     _save_credentials_store()
-    log_event("INFO", provider_key, "account", f"Disconnected {provider_key} account and cleared credentials")
-    return {"status": "disconnected", "provider": provider_key}
+    log_event("INFO", provider_key, "account", f"Disconnected {target_id} account and cleared credentials")
+    return {"status": "disconnected", "provider": provider_key, "account_id": target_id}
 
 
 @app.get("/sync/status")
