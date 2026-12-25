@@ -71,7 +71,10 @@ _SYSTEM_GROUP_RESOURCES = frozenset(
         "contactGroups/chatContacts",
     }
 )
-GOOGLE_OAUTH_SCOPES = ["https://www.googleapis.com/auth/contacts"]
+GOOGLE_OAUTH_SCOPES = [
+    "https://www.googleapis.com/auth/contacts",
+    "https://www.googleapis.com/auth/userinfo.email",
+]
 GOOGLE_PERSON_FIELDS = (
     "names,nicknames,emailAddresses,phoneNumbers,organizations,"
     "addresses,biographies,birthdays,photos,memberships,metadata"
@@ -1883,6 +1886,18 @@ def _read_env_value(key: str) -> Optional[str]:
 def _fetch_google_profile_email(access_token: str) -> Optional[str]:
     if not access_token:
         return None
+    try:
+        ui_resp = httpx.get(
+            "https://www.googleapis.com/oauth2/v2/userinfo",
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=10.0,
+        )
+        if ui_resp.status_code == 200:
+            ui_data = ui_resp.json()
+            if ui_data.get("email"):
+                return str(ui_data["email"]).strip()
+    except Exception:
+        pass
     try:
         resp = httpx.get(
             f"{PEOPLE_API_BASE}/people/me",

@@ -2629,6 +2629,17 @@ async def get_accounts():
         }
         if acc_status == "paused":
             updates["last_error"] = None
+        if acc.type in {"google", "m365", "icloud"} and "(" not in (acc.name or ""):
+            ident = str(
+                (creds.get("email") or creds.get("apple_id") or creds.get("username") or "")
+                if isinstance(creds, dict)
+                else ""
+            ).strip()
+            if ident:
+                updates["name"] = f"{acc.name} ({ident})"
+            elif ":" in acc.id:
+                suffix = acc.id.split(":", 1)[1]
+                updates["name"] = f"{acc.name} (Account {suffix})"
         if acc.type == "macos":
             updates["bridged_containers"] = await run_in_threadpool(_get_macos_bridged_containers, False)
             updates["credentials"] = {

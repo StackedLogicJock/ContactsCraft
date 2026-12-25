@@ -394,34 +394,67 @@ def compute_contact_content_hash(contact: CanonicalContact) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
+def _vcard_escape_text(value: Optional[str], multiline: bool = False) -> str:
+    """Escape vCard 3.0 special characters and prevent raw CR/LF from breaking card lines."""
+    s = str(value or "").replace("\r\n", "\n").replace("\r", "\n")
+    s = s.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,")
+    if multiline:
+        return s.replace("\n", "\\n")
+    return " ".join(part.strip() for part in s.split("\n") if part.strip())
+
+
+def _shrink_photo_for_icloud(avatar_bytes: bytes, max_bytes: int = 135_000) -> bytes:
+    """Downscale/re-encode oversized avatars so iCloud CardDAV photo size limits are respected."""
+    if not avatar_bytes or len(avatar_bytes) <= max_bytes:
+        return avatar_bytes
+    try:
+        from PIL import Image
+        import io
+
+        with Image.open(io.BytesIO(avatar_bytes)) as img:
+            rgb = img.convert("RGB")
+            for max_dim in (512, 384, 256):
+                resized = rgb.copy()
+                resized.thumbnail((max_dim, max_dim))
+                for quality in (82, 70, 58):
+                    buf = io.BytesIO()
+                    resized.save(buf, format="JPEG", quality=quality, optimize=True)
+                    data = buf.getvalue()
+                    if len(data) <= max_bytes:
+                        return data
+            return data  # smallest attempted JPEG
+    except Exception:
+        return avatar_bytes
+
+
 def contact_to_vcard(contact: CanonicalContact, uid: Optional[str] = None) -> str:
     """Serialize a CanonicalContact into a vCard 3.0 payload with UUIDv4 UID."""
     card_uid = normalize_icloud_uid(uid or str(contact.id))
-    fn = f"{contact.first_name} {contact.last_name}".strip() or "Unnamed Contact"
+    fn_raw = f"{contact.first_name} {contact.last_name}".strip() or "Unnamed Contact"
     lines = [
         "BEGIN:VCARD",
         "VERSION:3.0",
         f"UID:{card_uid}",
-        f"N:{contact.last_name};{contact.first_name};;;",
-        f"FN:{fn}",
+        f"N:{_vcard_escape_text(contact.last_name)};{_vcard_escape_text(contact.first_name)};;;",
+        f"FN:{_vcard_escape_text(fn_raw)}",
     ]
     if contact.nick_name:
-        lines.append(f"NICKNAME:{contact.nick_name}")
+        lines.append(f"NICKNAME:{_vcard_escape_text(contact.nick_name)}")
     if getattr(contact, "company", None):
-        lines.append(f"ORG:{contact.company}")
+        lines.append(f"ORG:{_vcard_escape_text(contact.company)}")
     if getattr(contact, "title", None):
-        lines.append(f"TITLE:{contact.title}")
+        lines.append(f"TITLE:{_vcard_escape_text(contact.title)}")
     for email in contact.emails:
         etype = (email.label or "OTHER").upper()
-        lines.append(f"EMAIL;TYPE=INTERNET,{etype}:{email.email}")
+        lines.append(f"EMAIL;TYPE=INTERNET,{etype}:{_vcard_escape_text(str(email.email))}")
     for phone in contact.phones:
         ptype = (phone.label or "CELL").upper()
-        lines.append(f"TEL;TYPE={ptype}:{phone.number}")
+        lines.append(f"TEL;TYPE={ptype}:{_vcard_escape_text(phone.number)}")
     for addr in contact.addresses:
         atype = (addr.label or "HOME").upper()
         lines.append(
-            f"ADR;TYPE={atype}:;;{addr.street or ''};{addr.city or ''};"
-            f"{addr.state or ''};{addr.zip or ''};{addr.country or ''}"
+            f"ADR;TYPE={atype}:;;{_vcard_escape_text(addr.street)};{_vcard_escape_text(addr.city)};"
+            f"{_vcard_escape_text(addr.state)};{_vcard_escape_text(addr.zip)};{_vcard_escape_text(addr.country)}"
         )
     cleaned_notes = normalize_contact_notes(
         contact.notes,
@@ -429,13 +462,12 @@ def contact_to_vcard(contact: CanonicalContact, uid: Optional[str] = None) -> st
         title=getattr(contact, "title", None),
     )
     if cleaned_notes:
-        escaped_notes = cleaned_notes.replace("\n", "\\n")
-        lines.append(f"NOTE:{escaped_notes}")
+        lines.append(f"NOTE:{_vcard_escape_text(cleaned_notes, multiline=True)}")
     lines.append("END:VCARD")
     vcard = "\r\n".join(lines) + "\r\n"
     avatar_bytes = read_contact_original_avatar(contact.id)
     if avatar_bytes:
-        vcard = embed_vcard_photo(vcard, avatar_bytes)
+        vcard = embed_vcard_photo(vcard, _shrink_photo_for_icloud(avatar_bytes))
     return vcard
 
 
@@ -820,6 +852,18 @@ class ICloudSyncAdapter(BaseSyncAdapter):
                 headers["If-None-Match"] = "*"
 
             resp = await client.put(target_url, content=vcard_payload.encode("utf-8"), headers=headers)
+            if resp.status_code == 404 and link is not None:
+                # Stale remote_id URL on iCloud: recreate at canonical UID URL without If-Match
+                card_uid = normalize_icloud_uid(str(contact.id))
+                target_url = f"{book_url}/{card_uid}.vcf"
+                vcard_payload = contact_to_vcard(contact, uid=card_uid)
+                create_headers = {
+                    "Content-Type": "text/vcard; charset=utf-8",
+                    "If-None-Match": "*",
+                }
+                resp = await client.put(
+                    target_url, content=vcard_payload.encode("utf-8"), headers=create_headers
+                )
             if resp.status_code == 412:
                 return PushResult(
                     remote_id=target_url,

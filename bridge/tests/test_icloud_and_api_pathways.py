@@ -204,6 +204,44 @@ class TestICloudAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res.skipped)
         self.assertEqual(res.skip_reason, "icloud_http_403")
 
+    async def test_icloud_push_404_recreates_at_canonical_uid(self):
+        responses = [
+            _mock_http_response(404, text="Not Found"),
+            _mock_http_response(201, headers={"etag": '"recreated-etag"'}),
+        ]
+        client = MagicMock()
+        client.put = AsyncMock(side_effect=responses)
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=False)
+
+        adapter = ICloudSyncAdapter()
+        creds = {
+            "apple_id": "alex@example.com",
+            "app_password": "fake-app-password",
+            "addressbook_url": "https://contacts.icloud.com/123/carddavhome/card",
+        }
+        contact = CanonicalContact(
+            first_name="Jordan",
+            last_name="StaleUrl",
+            company="Example\nCorp; LLC",
+            notes="Line1\r\nLine2",
+            emails=[EmailEntry(label="Work", email="jordan@example.com")],
+        )
+        stale_link = ProviderLink(
+            provider="icloud",
+            remote_id="https://contacts.icloud.com/123/carddavhome/card/stale-id.vcf",
+            etag='"old-etag"',
+        )
+        with patch("bridge.sync_engine.httpx.AsyncClient", return_value=client):
+            res = await adapter.push(creds, contact, link=stale_link)
+
+        self.assertFalse(res.skipped)
+        self.assertEqual(res.etag, '"recreated-etag"')
+        self.assertEqual(client.put.await_count, 2)
+        recreated_vcard = client.put.call_args_list[1].kwargs["content"].decode("utf-8")
+        self.assertIn("ORG:Example Corp\\; LLC", recreated_vcard)
+        self.assertIn("NOTE:Line1\\nLine2", recreated_vcard)
+
 
 class TestCloudPathwaysWithoutMacOS(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
