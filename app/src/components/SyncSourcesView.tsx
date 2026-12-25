@@ -489,32 +489,6 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                             <span className="text-slate-300 dark:text-slate-600">·</span>
                             <span>Pulled {acc.stats?.pulled ?? 0} · Pushed {acc.stats?.pushed ?? 0}</span>
                           </div>
-                          {APPLE_TRADEOFF_COPY[p] && (
-                            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">
-                              {APPLE_TRADEOFF_COPY[p]}
-                            </p>
-                          )}
-
-                          {p === 'macos' && (() => {
-                            const activeContainers = (acc.bridged_containers ?? []).filter(isNonEmptyBridgedContainer);
-                            return (
-                              <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800/80">
-                                <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
-                                  Apple Contacts folders on this Mac:
-                                </div>
-                                {activeContainers.length > 0 ? (
-                                  <BridgedContainerPills containers={activeContainers} accounts={accounts} showMirrorStatus />
-                                ) : (
-                                  <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
-                                    On My Mac &amp; enabled macOS Internet Accounts (iCloud, Exchange, Google).
-                                  </p>
-                                )}
-                                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5">
-                                  Google and Microsoft accounts connected directly below are skipped here automatically to prevent duplicates.
-                                </p>
-                              </div>
-                            );
-                          })()}
                         </div>
                       </div>
 
@@ -572,6 +546,33 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                         </button>
                       </div>
                     </div>
+
+                    {APPLE_TRADEOFF_COPY[p] && (
+                      <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                        {APPLE_TRADEOFF_COPY[p]}
+                      </p>
+                    )}
+
+                    {p === 'macos' && (() => {
+                      const activeContainers = (acc.bridged_containers ?? []).filter(isNonEmptyBridgedContainer);
+                      return (
+                        <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800/80">
+                          <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                            Apple Contacts folders on this Mac:
+                          </div>
+                          {activeContainers.length > 0 ? (
+                            <BridgedContainerPills containers={activeContainers} accounts={accounts} showMirrorStatus />
+                          ) : (
+                            <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
+                              On My Mac &amp; enabled macOS Internet Accounts (iCloud, Exchange, Google).
+                            </p>
+                          )}
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5">
+                            Google and Microsoft accounts connected directly below are skipped here automatically to prevent duplicates.
+                          </p>
+                        </div>
+                      );
+                    })()}
 
                     {errMessage && (
                       <div className="text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-500/15 border border-rose-200 dark:border-rose-500/30 rounded-xl px-3 py-2 flex items-start gap-2">

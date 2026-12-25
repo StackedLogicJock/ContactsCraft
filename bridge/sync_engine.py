@@ -827,6 +827,23 @@ class ICloudSyncAdapter(BaseSyncAdapter):
                     raw_vcard=vcard_payload,
                     conflict=True,
                 )
+            if resp.status_code == 403:
+                detail = (resp.text or "").strip()[:200]
+                log_event(
+                    "WARN",
+                    "icloud",
+                    "push",
+                    f"iCloud CardDAV PUT returned HTTP 403 for {target_url}: {detail or 'Forbidden'}",
+                    details={"url": target_url, "status": 403, "body": detail},
+                    category="sync",
+                )
+                return PushResult(
+                    remote_id=target_url,
+                    etag=link.etag if link else None,
+                    raw_vcard=vcard_payload,
+                    skipped=True,
+                    skip_reason="icloud_http_403",
+                )
             if resp.status_code not in (200, 201, 204):
                 raise RuntimeError(f"iCloud CardDAV PUT failed (HTTP {resp.status_code})")
 
@@ -840,12 +857,21 @@ class ICloudSyncAdapter(BaseSyncAdapter):
             )
 
     async def delete(self, credentials: Dict[str, Any], link: ProviderLink) -> bool:
-        auth, _ = self._auth_and_base(credentials)
+        auth, server_url = self._auth_and_base(credentials)
         headers: Dict[str, str] = {}
         if link.etag:
             headers["If-Match"] = link.etag
         async with httpx.AsyncClient(auth=auth, timeout=15.0, follow_redirects=True) as client:
-            resp = await client.delete(link.remote_id, headers=headers)
+            raw_id = str(link.remote_id or "").strip()
+            if raw_id.startswith("http://") or raw_id.startswith("https://"):
+                target_url = raw_id
+            else:
+                book_url = credentials.get("_resolved_addressbook_url") or await self._discover_addressbook_url(
+                    client, server_url, credentials
+                )
+                credentials["_resolved_addressbook_url"] = book_url
+                target_url = f"{book_url}/{normalize_icloud_uid(raw_id)}.vcf"
+            resp = await client.delete(target_url, headers=headers)
             return resp.status_code in (200, 202, 204, 404)
 
 

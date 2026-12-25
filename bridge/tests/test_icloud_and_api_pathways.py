@@ -13,6 +13,7 @@ from bridge.models import (
     CanonicalContact,
     EmailEntry,
     PhoneEntry,
+    ProviderLink,
 )
 from bridge.sync_engine import (
     BaseSyncAdapter,
@@ -153,6 +154,55 @@ class TestICloudAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertIn(".vcf", res.remote_id)
         put_call = client.put.call_args_list[-1]
         self.assertIn("FN:Jordan Cloud", put_call.kwargs["content"].decode("utf-8"))
+
+    async def test_icloud_delete_resolves_non_url_remote_id(self):
+        client = MagicMock()
+        client.delete = AsyncMock(return_value=_mock_http_response(204))
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=False)
+
+        adapter = ICloudSyncAdapter()
+        creds = {
+            "apple_id": "alex@example.com",
+            "app_password": "fake-app-password",
+            "addressbook_url": "https://contacts.icloud.com/123/carddavhome/card",
+        }
+        link = ProviderLink(
+            provider="icloud",
+            remote_id="CF3FD8D1-8F67-40B0-B35E-5DFD27D3A633:ABPerson",
+        )
+        with patch("bridge.sync_engine.httpx.AsyncClient", return_value=client):
+            ok = await adapter.delete(creds, link)
+
+        self.assertTrue(ok)
+        delete_url = client.delete.call_args_list[-1].args[0]
+        self.assertTrue(delete_url.startswith("https://contacts.icloud.com/123/carddavhome/card/"))
+        self.assertTrue(delete_url.endswith(".vcf"))
+
+    async def test_icloud_push_skips_on_per_card_403_without_crashing(self):
+        client = MagicMock()
+        client.put = AsyncMock(return_value=_mock_http_response(403, text="Forbidden"))
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=False)
+
+        adapter = ICloudSyncAdapter()
+        creds = {
+            "apple_id": "alex@example.com",
+            "app_password": "fake-app-password",
+            "addressbook_url": "https://contacts.icloud.com/123/carddavhome/card",
+        }
+        contact = CanonicalContact(
+            first_name="Jordan",
+            last_name="Forbidden",
+            emails=[EmailEntry(label="Work", email="jordan@example.com")],
+        )
+        with patch("bridge.sync_engine.httpx.AsyncClient", return_value=client), patch(
+            "bridge.sync_engine.log_event"
+        ):
+            res = await adapter.push(creds, contact, link=None)
+
+        self.assertTrue(res.skipped)
+        self.assertEqual(res.skip_reason, "icloud_http_403")
 
 
 class TestCloudPathwaysWithoutMacOS(unittest.IsolatedAsyncioTestCase):
