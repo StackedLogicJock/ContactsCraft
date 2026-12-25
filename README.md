@@ -5,8 +5,8 @@
 <h1 align="center">ContactsCraft</h1>
 
 <p align="center">
-  <strong>One clean, private address book for macOS, iCloud, Google, and Microsoft 365.</strong><br/>
-  Sync multiple accounts, merge duplicates, manage shared lists, and keep automatic backups — all directly from your computer with zero cloud relays.
+  <strong>One clean, free, open-source address book for macOS, iCloud, Google, and Microsoft 365.</strong><br/>
+  No subscriptions, no cloud relays, and no vendor lock-in — sync multiple accounts, merge duplicates, manage shared lists, and keep automatic backups directly on your own computer.
 </p>
 
 <p align="center">
@@ -20,7 +20,7 @@
 - **Your Data Stays on Your Device** — Contacts, photos, and backups live locally on your computer. Nothing is ever sent to a third-party server.
 - **Multi-Account Cloud Sync** — Connect up to 5 accounts per cloud provider (**Google Contacts**, **Microsoft 365 / Outlook.com**, and **Apple iCloud**), plus **Local macOS Contacts** on Mac.
 - **Flexible Sync Controls** — Choose **Two-Way Sync (Both ways)**, **Download Only (One-way pull)**, or **Upload Only (One-way push)** per account, or toggle any source On/Off anytime.
-- **Smart Duplicate Detection & Side-by-Side Merge** — Automatically spots duplicate people by name, email, and phone number so you can review and merge them without losing details.
+- **Smart Merge & Fix Workspace** — Detects exact and fuzzy duplicates, lets you pick the Primary contact and winning Name/Company/Title with a live preview, batch-merges exact matches in one click, and cleans up repeated fields or unformatted phone numbers.
 - **Unified Groups & Lists** — Organize your contacts once and keep groups synced across Apple Lists, Google Labels, and Microsoft Categories.
 - **Smart Fill & Guided Imports** — Paste raw email signatures or text into **Smart Fill** to extract fields, or import `.vcf`, `.csv`, and LinkedIn `Connections.csv` files.
 - **Automatic Safety Backups** — Creates `.vcf` snapshots before syncs and merges, with a mass-deletion safety guard and one-click restore.
@@ -48,6 +48,23 @@
 > **Tip for First-Time Sync:** Start new accounts in **Download Only** mode if you want to inspect your imported contacts and backups before enabling **Two-Way Sync**.
 
 > **Google Contacts Note:** Public Google OAuth app verification is currently in progress. Until Google completes verification, you may see an *"App isn't verified"* warning during browser sign-in unless you configure your own Google Cloud OAuth Client ID/Secret in **Advanced Config** or are added as a test user.
+
+---
+
+## Why Free, Open-Source & Local-First?
+
+Most multi-account contact sync tools and personal CRM apps lock basic features behind recurring SaaS subscriptions, upload your entire address book to third-party servers, or limit you to a single desktop OS. **ContactsCraft** gives you full control for free under `MIT` / `Apache-2.0`:
+
+| Capability | ContactsCraft (Free & Open Source) | Typical Paid Contact SaaS / Desktop Tools |
+| :--- | :--- | :--- |
+| **Pricing & Licensing** | **100% Free** (`MIT OR Apache-2.0`), no subscriptions or feature paywalls | Recurring monthly/annual subscription or paid per-version license |
+| **Data Privacy** | **Local-only** — contacts, photos, and `.vcf` backups stay on your machine | Often routed through or stored on vendor cloud servers |
+| **Multi-Account Sync** | Up to **5 accounts each** for Google, Microsoft 365, and iCloud + Local macOS | Often capped on free tiers or locked to one platform |
+| **Merge & Fix** | **Included** — exact & fuzzy matching, field-level preview, batch Merge All, hygiene cleanup | Often gated behind paid tiers or manual-only |
+| **Groups, Filters & Views** | Unified Groups/Labels/Categories, Smart Filters, customizable columns, Comfy/Compact density | Varies; full customization usually requires paid plan |
+| **Backups & Audit Trail** | Automatic pre-sync/pre-merge `.vcf` snapshots, 1-click restore, field-level Activity diff timeline | Limited export or paid-tier undo history |
+| **Platforms** | **macOS, Windows & Linux** desktop builds | Often macOS-only or web-only |
+| **Cloud Enrichment / Mobile App** | **Not included by design** (no third-party scraping; phones update via iCloud/Google/M365 sync) | Often bundled on paid SaaS plans |
 
 ---
 
