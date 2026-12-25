@@ -73,7 +73,7 @@ Most people have contacts fragmented across work email, personal Gmail, iCloud, 
 
 > **Tip for First-Time Sync:** Start new accounts in **Download Only** mode if you want to inspect your imported contacts and backups before enabling **Two-Way Sync**.
 
-> **Google Contacts Note:** Public Google OAuth app verification is currently in progress. Until Google completes verification, you may see an *"App isn't verified"* warning during browser sign-in unless you configure your own Google Cloud OAuth Client ID/Secret in **Advanced Config** or are added as a test user.
+> **Google & Microsoft 365 OAuth Note:** Shared public OAuth app verification is still in progress. In standalone builds, expand **Advanced: Custom OAuth App Config** when connecting Google or Microsoft 365 to enter your own Client ID (and Client Secret for Google), or place a `.env` file in your app data folder (`~/Library/Application Support/ContactsCraft/.env` on macOS).
 
 ---
 

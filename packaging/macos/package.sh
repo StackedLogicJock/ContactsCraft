@@ -32,6 +32,11 @@ echo "==> Freezing ContactsCraft.app with PyInstaller..."
 rm -rf "${APP_BUNDLE}" "${PYI_WORK}"
 mkdir -p "${OUT_DIR}"
 
+EXTRA_DATA=()
+if [[ "${CONTACTSCRAFT_BUNDLE_ENV:-0}" == "1" && -s "${ROOT_DIR}/.env" ]]; then
+  EXTRA_DATA+=(--add-data "${ROOT_DIR}/.env:.")
+fi
+
 PYTHONPATH="${ROOT_DIR}" "${BUILD_VENV}/bin/pyinstaller" \
   --noconfirm \
   --clean \
@@ -44,6 +49,7 @@ PYTHONPATH="${ROOT_DIR}" "${BUILD_VENV}/bin/pyinstaller" \
   --specpath "${PYI_WORK}" \
   --paths "${ROOT_DIR}" \
   --add-data "${ROOT_DIR}/app/dist:app" \
+  "${EXTRA_DATA[@]}" \
   --hidden-import "bridge.server" \
   --hidden-import "bridge.sync_engine" \
   --hidden-import "bridge.providers.macos_contacts" \

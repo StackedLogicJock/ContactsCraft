@@ -83,7 +83,19 @@ jobs:
           node-version: "20"
           cache: npm
           cache-dependency-path: app/package-lock.json
+      - name: Prepare optional OAuth client defaults
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          M365_CLIENT_ID: ${{ secrets.M365_CLIENT_ID }}
+        run: |
+          : > .env
+          [ -n "$GOOGLE_CLIENT_ID" ] && echo "GOOGLE_CLIENT_ID=$GOOGLE_CLIENT_ID" >> .env || true
+          [ -n "$GOOGLE_CLIENT_SECRET" ] && echo "GOOGLE_CLIENT_SECRET=$GOOGLE_CLIENT_SECRET" >> .env || true
+          [ -n "$M365_CLIENT_ID" ] && echo "M365_CLIENT_ID=$M365_CLIENT_ID" >> .env || true
       - name: Build & verify macOS .dmg
+        env:
+          CONTACTSCRAFT_BUNDLE_ENV: "1"
         run: |
           ./packaging/macos/package.sh 0.1.0
           ./packaging/macos/verify.sh
@@ -106,8 +118,22 @@ jobs:
           node-version: "20"
           cache: npm
           cache-dependency-path: app/package-lock.json
+      - name: Prepare optional OAuth client defaults
+        shell: pwsh
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          M365_CLIENT_ID: ${{ secrets.M365_CLIENT_ID }}
+        run: |
+          $lines = @()
+          if ($env:GOOGLE_CLIENT_ID) { $lines += "GOOGLE_CLIENT_ID=$($env:GOOGLE_CLIENT_ID)" }
+          if ($env:GOOGLE_CLIENT_SECRET) { $lines += "GOOGLE_CLIENT_SECRET=$($env:GOOGLE_CLIENT_SECRET)" }
+          if ($env:M365_CLIENT_ID) { $lines += "M365_CLIENT_ID=$($env:M365_CLIENT_ID)" }
+          Set-Content -Path ".env" -Value $lines -Encoding UTF8
       - name: Build & verify Windows bundle
         shell: pwsh
+        env:
+          CONTACTSCRAFT_BUNDLE_ENV: "1"
         run: |
           ./packaging/windows/package.ps1 -Version 0.1.0
           ./packaging/windows/verify.ps1
@@ -129,6 +155,16 @@ jobs:
           node-version: "20"
           cache: npm
           cache-dependency-path: app/package-lock.json
+      - name: Prepare optional OAuth client defaults
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          M365_CLIENT_ID: ${{ secrets.M365_CLIENT_ID }}
+        run: |
+          : > .env
+          [ -n "$GOOGLE_CLIENT_ID" ] && echo "GOOGLE_CLIENT_ID=$GOOGLE_CLIENT_ID" >> .env || true
+          [ -n "$GOOGLE_CLIENT_SECRET" ] && echo "GOOGLE_CLIENT_SECRET=$GOOGLE_CLIENT_SECRET" >> .env || true
+          [ -n "$M365_CLIENT_ID" ] && echo "M365_CLIENT_ID=$M365_CLIENT_ID" >> .env || true
       - name: Build & verify Linux bundle
         run: |
           ./packaging/linux/package.sh 0.1.0

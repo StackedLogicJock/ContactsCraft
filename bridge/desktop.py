@@ -18,12 +18,36 @@ def _default_state_dir() -> str:
     return os.path.join(base, "ContactsCraft")
 
 
+def _load_env_file(path: str) -> None:
+    if not os.path.isfile(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip().strip('"').strip("'")
+                if key and key not in os.environ:
+                    os.environ[key] = value
+    except Exception:
+        pass
+
+
 def _configure_environment() -> None:
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and not os.environ.get("CONTACTSCRAFT_STATE_DIR"):
         state_dir = _default_state_dir()
         os.makedirs(state_dir, exist_ok=True)
         os.environ["CONTACTSCRAFT_STATE_DIR"] = state_dir
+
+    # Load user-supplied .env from state dir first, then optional bundled defaults.
+    if os.environ.get("CONTACTSCRAFT_STATE_DIR"):
+        _load_env_file(os.path.join(os.environ["CONTACTSCRAFT_STATE_DIR"], ".env"))
+    if is_frozen and hasattr(sys, "_MEIPASS"):
+        _load_env_file(os.path.join(sys._MEIPASS, ".env"))
 
     if not os.environ.get("CONTACTSCRAFT_FRONTEND_DIR"):
         if is_frozen and hasattr(sys, "_MEIPASS"):

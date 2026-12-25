@@ -33,6 +33,13 @@ if (Test-Path $OutDir) { Remove-Item -Recurse -Force $OutDir }
 if (Test-Path $PyiWork) { Remove-Item -Recurse -Force $PyiWork }
 New-Item -ItemType Directory -Force -Path $OutRoot | Out-Null
 
+$ExtraArgs = @()
+$EnvFile = Join-Path $RootDir ".env"
+if ($env:CONTACTSCRAFT_BUNDLE_ENV -eq "1" -and (Test-Path $EnvFile) -and ((Get-Item $EnvFile).Length -gt 0)) {
+  $ExtraArgs += "--add-data"
+  $ExtraArgs += "$EnvFile;."
+}
+
 $env:PYTHONPATH = $RootDir
 & $PyiExe `
   --noconfirm `
@@ -45,6 +52,7 @@ $env:PYTHONPATH = $RootDir
   --specpath $PyiWork `
   --paths $RootDir `
   --add-data "$(Join-Path $RootDir 'app\dist');app" `
+  @ExtraArgs `
   --hidden-import "bridge.server" `
   --hidden-import "bridge.sync_engine" `
   --hidden-import "bridge.providers.macos_contacts" `
