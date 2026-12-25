@@ -12,6 +12,8 @@
   <string>ContactsCraft</string>
   <key>CFBundleExecutable</key>
   <string>ContactsCraft</string>
+  <key>CFBundleIconFile</key>
+  <string>contactscraft</string>
   <key>CFBundleIdentifier</key>
   <string>@APP_ID@</string>
   <key>CFBundleInfoDictionaryVersion</key>

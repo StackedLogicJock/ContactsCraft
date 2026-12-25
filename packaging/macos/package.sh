@@ -63,6 +63,9 @@ PYTHONPATH="${ROOT_DIR}" "${BUILD_VENV}/bin/pyinstaller" \
   "${ROOT_DIR}/bridge/desktop.py"
 
 cp "${ROOT_DIR}/LICENSE-MIT" "${ROOT_DIR}/LICENSE-APACHE" "${ROOT_DIR}/NOTICE" "${RESOURCES_DIR}/"
+if [[ -f "${ROOT_DIR}/assets/app-icon/contactscraft.icns" ]]; then
+  cp "${ROOT_DIR}/assets/app-icon/contactscraft.icns" "${RESOURCES_DIR}/contactscraft.icns"
+fi
 
 sed \
   -e "s|@APP_ID@|${APP_ID}|g" \

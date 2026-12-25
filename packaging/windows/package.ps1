@@ -39,6 +39,11 @@ if ($env:CONTACTSCRAFT_BUNDLE_ENV -eq "1" -and (Test-Path $EnvFile) -and ((Get-I
   $ExtraArgs += "--add-data"
   $ExtraArgs += "$EnvFile;."
 }
+$WinIcon = Join-Path $RootDir "assets\app-icon\contactscraft.ico"
+if (Test-Path $WinIcon) {
+  $ExtraArgs += "--icon"
+  $ExtraArgs += $WinIcon
+}
 
 $env:PYTHONPATH = $RootDir
 & $PyiExe `
