@@ -45,6 +45,8 @@ class TestMacOSContactsProvider(unittest.TestCase):
                 CNContainerTypeLocal=1,
                 CNContainerTypeExchange=2,
                 CNContainerTypeCardDAV=3,
+                CNContactStore=MagicMock(),
+                CNContact=MagicMock(),
                 CNSaveRequest=MagicMock,
                 CNMutableContact=MagicMock,
             )
