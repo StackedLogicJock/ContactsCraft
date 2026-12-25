@@ -29,4 +29,23 @@ hdiutil create \
   "${DMG_PATH}"
 
 rm -rf "${STAGE_DIR}"
+
+SIGN_IDENTITY="${APPLE_SIGN_IDENTITY:--}"
+if [[ "${SIGN_IDENTITY}" != "-" ]]; then
+  echo "==> Signing ${DMG_PATH} (identity=${SIGN_IDENTITY})..."
+  codesign --force --sign "${SIGN_IDENTITY}" --timestamp "${DMG_PATH}"
+fi
+
+if [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+  echo "==> Notarizing ${DMG_PATH} (team=${APPLE_TEAM_ID})..."
+  xcrun notarytool submit "${DMG_PATH}" \
+    --apple-id "${APPLE_ID}" \
+    --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+    --team-id "${APPLE_TEAM_ID}" \
+    --wait
+  echo "==> Stapling notarization ticket to ${DMG_PATH}..."
+  xcrun stapler staple "${DMG_PATH}"
+  xcrun stapler validate "${DMG_PATH}"
+fi
+
 echo "==> Created ${DMG_PATH}"
