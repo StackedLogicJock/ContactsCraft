@@ -1,7 +1,7 @@
 import React from 'react';
 import {
   Activity, ArrowRight, Building2, CheckCircle2, Cloud, GitMerge,
-  MailWarning, PauseCircle, PhoneOff, Plus, RefreshCw, Sparkles, Upload,
+  MailWarning, PauseCircle, PhoneOff, Plus, RefreshCw, Sparkles, Upload, Wand2,
 } from 'lucide-react';
 import { AccountConfig, ActivityEvent, BridgeMode, CanonicalContact, ProviderId, SyncingTarget } from '../types';
 import { PROVIDERS } from './AccountSetupHelpers';
@@ -15,6 +15,7 @@ interface DashboardViewProps {
   contacts: CanonicalContact[];
   accounts: AccountConfig[];
   duplicateCount: number;
+  fixCount?: number;
   activity: ActivityEvent[];
   syncing: boolean;
   syncingTarget?: SyncingTarget;
@@ -25,6 +26,7 @@ interface DashboardViewProps {
   onImportFile?: (file: File) => void;
   onOpenQuickParse: () => void;
   onOpenDuplicates: () => void;
+  onOpenFixCleanup?: () => void;
   onSelectHygieneFilter: (filter: SmartFilterId) => void;
   onAddContact?: () => void;
 }
@@ -51,9 +53,9 @@ const cardCls = 'rounded-xl border border-slate-200/80 dark:border-slate-800 bg-
 const kickerCls = 'text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400';
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
-  mode, contacts, accounts, duplicateCount, activity, syncing, syncingTarget = null,
+  mode, contacts, accounts, duplicateCount, fixCount = 0, activity, syncing, syncingTarget = null,
   onSyncAll, onOpenSyncSources, onOpenAddSource, onOpenBridgeSettings,
-  onImportFile, onOpenQuickParse, onOpenDuplicates, onSelectHygieneFilter, onAddContact,
+  onImportFile, onOpenQuickParse, onOpenDuplicates, onOpenFixCleanup, onSelectHygieneFilter, onAddContact,
 }) => {
   const isAnySyncing = syncing || syncingTarget !== null;
   const isSyncingAll = syncingTarget === 'all' || (syncing && syncingTarget === null);
@@ -75,7 +77,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     ? Math.round(((contacts.length - noCompanyCount) / contacts.length) * 100)
     : 0;
 
-  const totalIssues = duplicateCount + missingPhoneCount;
+  const totalIssues = duplicateCount + missingPhoneCount + fixCount;
 
   const hygieneItems = [
     {
@@ -86,6 +88,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       icon: GitMerge,
       tone: duplicateCount > 0 ? 'text-rose-700 dark:text-rose-300 bg-rose-50/80 dark:bg-rose-500/15 ring-rose-200/80 dark:ring-rose-500/30' : 'text-slate-400 dark:text-slate-500 bg-slate-50 dark:bg-slate-900/60 ring-slate-200/70 dark:ring-slate-700/70',
       onClick: onOpenDuplicates,
+    },
+    {
+      id: 'fix_cleanup',
+      label: 'Fix & Clean Up',
+      desc: fixCount > 0 ? 'Duplicate fields, unformatted phones, or empty cards' : 'Phone numbers and fields look clean',
+      count: fixCount,
+      icon: Wand2,
+      tone: fixCount > 0 ? 'text-blue-700 dark:text-blue-300 bg-blue-50/80 dark:bg-blue-500/15 ring-blue-200/80 dark:ring-blue-500/30' : 'text-slate-400 dark:text-slate-500 bg-slate-50 dark:bg-slate-900/60 ring-slate-200/70 dark:ring-slate-700/70',
+      onClick: onOpenFixCleanup ?? onOpenDuplicates,
     },
     {
       id: 'missing_email',

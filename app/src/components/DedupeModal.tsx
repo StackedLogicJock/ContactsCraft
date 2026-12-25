@@ -12,6 +12,7 @@ import { ProviderBadges } from './InspectorHelpers';
 
 interface DedupeModalProps {
   open: boolean;
+  initialTab?: ModalTab;
   contacts: CanonicalContact[];
   manualContactIds?: string[] | null;
   onClose: () => void;
@@ -25,7 +26,8 @@ interface ClusterSelection {
   titleSourceId?: string;
 }
 
-type ModalTab = 'duplicates' | 'fixes';
+export type DedupeModalTab = 'duplicates' | 'fixes';
+type ModalTab = DedupeModalTab;
 
 function buildUnionMergedContact(
   members: CanonicalContact[],
@@ -103,12 +105,13 @@ function buildUnionMergedContact(
 
 export const DedupeModal: React.FC<DedupeModalProps> = ({
   open,
+  initialTab = 'duplicates',
   contacts,
   manualContactIds,
   onClose,
   onMerged,
 }) => {
-  const [tab, setTab] = useState<ModalTab>('duplicates');
+  const [tab, setTab] = useState<ModalTab>(initialTab);
   const [clusters, setClusters] = useState<DuplicateCluster[]>([]);
   const [fixes, setFixes] = useState<HygieneIssue[]>([]);
   const [selections, setSelections] = useState<Record<string, ClusterSelection>>({});
@@ -148,9 +151,10 @@ export const DedupeModal: React.FC<DedupeModalProps> = ({
       setFixes([]);
       setLoading(false);
     } else {
+      setTab(initialTab);
       loadAll();
     }
-  }, [open, manualContactIds]);
+  }, [open, initialTab, manualContactIds]);
 
   const contactById = useMemo(() => new Map(contacts.map((c) => [c.id, c])), [contacts]);
   const exactClusters = useMemo(() => clusters.filter((c) => c.confidence >= 1), [clusters]);

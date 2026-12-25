@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertCircle, AlertTriangle, CheckCircle2, X } from 'lucide-react';
 import {
   bulkTagContacts, checkHealth, createContact, deleteContact, deleteGroup, deleteSmartFilter,
-  getAccounts, getActivity, getBackups, getBridgeMode, getContacts, getDuplicates, getGroups, getSmartFilters,
+  getAccounts, getActivity, getBackups, getBridgeMode, getContacts, getDuplicates, getGroups, getHygieneFixes, getSmartFilters,
   getSyncStatus, importContactsFile, oauthConnectAccount, restoreBackup, triggerSync, updateContact, uploadContactAvatar,
 } from './api';
 import {
@@ -35,7 +35,7 @@ import { isMacOSPlatform } from './components/AccountSetupHelpers';
 import { BackupsView } from './components/BackupsView';
 import { AddSourceModal } from './components/AddSourceModal';
 import { InspectorDrawer } from './components/InspectorDrawer';
-import { DedupeModal } from './components/DedupeModal';
+import { DedupeModal, DedupeModalTab } from './components/DedupeModal';
 import { HelpModal, HelpTab } from './components/HelpModal';
 import { SmartFilterModal } from './components/SmartFilterModal';
 import { CreateGroupModal } from './components/CreateGroupModal';
@@ -133,6 +133,7 @@ const App: React.FC = () => {
   const [groups, setGroups] = useState<ContactGroup[]>([]);
   const [customFilters, setCustomFilters] = useState<SmartFilter[]>([]);
   const [duplicates, setDuplicates] = useState<DuplicateCluster[]>([]);
+  const [hygieneFixCount, setHygieneFixCount] = useState(0);
   const [accounts, setAccounts] = useState<AccountConfig[]>([]);
   const [activity, setActivity] = useState<ActivityEvent[]>([]);
   const [backups, setBackups] = useState<BackupEntry[]>([]);
@@ -162,6 +163,7 @@ const App: React.FC = () => {
   const [toastHovered, setToastHovered] = useState(false);
   const [showPalette, setShowPalette] = useState(false);
   const [showDuplicates, setShowDuplicates] = useState(false);
+  const [dedupeTab, setDedupeTab] = useState<DedupeModalTab>('duplicates');
   const [manualMergeIds, setManualMergeIds] = useState<string[] | null>(null);
   const [showHelp, setShowHelp] = useState(false);
   const [helpTab, setHelpTab] = useState<HelpTab>('sync');
@@ -238,9 +240,9 @@ const App: React.FC = () => {
       setBridgePlatform(health.health.platform);
     }
     const results = await Promise.allSettled([
-      getContacts(), getGroups(), getSmartFilters(), getDuplicates(), getAccounts(), getActivity(), getBackups(), getSyncStatus(),
+      getContacts(), getGroups(), getSmartFilters(), getDuplicates(), getAccounts(), getActivity(), getBackups(), getSyncStatus(), getHygieneFixes(),
     ]);
-    const [cRes, gRes, sfRes, dRes, aRes, actRes, bksRes, syncStatusRes] = results;
+    const [cRes, gRes, sfRes, dRes, aRes, actRes, bksRes, syncStatusRes, fixRes] = results;
     const firstErr = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
     if (firstErr) {
       notify(firstErr.reason instanceof Error ? firstErr.reason.message : 'Failed to load some bridge data');
@@ -250,6 +252,7 @@ const App: React.FC = () => {
     if (gRes.status === 'fulfilled') setGroups(gRes.value);
     if (sfRes.status === 'fulfilled') setCustomFilters(sfRes.value);
     if (dRes.status === 'fulfilled') setDuplicates(dRes.value);
+    if (fixRes.status === 'fulfilled') setHygieneFixCount(fixRes.value.length);
     if (aRes.status === 'fulfilled') setAccounts(aRes.value);
     if (actRes.status === 'fulfilled') setActivity(actRes.value);
     const bks = bksRes.status === 'fulfilled' ? bksRes.value : [];
@@ -960,6 +963,7 @@ const App: React.FC = () => {
                   contacts={contacts}
                   accounts={accounts}
                   duplicateCount={duplicates.length}
+                  fixCount={hygieneFixCount}
                   activity={activity}
                   syncing={syncing}
                   syncingTarget={syncingTarget}
@@ -970,7 +974,8 @@ const App: React.FC = () => {
                   onImportFile={handleImportFile}
                   onOpenQuickParse={() => startNewContact(true)}
                   onAddContact={() => startNewContact(false)}
-                  onOpenDuplicates={() => { setManualMergeIds(null); setShowDuplicates(true); }}
+                  onOpenDuplicates={() => { setManualMergeIds(null); setDedupeTab('duplicates'); setShowDuplicates(true); }}
+                  onOpenFixCleanup={() => { setManualMergeIds(null); setDedupeTab('fixes'); setShowDuplicates(true); }}
                   onSelectHygieneFilter={selectSmartFilterView}
                 />
               </main>
@@ -1105,6 +1110,7 @@ const App: React.FC = () => {
 
       <DedupeModal
         open={showDuplicates}
+        initialTab={dedupeTab}
         contacts={contacts}
         manualContactIds={manualMergeIds}
         onClose={() => { setShowDuplicates(false); setManualMergeIds(null); }}
