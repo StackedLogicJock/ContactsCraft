@@ -817,6 +817,7 @@ const App: React.FC = () => {
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#F8FAFC] text-slate-900 dark:bg-[#0B0F17] dark:text-slate-100 transition-colors">
       <HeaderBar
+        isContactsView={activeView === 'contacts'}
         searchQuery={search}
         onSearchChange={(q) => {
           setSearch(q);

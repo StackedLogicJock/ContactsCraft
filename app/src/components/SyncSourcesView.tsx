@@ -279,7 +279,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
   }, [activeMacAccount]);
 
   return (
-    <div className="flex-1 h-full overflow-y-auto bg-slate-50/70 dark:bg-[#0B0F1A] p-6 custom-scrollbar">
+    <main className="flex-1 h-full overflow-y-auto bg-slate-50/70 dark:bg-[#0B0F1A] p-6 custom-scrollbar">
       <div className="max-w-5xl mx-auto space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -986,6 +986,6 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
           </div>
         </div>
       )}
-    </div>
+    </main>
   );
 };

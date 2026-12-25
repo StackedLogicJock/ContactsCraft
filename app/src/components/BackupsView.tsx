@@ -199,7 +199,7 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ contacts, onRefreshAll
                       <tr key={entry.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/70 transition">
                         <td className="py-2.5 px-4"><div className="font-semibold text-slate-900 dark:text-slate-100">{fmtTime(entry.created_at)}</div><div className="text-[11px] text-slate-400 dark:text-slate-500 font-mono truncate max-w-xs">{entry.filename}</div></td>
                         <td className="py-2.5 px-3"><span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border ${src.cls}`}>{src.short}</span></td>
-                        <td className="py-2.5 px-3"><span className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold border ${badge.cls}`}>{badge.label}</span></td>
+                        <td className="py-2.5 px-3"><span className={`inline-flex whitespace-nowrap px-2 py-0.5 rounded-full text-[10px] font-bold border ${badge.cls}`}>{badge.label}</span></td>
                         <td className="py-2.5 px-3 font-semibold text-slate-700 dark:text-slate-300">{entry.contact_count}</td>
                         <td className="py-2.5 px-3 text-slate-500 dark:text-slate-400">{fmtSize(entry.size_bytes)}</td>
                         <td className="py-2.5 px-4"><div className="flex items-center justify-end gap-1.5">

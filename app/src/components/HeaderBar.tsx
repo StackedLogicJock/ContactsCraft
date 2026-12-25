@@ -10,6 +10,7 @@ import { PendingChangesPopover } from './PendingChangesPopover';
 import { ThemeMode } from '../useTheme';
 
 interface HeaderBarProps {
+  isContactsView?: boolean;
   searchQuery: string;
   onSearchChange: (value: string) => void;
   searchInputRef?: React.Ref<HTMLInputElement>;
@@ -60,6 +61,7 @@ const secondaryBtnCls =
   'inline-flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-lg text-xs font-medium text-slate-700 bg-white border border-slate-200/80 hover:bg-slate-50 hover:text-slate-900 hover:border-slate-300/90 dark:text-slate-200 dark:bg-slate-900 dark:border-slate-700/80 dark:hover:bg-slate-800 dark:hover:text-white dark:hover:border-slate-600 transition-colors shrink-0 tabular-nums';
 
 export const HeaderBar: React.FC<HeaderBarProps> = ({
+  isContactsView = true,
   searchQuery, onSearchChange, searchInputRef, mode, syncing, pendingChanges = 0, duplicateCount, visibleCount = 0,
   viewPrefs, onChangeViewPrefs, visibleColumns = DEFAULT_VISIBLE_COLUMNS, onToggleColumn, onResetColumns,
   hasCustomColumnWidths = false, onResetColumnWidths,
@@ -121,15 +123,17 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             </button>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={onOpenSmartFilter}
-          title="Save current view as Smart Filter"
-          className={secondaryBtnCls}
-        >
-          <Filter className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
-          <span className="hidden xl:inline">Save Filter</span>
-        </button>
+        {isContactsView && (
+          <button
+            type="button"
+            onClick={onOpenSmartFilter}
+            title="Save current view as Smart Filter"
+            className={secondaryBtnCls}
+          >
+            <Filter className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+            <span className="hidden xl:inline">Save Filter</span>
+          </button>
+        )}
       </div>
 
       <div className="flex items-center gap-1.5 shrink-0">
