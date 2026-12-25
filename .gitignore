@@ -23,6 +23,7 @@ bridge/token.json
 # Contact Exports, Backups & Diagnostics
 *.vcf
 *.csv
+!bridge/tests/fixtures/*.csv
 *diagnostics*.txt
 
 # OS & Editor Artifacts

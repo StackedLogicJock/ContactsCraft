@@ -839,6 +839,78 @@ class TestFastAPIWithoutMacOS(unittest.TestCase):
                 self.assertEqual(m_resp.json()["stats"]["remote_total"], 148)
                 self.assertEqual(len(isolated_engine.contacts), 0)
 
+    def test_linkedin_connections_csv_import_and_dedupe(self):
+        import bridge.server as server_mod
+
+        fixture_path = os.path.join(
+            os.path.dirname(__file__), "fixtures", "sample_linkedin_connections.csv"
+        )
+        with open(fixture_path, "r", encoding="utf-8") as f:
+            csv_content = f.read()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "hub_state.json")
+            backup_dir = os.path.join(tmpdir, "backups")
+            ignored_path = os.path.join(tmpdir, "ignored.json")
+            isolated_dedupe = ContactDeduplicator(
+                backup_dir=backup_dir, ignored_state_path=ignored_path
+            )
+            isolated_engine = HubSyncEngine(
+                state_path=state_path,
+                backup_dir=backup_dir,
+                deduplicator=isolated_dedupe,
+                adapters={},
+                seed_contacts=[],
+            )
+            isolated_settings = BackupSettings(
+                backup_dir=backup_dir, auto_backup_before_sync=False
+            )
+
+            with patch.object(server_mod, "sync_engine", isolated_engine), patch.object(
+                server_mod, "deduplicator", isolated_dedupe
+            ), patch.object(
+                server_mod, "load_backup_settings", return_value=isolated_settings
+            ), patch(
+                "bridge.backups.load_backup_settings", return_value=isolated_settings
+            ), patch.object(
+                server_mod, "log_event"
+            ), patch(
+                "bridge.logger.log_event"
+            ), patch.object(
+                server_mod, "_record_activity"
+            ):
+                client = TestClient(server_mod.app)
+
+                r1 = client.post(
+                    "/contacts/import",
+                    json={"filename": "Connections.csv", "content": csv_content},
+                )
+                self.assertEqual(r1.status_code, 200, r1.text)
+                self.assertEqual(r1.json()["imported"], 3)
+                self.assertEqual(len(isolated_engine.contacts), 3)
+
+                by_name = {
+                    f"{c.first_name} {c.last_name}": c for c in isolated_engine.contacts
+                }
+                elena = by_name["Elena Rostova"]
+                self.assertEqual(elena.company, "Northstar Systems")
+                self.assertEqual(elena.title, "VP of Product")
+                self.assertEqual(elena.emails[0].email, "elena.rostova@northstar.io")
+
+                priya = by_name["Priya Nair"]
+                self.assertEqual(priya.company, "Kestrel AI")
+                self.assertEqual(priya.emails, [])
+
+                # Re-importing same LinkedIn Connections.csv skips duplicates
+                r2 = client.post(
+                    "/contacts/import",
+                    json={"filename": "Connections.csv", "content": csv_content},
+                )
+                self.assertEqual(r2.status_code, 200, r2.text)
+                self.assertEqual(r2.json()["imported"], 0)
+                self.assertEqual(r2.json()["skipped"], 3)
+                self.assertEqual(len(isolated_engine.contacts), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

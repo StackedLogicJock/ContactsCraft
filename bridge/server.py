@@ -905,11 +905,13 @@ def _parse_csv_contacts(content: str) -> List[CanonicalContact]:
             CanonicalContact(
                 first_name=first_name or (str(emails[0].email).split("@")[0] if emails else "Unknown"),
                 last_name=last_name,
+                company=company,
+                title=title,
                 emails=emails,
                 phones=phones,
                 addresses=addresses,
                 tags=tags,
-                notes=_compose_notes(company=company, title=title, notes=notes_raw),
+                notes=notes_raw,
                 last_modified=now_ts,
             )
         )
