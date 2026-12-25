@@ -1191,6 +1191,57 @@ async def health():
     }
 
 
+def _parse_semver_tuple(version_str: str) -> Tuple[int, ...]:
+    cleaned = str(version_str or "").strip().lstrip("vV")
+    parts: List[int] = []
+    for seg in cleaned.split("."):
+        digits = "".join(ch for ch in seg if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts)
+
+
+@app.get("/updates/check")
+async def check_for_updates(current: Optional[str] = Query(default=None)):
+    """Check GitHub Releases for a newer ContactsCraft version (manual opt-in)."""
+    current_version = (current or os.environ.get("CONTACTSCRAFT_VERSION") or "0.1.7").strip().lstrip("vV")
+    release_url = "https://github.com/StackedLogicJock/ContactsCraft/releases/latest"
+    try:
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            resp = await client.get(
+                "https://api.github.com/repos/StackedLogicJock/ContactsCraft/releases/latest",
+                headers={"Accept": "application/vnd.github+json"},
+            )
+        if resp.status_code != 200:
+            return {
+                "current_version": current_version,
+                "latest_version": None,
+                "update_available": False,
+                "release_url": release_url,
+                "error": f"GitHub API returned HTTP {resp.status_code}",
+            }
+        data = resp.json()
+        raw_tag = str(data.get("tag_name") or "").strip()
+        latest_version = raw_tag.lstrip("vV") or None
+        update_available = bool(
+            latest_version and _parse_semver_tuple(latest_version) > _parse_semver_tuple(current_version)
+        )
+        return {
+            "current_version": current_version,
+            "latest_version": latest_version,
+            "update_available": update_available,
+            "release_url": str(data.get("html_url") or release_url),
+            "published_at": data.get("published_at"),
+        }
+    except Exception as exc:
+        return {
+            "current_version": current_version,
+            "latest_version": None,
+            "update_available": False,
+            "release_url": release_url,
+            "error": str(exc),
+        }
+
+
 @app.get("/contacts", response_model=List[CanonicalContact])
 @app.get("/api/contacts", response_model=List[CanonicalContact])
 async def get_contacts():

@@ -3,9 +3,10 @@ import {
   BackupReason, BackupSettings, BridgeMode, CanonicalContact, ContactGroup, CreateGroupRequest,
   DuplicateCluster, EtagConflictError, HealthResponse, HygieneIssue, IgnoreDuplicateResponse,
   ImportContactsResponse, MergeExactResponse, OAuthStartResponse, OAuthStatusResponse, ParsedContactPatch, ParseRawResponse, ProviderId,
-  PendingChangesResponse, RestoreBackupRequest, RestoreBackupResponse, SmartFilter, SyncLogEntry, SyncResponse, SyncStatusSummary, UpdateGroupRequest,
+  PendingChangesResponse, RestoreBackupRequest, RestoreBackupResponse, SmartFilter, SyncLogEntry, SyncResponse, SyncStatusSummary, UpdateCheckResult, UpdateGroupRequest,
 } from './types';
 import { localStore, parseSignatureLocally } from './localStore';
+import { APP_VERSION } from './version';
 
 const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8765';
 const BRIDGE_URL_KEY = 'contactscraft.bridge_url';
@@ -485,3 +486,52 @@ export const parseSignature = (rawText: string): Promise<ParsedContactPatch> =>
       phones: res.detected_phones?.length ? res.detected_phones.map((number) => ({ label: 'Mobile', number })) : base.phones,
     };
   }, () => parseSignatureLocally(rawText));
+
+const compareSemver = (a: string, b: string): number => {
+  const pa = a.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = b.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+};
+
+export const checkForUpdates = (): Promise<UpdateCheckResult> =>
+  withFallback(
+    () => apiFetch<UpdateCheckResult>(`/updates/check?current=${encodeURIComponent(APP_VERSION)}`),
+    async (): Promise<UpdateCheckResult> => {
+      const releaseUrl = 'https://github.com/StackedLogicJock/ContactsCraft/releases/latest';
+      try {
+        const res = await fetch('https://api.github.com/repos/StackedLogicJock/ContactsCraft/releases/latest', {
+          headers: { Accept: 'application/vnd.github+json' },
+        });
+        if (!res.ok) {
+          return {
+            current_version: APP_VERSION,
+            latest_version: null,
+            update_available: false,
+            release_url: releaseUrl,
+            error: `GitHub API returned HTTP ${res.status}`,
+          };
+        }
+        const data = (await res.json()) as { tag_name?: string; html_url?: string; published_at?: string };
+        const latest = (data.tag_name ?? '').replace(/^v/i, '').trim() || null;
+        return {
+          current_version: APP_VERSION,
+          latest_version: latest,
+          update_available: Boolean(latest && compareSemver(latest, APP_VERSION) > 0),
+          release_url: data.html_url || releaseUrl,
+          published_at: data.published_at ?? null,
+        };
+      } catch (err) {
+        return {
+          current_version: APP_VERSION,
+          latest_version: null,
+          update_available: false,
+          release_url: releaseUrl,
+          error: err instanceof Error ? err.message : 'Unable to reach GitHub Releases',
+        };
+      }
+    },
+  );

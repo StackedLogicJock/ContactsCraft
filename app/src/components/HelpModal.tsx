@@ -1,5 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeftRight, BookOpen, Check, Cloud, Copy, Info, Keyboard, ShieldCheck, X } from 'lucide-react';
+import {
+  ArrowLeftRight, BookOpen, Check, Cloud, Copy, ExternalLink, Info, Keyboard, Loader2, RefreshCw, ShieldCheck, X,
+} from 'lucide-react';
+import { checkForUpdates } from '../api';
+import { UpdateCheckResult } from '../types';
 import { isMacOSPlatform } from './AccountSetupHelpers';
 import { APP_VERSION } from '../version';
 
@@ -51,6 +55,8 @@ export const HelpModal: React.FC<HelpModalProps> = ({
 }) => {
   const [tab, setTab] = useState<HelpTab>(initialTab);
   const [copiedDiag, setCopiedDiag] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const onMac = isMacOS ?? isMacOSPlatform();
   const platformLabel = detectPlatformLabel(onMac);
 
@@ -62,6 +68,15 @@ export const HelpModal: React.FC<HelpModalProps> = ({
   }, [open, initialTab]);
 
   if (!open) return null;
+
+  const handleCheckUpdates = async () => {
+    setCheckingUpdate(true);
+    try {
+      setUpdateResult(await checkForUpdates());
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
 
   const handleCopyDiagnostics = async () => {
     const lines = [
@@ -338,16 +353,62 @@ export const HelpModal: React.FC<HelpModalProps> = ({
                     Local-first contact manager, multi-provider sync hub, deduplication workspace, and backup tool.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleCopyDiagnostics}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition"
-                  title="Copy version and system summary (no personal contact data)"
-                >
-                  {copiedDiag ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                  {copiedDiag ? 'Copied!' : 'Copy Diagnostics'}
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleCheckUpdates}
+                    disabled={checkingUpdate}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 transition"
+                  >
+                    {checkingUpdate ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                    Check for Updates
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCopyDiagnostics}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition"
+                    title="Copy version and system summary (no personal contact data)"
+                  >
+                    {copiedDiag ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedDiag ? 'Copied!' : 'Copy Diagnostics'}
+                  </button>
+                </div>
               </div>
+
+              {updateResult && (
+                <div
+                  className={`rounded-xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 ${
+                    updateResult.error
+                      ? 'border-amber-200 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                      : updateResult.update_available
+                        ? 'border-blue-200 dark:border-blue-500/30 bg-blue-50/70 dark:bg-blue-500/15 text-blue-900 dark:text-blue-200'
+                        : 'border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/70 dark:bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                  }`}
+                >
+                  <div>
+                    {updateResult.error ? (
+                      <span>Could not check for updates: {updateResult.error}</span>
+                    ) : updateResult.update_available ? (
+                      <span>
+                        <strong>ContactsCraft v{updateResult.latest_version}</strong> is available (you are on v{updateResult.current_version}).
+                      </span>
+                    ) : (
+                      <span>
+                        You are up to date (<strong>v{updateResult.current_version}</strong>).
+                      </span>
+                    )}
+                  </div>
+                  <a
+                    href={updateResult.release_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 font-semibold underline hover:no-underline shrink-0"
+                  >
+                    {updateResult.update_available ? 'Download Update' : 'View Releases'}
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 p-3.5">

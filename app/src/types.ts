@@ -138,6 +138,15 @@ export interface ApplyHygieneFixResponse {
   deleted_count: number;
 }
 
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  release_url: string;
+  published_at?: string | null;
+  error?: string | null;
+}
+
 export interface SyncStatus {
   provider_id: string;
   last_sync_token?: string | null;

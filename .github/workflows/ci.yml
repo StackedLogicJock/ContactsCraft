@@ -122,9 +122,11 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          ./packaging/macos/package.sh 0.1.0
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then VER="0.1.7"; fi
+          ./packaging/macos/package.sh "$VER"
           ./packaging/macos/verify.sh
-          ./packaging/macos/dmg.sh 0.1.0
+          ./packaging/macos/dmg.sh "$VER"
       - name: Clean up temporary macOS keychain
         if: always()
         run: |
@@ -134,7 +136,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ContactsCraft-macos-dmg
-          path: dist/macos/ContactsCraft-0.1.0-macos.dmg
+          path: dist/macos/ContactsCraft-*-macos.dmg
 
   package-windows:
     needs: [backend-tests, frontend-build, packaging-lint]
@@ -166,12 +168,13 @@ jobs:
         env:
           CONTACTSCRAFT_BUNDLE_ENV: "1"
         run: |
-          ./packaging/windows/package.ps1 -Version 0.1.0
+          $ver = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.TrimStart('v') } else { '0.1.7' }
+          ./packaging/windows/package.ps1 -Version $ver
           ./packaging/windows/verify.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: ContactsCraft-windows-zip
-          path: dist/windows/ContactsCraft-0.1.0-windows.zip
+          path: dist/windows/ContactsCraft-*-windows.zip
 
   package-linux:
     needs: [backend-tests, frontend-build, packaging-lint]
@@ -198,12 +201,14 @@ jobs:
           [ -n "$M365_CLIENT_ID" ] && echo "M365_CLIENT_ID=$M365_CLIENT_ID" >> .env || true
       - name: Build & verify Linux bundle
         run: |
-          ./packaging/linux/package.sh 0.1.0
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then VER="0.1.7"; fi
+          ./packaging/linux/package.sh "$VER"
           ./packaging/linux/verify.sh
       - uses: actions/upload-artifact@v4
         with:
           name: ContactsCraft-linux-tarball
-          path: dist/linux/ContactsCraft-0.1.0-linux.tar.gz
+          path: dist/linux/ContactsCraft-*-linux.tar.gz
 
   publish-release:
     if: startsWith(github.ref, 'refs/tags/v')

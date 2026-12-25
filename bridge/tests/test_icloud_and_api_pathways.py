@@ -911,6 +911,34 @@ class TestFastAPIWithoutMacOS(unittest.TestCase):
                 self.assertEqual(r2.json()["skipped"], 3)
                 self.assertEqual(len(isolated_engine.contacts), 3)
 
+    def test_check_for_updates_endpoint(self):
+        import bridge.server as server_mod
+
+        fake_resp = MagicMock()
+        fake_resp.status_code = 200
+        fake_resp.json.return_value = {
+            "tag_name": "v0.2.0",
+            "html_url": "https://github.com/StackedLogicJock/ContactsCraft/releases/tag/v0.2.0",
+            "published_at": "2026-12-25T18:00:00Z",
+        }
+        fake_client = MagicMock()
+        fake_client.__aenter__ = AsyncMock(return_value=fake_client)
+        fake_client.__aexit__ = AsyncMock(return_value=False)
+        fake_client.get = AsyncMock(return_value=fake_resp)
+
+        with patch.object(server_mod.httpx, "AsyncClient", return_value=fake_client):
+            client = TestClient(server_mod.app)
+
+            newer = client.get("/updates/check?current=0.1.7")
+            self.assertEqual(newer.status_code, 200)
+            self.assertTrue(newer.json()["update_available"])
+            self.assertEqual(newer.json()["latest_version"], "0.2.0")
+
+            same = client.get("/updates/check?current=0.2.0")
+            self.assertEqual(same.status_code, 200)
+            self.assertFalse(same.json()["update_available"])
+            self.assertEqual(same.json()["latest_version"], "0.2.0")
+
 
 if __name__ == "__main__":
     unittest.main()
