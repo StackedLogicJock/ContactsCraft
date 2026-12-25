@@ -9,19 +9,30 @@
   Sync multiple accounts, merge duplicates, manage shared lists, and keep automatic backups — all directly from your computer with zero cloud relays.
 </p>
 
+<p align="center">
+  <img src="docs/images/contacts-workspace.png" alt="ContactsCraft Workspace & Inspector" width="880" />
+</p>
+
 ---
 
-## Why ContactsCraft?
-
-Most people end up with contacts scattered across Gmail, Work/Microsoft 365, Apple iCloud, and their Mac. ContactsCraft brings them together into one fast, local-first desktop app:
+## Key Features
 
 - **Your Data Stays on Your Device** — Contacts, photos, and backups live locally on your computer. Nothing is ever sent to a third-party server.
 - **Multi-Account Cloud Sync** — Connect up to 5 accounts per cloud provider (**Google Contacts**, **Microsoft 365 / Outlook.com**, and **Apple iCloud**), plus **Local macOS Contacts** on Mac.
 - **Flexible Sync Controls** — Choose **Two-Way Sync (Both ways)**, **Download Only (One-way pull)**, or **Upload Only (One-way push)** per account, or toggle any source On/Off anytime.
-- **Smart Duplicate Detection & Merge** — Automatically spots duplicate people by name, email, and phone number so you can review and merge them side by side without losing details.
+- **Smart Duplicate Detection & Side-by-Side Merge** — Automatically spots duplicate people by name, email, and phone number so you can review and merge them without losing details.
 - **Unified Groups & Lists** — Organize your contacts once and keep groups synced across Apple Lists, Google Labels, and Microsoft Categories.
+- **Smart Fill & Guided Imports** — Paste raw email signatures or text into **Smart Fill** to extract fields, or import `.vcf`, `.csv`, and LinkedIn `Connections.csv` files.
 - **Automatic Safety Backups** — Creates `.vcf` snapshots before syncs and merges, with a mass-deletion safety guard and one-click restore.
-- **Easy Import & Export** — Import from `.vcf`, `.csv`, or LinkedIn `Connections.csv` exports, or paste raw contact text/email signatures into **Smart Fill**.
+- **Keyboard-First Workspace** — Fast search (`⌘K` / `/`), A–Z jump bar, customizable columns, smart filters, and Light / Dark / Auto themes.
+
+---
+
+## Screenshots
+
+| Dashboard & Data Hygiene | Sync Sources & Multi-Account Controls |
+| :---: | :---: |
+| <img src="docs/images/dashboard.png" alt="ContactsCraft Dashboard" width="440" /> | <img src="docs/images/sync-sources.png" alt="ContactsCraft Sync Sources" width="440" /> |
 
 ---
 
