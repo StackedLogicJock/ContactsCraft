@@ -14,5 +14,11 @@ ContactsCraft is a local-first, open-source contact manager, multi-provider sync
    - CI workflows for tests, frontend build, and packaging lint.
 2. **Linux & Windows Packaging:**
    - Cross-platform packaging scripts (`packaging/linux/`, `packaging/windows/`) for cloud-only sync (`iCloud`, `Google`, `Microsoft 365`).
-3. **Long-Term Craft Native Alignment:**
+3. **Additional Sync Providers:**
+   - **Generic CardDAV & Yahoo Contacts:** Add a configurable CardDAV connector (supporting Yahoo Contacts via app-specific password, Fastmail, Nextcloud, Synology, and Radicale).
+   - **Proton Contacts:** `.vcf` import/export is supported today; live sync will be evaluated if Proton exposes CardDAV in Proton Mail Bridge or a public Contacts API.
+4. **Optional AI & MCP Integration (Bring Your Own Assistant):**
+   - **Local MCP Server:** Expose a permission-scoped Model Context Protocol (MCP) server so users can connect their own assistant (Ollama, Gemini, Copilot, Claude, or any MCP client) to search, organize, and suggest merges safely.
+   - **BYO AI Connector:** Optional integration with local runtimes (Ollama / `llama.cpp`) or user-provided LLM endpoints for messy Smart Fill parsing, natural-language filtering, and ambiguous merge explanations—keeping the base installer lightweight.
+5. **Long-Term Craft Native Alignment:**
    - Evaluate migrating core vCard/sync/CLI automation into Rust (`craft-libs` compatible) and an optional native `egui` interface.
