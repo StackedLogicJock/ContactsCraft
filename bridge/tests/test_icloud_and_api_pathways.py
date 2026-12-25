@@ -156,6 +156,11 @@ class TestICloudAdapter(unittest.IsolatedAsyncioTestCase):
 
 
 class TestCloudPathwaysWithoutMacOS(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        p = patch("bridge.sync_engine.log_event")
+        p.start()
+        self.addCleanup(p.stop)
+
     async def test_pausing_cloud_connection_and_sync_directions(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             icloud = _FakeCloudAdapter("icloud")

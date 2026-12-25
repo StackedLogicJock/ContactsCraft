@@ -18,7 +18,7 @@ const TABS: { id: HelpTab; label: string; icon: React.ReactNode }[] = [
 ];
 
 const SHORTCUTS: [string, string][] = [
-  ['/', 'Focus global contact search bar'],
+  ['⌘K / /', 'Focus global contact search bar'],
   ['n', 'Open inspector to create a new contact'],
   ['Esc', 'Close active modal, help dialog, or inspector drawer'],
 ];
@@ -68,10 +68,10 @@ export const HelpModal: React.FC<HelpModalProps> = ({ open, isMacOS, onClose, on
           {tab === 'sync' && (
             <>
               <div className="rounded-xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/60 dark:bg-emerald-500/15 p-4 space-y-1.5">
-                <h3 className="text-sm font-bold text-emerald-900 flex items-center gap-1.5">
+                <h3 className="text-sm font-bold text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
                   <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" /> Why Your Contacts Stay on 127.0.0.1
                 </h3>
-                <p className="text-emerald-900/90">
+                <p className="text-emerald-900/90 dark:text-emerald-100/90">
                   ContactsCraft runs a private local hub on <span className="font-mono">http://127.0.0.1:8765</span>{' '}
                   (and optional local Ollama signature parsing on <span className="font-mono">127.0.0.1:11434</span>).
                   Your credentials, address book, and <span className="font-mono">.vcf</span> backups never touch any
@@ -218,20 +218,20 @@ export const HelpModal: React.FC<HelpModalProps> = ({ open, isMacOS, onClose, on
               </div>
 
               <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 p-4 space-y-1.5">
-                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">2. Google People API</h3>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">2. Google Contacts</h3>
                 <ol className="list-decimal list-inside space-y-1 text-slate-600 dark:text-slate-400">
-                  <li>In <strong>Google Cloud Console</strong>, enable the <strong>Google People API</strong> and add yourself as a Test User.</li>
-                  <li>Create a <strong>Desktop OAuth 2.0 Client ID</strong> (scope <span className="font-mono">https://www.googleapis.com/auth/contacts</span>) and download <span className="font-mono">credentials.json</span>.</li>
-                  <li>Paste <span className="font-mono">client_id</span>, <span className="font-mono">client_secret</span>, and your Refresh Token into Accounts and run <strong>Test Connection</strong>.</li>
+                  <li>Open <strong>Sync Sources → Add Source</strong> and click <strong>Sign in with Google</strong>.</li>
+                  <li>Approve read/write access to your Google Contacts in the browser window.</li>
+                  <li><em>Advanced / custom OAuth:</em> If you supply your own Google Cloud Desktop OAuth <span className="font-mono">credentials.json</span>, place it in <span className="font-mono">bridge/.state/</span> before signing in.</li>
                 </ol>
               </div>
 
               <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 p-4 space-y-1.5">
-                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">3. Microsoft 365 Graph (Entra ID)</h3>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">3. Microsoft 365 / Outlook.com</h3>
                 <ol className="list-decimal list-inside space-y-1 text-slate-600 dark:text-slate-400">
-                  <li>Open <strong>Microsoft Entra admin center → App registrations</strong> and create a registration to obtain your Client ID and Tenant ID.</li>
-                  <li>Add Microsoft Graph permission <span className="font-mono">Contacts.ReadWrite</span> and grant user/admin consent.</li>
-                  <li>Paste Tenant ID, Client ID, and your Graph Bearer Access Token in Accounts and verify with <strong>Test Connection</strong>.</li>
+                  <li>Open <strong>Sync Sources → Add Source</strong> and click <strong>Sign in with Microsoft</strong>.</li>
+                  <li>Approve <span className="font-mono">Contacts.ReadWrite</span> permission for your Microsoft account.</li>
+                  <li><em>Advanced / custom Entra app:</em> If using your own Entra app registration, configure your Client ID / Tenant ID before signing in.</li>
                 </ol>
               </div>
 
@@ -241,7 +241,7 @@ export const HelpModal: React.FC<HelpModalProps> = ({ open, isMacOS, onClose, on
                   onClick={() => { onClose(); onOpenAccounts(); }}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700"
                 >
-                  <Cloud className="w-3.5 h-3.5" /> Open Connected Accounts
+                  <Cloud className="w-3.5 h-3.5" /> Open Sync Sources
                 </button>
               </div>
             </div>
@@ -254,7 +254,7 @@ export const HelpModal: React.FC<HelpModalProps> = ({ open, isMacOS, onClose, on
                 <p className="text-slate-600 dark:text-slate-400">
                   Before destructive merges, bulk deletes, or sync writes, the local bridge writes timestamped vCard
                   snapshots to <span className="font-mono text-slate-800 dark:text-slate-200">~/Backups/Contacts</span>. Restore any
-                  snapshot in one click from <strong>Accounts → Recent .vcf Backups</strong>.
+                  snapshot in one click from <strong>Backups</strong> in the left sidebar.
                 </p>
               </div>
 

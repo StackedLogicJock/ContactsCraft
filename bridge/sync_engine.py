@@ -5394,15 +5394,19 @@ class HubSyncEngine:
             pull_creds["_contacts"] = list(self.contacts)
             pull_creds["_groups"] = list(self.groups)
             if acc.type == "macos":
-                enabled_direct = sorted(
-                    {
-                        a.type.lower()
-                        for a in self.accounts.values()
-                        if a.enabled and a.type.lower() in {"icloud", "google", "m365"}
-                    }
-                )
-                if enabled_direct:
-                    pull_creds["skip_providers"] = enabled_direct
+                enabled_direct = {
+                    a.type.lower()
+                    for a in self.accounts.values()
+                    if a.enabled and a.type.lower() in {"icloud", "google", "m365"}
+                }
+                existing_skip = {
+                    str(p).strip().lower()
+                    for p in (pull_creds.get("skip_providers") or [])
+                    if str(p).strip()
+                }
+                combined_skip = sorted(existing_skip | enabled_direct)
+                if combined_skip:
+                    pull_creds["skip_providers"] = combined_skip
 
             try:
                 pull_results[acc.id] = await adapter.pull(pull_creds, self.sync_tokens.get(acc.id))

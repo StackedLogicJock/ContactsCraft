@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertCircle, ArrowRight, CheckCircle2, CircleSlash, Download, ExternalLink, Info,
-  Loader2, Pause, Play, Plus, RefreshCw, Sparkles, Unplug, Upload,
+  Loader2, Pause, Plus, RefreshCw, Sparkles, Unplug, Upload,
 } from 'lucide-react';
 import { connectAccount, disconnectAccount, oauthConnectAccount, triggerSync } from '../api';
 import { AccountConfig, BridgeMode, CanonicalContact, ProviderId, SyncDirection, SyncingTarget } from '../types';
@@ -50,8 +50,8 @@ const PROVIDER_ICON_CLS: Record<ProviderId, string> = {
 const ALL_PROVIDERS: ProviderId[] = ['macos', 'google', 'm365', 'icloud'];
 
 const APPLE_TRADEOFF_COPY: Partial<Record<ProviderId, string>> = {
-  macos: 'Optional macOS fallback for zero-setup iCloud / "On My Mac" cards or pulling from IT-restricted corporate Exchange/Google Workspace accounts where third-party OAuth is blocked. Direct Cloud Connectors (Google, Microsoft 365, Apple iCloud CardDAV) are recommended for full two-way sync, photos, and labels/categories.',
-  icloud: 'Recommended for Apple iCloud: direct CardDAV sync via app-specific password for full two-way sync, photos, and groups without local macOS container lag.',
+  macos: 'Syncs iCloud and "On My Mac" contacts from Apple Contacts. Google and Exchange accounts here are pull-only—connect their cloud sources below to enable two-way sync and push.',
+  icloud: 'Recommended for Apple iCloud: direct sync for two-way updates, photos, and groups.',
 };
 
 const APPLE_SOURCE_LABEL: Record<'macos' | 'icloud', string> = {
@@ -286,7 +286,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
             <h1 className="text-xl font-bold text-slate-900 dark:text-slate-50">Sync Sources</h1>
             <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
               {activeAccounts.length > 0
-                ? `Pulling contacts from ${activeAccounts.length} active ${activeAccounts.length === 1 ? 'source' : 'sources'}. Other providers are disconnected.`
+                ? `Syncing contacts with ${activeAccounts.length} active ${activeAccounts.length === 1 ? 'source' : 'sources'}. Other providers are disconnected.`
                 : onMac
                   ? 'No sync sources connected yet. Connect Local macOS Contacts or sign in to a cloud provider.'
                   : 'No sync sources connected yet. Sign in to a cloud provider to start syncing.'}
@@ -378,13 +378,13 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
           </div>
         )}
 
-        {/* Section 1: Active — Pulling Contacts From */}
+        {/* Section 1: Active — Syncing Contacts With */}
         <section className="space-y-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="w-2 h-2 rounded-full bg-emerald-500" />
               <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200">
-                Pulling Contacts From ({activeAccounts.length})
+                Syncing Contacts With ({activeAccounts.length})
               </h2>
             </div>
           </div>
@@ -393,7 +393,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
             <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-[#111827]/70 p-6 flex flex-wrap items-center justify-between gap-4">
               <div className="space-y-1">
                 <div className="text-sm font-semibold text-slate-800 dark:text-slate-100">
-                  No active source is pulling contacts
+                  No active source is syncing contacts
                 </div>
                 <p className="text-xs text-slate-600 dark:text-slate-300">
                   Contacts are currently stored locally in this workspace. Connect a source below to start syncing.
@@ -459,7 +459,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                               </span>
                             ) : (
                               <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30">
-                                <CheckCircle2 className="w-3 h-3" /> Connected · Pulling
+                                <CheckCircle2 className="w-3 h-3" /> Connected · Syncing
                               </span>
                             )}
                             {(p === 'google' || p === 'm365') && mirroredMacProviders.has(p) && (
@@ -500,7 +500,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                             return (
                               <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800/80">
                                 <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
-                                  Pulling locally from Apple Contacts containers:
+                                  Apple Contacts folders on this Mac:
                                 </div>
                                 {activeContainers.length > 0 ? (
                                   <BridgedContainerPills containers={activeContainers} accounts={accounts} showMirrorStatus />
@@ -510,7 +510,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                                   </p>
                                 )}
                                 <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5">
-                                  Mirrored accounts are deduplicated automatically—keep direct cloud connections active for two-way group sync, or pause them to pull via macOS only.
+                                  Google and Microsoft accounts connected directly below are skipped here automatically to prevent duplicates.
                                 </p>
                               </div>
                             );
@@ -551,11 +551,15 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => updateAccount(acc, { enabled: false, last_error: null }, 'Source paused')}
+                          role="switch"
+                          aria-checked={true}
+                          aria-label={`Turn off ${PROVIDERS[p].shortLabel}`}
+                          title={`Turn off ${PROVIDERS[p].shortLabel}`}
+                          onClick={() => updateAccount(acc, { enabled: false, last_error: null }, `${PROVIDERS[p].shortLabel} turned off`)}
                           disabled={busy}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+                          className="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full bg-emerald-500 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 disabled:opacity-50"
                         >
-                          <Pause className="w-3.5 h-3.5" /> Pause
+                          <span className="inline-block h-4 w-4 translate-x-6 transform rounded-full bg-white shadow transition-transform" />
                         </button>
                         <button
                           type="button"
@@ -581,13 +585,13 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
           )}
         </section>
 
-        {/* Section 2: Paused Sources (Not Pulling) */}
+        {/* Section 2: Off / Paused Sources (Not Syncing) */}
         {pausedAccounts.length > 0 && (
           <section className="space-y-3">
             <div className="flex items-center gap-2">
               <span className="w-2 h-2 rounded-full bg-amber-400" />
               <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
-                Paused — Not Pulling ({pausedAccounts.length})
+                Off — Not Syncing ({pausedAccounts.length})
               </h2>
             </div>
             <div className="space-y-2.5">
@@ -619,7 +623,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                               </span>
                             ) : (
                               <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-amber-100/80 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-200/80 dark:border-amber-500/30">
-                                <Pause className="w-3 h-3" /> Paused · Not Pulling
+                                <Pause className="w-3 h-3" /> Off · Not Syncing
                               </span>
                             )}
                           </div>
@@ -628,7 +632,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                               ? `Syncing through Local macOS Contacts${icloudViaMacCount !== null ? ` · iCloud (via macOS): ${icloudViaMacCount} contacts` : ''}`
                               : handledViaDirectICloud
                                 ? 'Paused while Apple iCloud CardDAV is active · Switch back anytime'
-                                : `${countForProvider(p)} contacts cached · Resume to sync again`}
+                                : `${countForProvider(p)} contacts cached · Turn on to sync again`}
                           </div>
                           {APPLE_TRADEOFF_COPY[p] && (
                             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
@@ -638,23 +642,32 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                         </div>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => handleResumeAccount(acc)}
-                          disabled={busy}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45"
-                        >
-                          {handledViaMacOS || handledViaDirectICloud ? (
+                        {handledViaMacOS || handledViaDirectICloud ? (
+                          <button
+                            type="button"
+                            onClick={() => handleResumeAccount(acc)}
+                            disabled={busy}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45"
+                          >
                             <ArrowRight className="w-3.5 h-3.5" />
-                          ) : (
-                            <Play className="w-3.5 h-3.5" />
-                          )}
-                          {handledViaMacOS
-                            ? 'Switch to Direct CardDAV'
-                            : handledViaDirectICloud
-                              ? 'Switch to Local macOS Contacts'
-                              : 'Resume'}
-                        </button>
+                            {handledViaMacOS
+                              ? 'Switch to Direct CardDAV'
+                              : 'Switch to Local macOS Contacts'}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={false}
+                            aria-label={`Turn on ${PROVIDERS[p].shortLabel}`}
+                            title={`Turn on ${PROVIDERS[p].shortLabel}`}
+                            onClick={() => handleResumeAccount(acc)}
+                            disabled={busy}
+                            className="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full bg-slate-200 dark:bg-slate-700 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-45"
+                          >
+                            <span className="inline-block h-4 w-4 translate-x-1 transform rounded-full bg-white shadow transition-transform" />
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => handleDisconnect(acc)}

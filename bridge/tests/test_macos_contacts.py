@@ -34,6 +34,11 @@ def _fake_container(identifier: str, name: str, ctype: int):
 
 
 class TestMacOSContactsProvider(unittest.TestCase):
+    def setUp(self):
+        p = patch.object(macos_contacts, "log_event")
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_excluded_write_containers(self):
         for name in (
             "Google",

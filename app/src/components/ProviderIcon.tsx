@@ -152,10 +152,11 @@ export const BridgedContainerPills: React.FC<{
         const label = formatBridgedLabel(c);
         const mirroredProvider = showMirrorStatus ? getMirroredDirectProvider(c) : null;
         const directActive = mirroredProvider ? activeDirect.has(mirroredProvider) : false;
+        const providerLabel = mirroredProvider === 'google' ? 'Google' : 'Microsoft 365';
         const mirrorStatusText = mirroredProvider
           ? directActive
-            ? `Skipped · Synced via direct ${mirroredProvider === 'google' ? 'Google' : 'Microsoft 365'} connector`
-            : 'Pull-only via macOS · Connect direct cloud source for two-way edits, photos & labels'
+            ? `Skipped · Synced via direct ${providerLabel}`
+            : `Pull-only · Enable ${providerLabel} Cloud for two-way sync`
           : null;
         const pillCls =
           mirroredProvider && directActive

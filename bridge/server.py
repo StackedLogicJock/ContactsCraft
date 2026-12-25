@@ -2631,6 +2631,11 @@ async def get_accounts():
             updates["last_error"] = None
         if acc.type == "macos":
             updates["bridged_containers"] = await run_in_threadpool(_get_macos_bridged_containers, False)
+            updates["credentials"] = {
+                "skip_providers": list(creds.get("skip_providers") or [])
+                if isinstance(creds, dict)
+                else []
+            }
         enriched.append(acc.model_copy(update=updates))
     return enriched
 
@@ -3103,6 +3108,20 @@ async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
         credentials: Dict[str, Any] = {}
         if config.get("container_id"):
             credentials["container_id"] = str(config["container_id"])
+        raw_skip = (
+            config.get("skip_providers")
+            if isinstance(config.get("skip_providers"), list)
+            else (
+                config.get("credentials", {}).get("skip_providers")
+                if isinstance(config.get("credentials"), dict)
+                and isinstance(config["credentials"].get("skip_providers"), list)
+                else None
+            )
+        )
+        if raw_skip is not None:
+            credentials["skip_providers"] = sorted(
+                {str(p).strip().lower() for p in raw_skip if str(p).strip()}
+            )
     elif isinstance(config.get("credentials"), dict):
         credentials = dict(config["credentials"])
     else:
@@ -3152,7 +3171,17 @@ async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
         if enabled and not was_active and sync_direction not in ("push", "push_only"):
             asyncio.create_task(_trigger_initial_pull_reconcile(provider_key))
     if provider_key == "macos":
-        return saved.model_copy(update={"bridged_containers": bridged_containers})
+        saved_creds = sync_engine.get_credentials(provider_key)
+        return saved.model_copy(
+            update={
+                "bridged_containers": bridged_containers,
+                "credentials": {
+                    "skip_providers": list(saved_creds.get("skip_providers") or [])
+                    if isinstance(saved_creds, dict)
+                    else []
+                },
+            }
+        )
     return saved
 
 

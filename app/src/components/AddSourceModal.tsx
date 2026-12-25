@@ -243,10 +243,12 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
         {step === 1 ? (
           <div className="p-6 space-y-3 overflow-y-auto">
             {PROVIDER_CARDS.filter((c) => onMac || c.id !== 'macos').map(({ id, name, subtitle, badge, accent, featured }) => {
-              const linked = existingAccounts.some((a) => a.type === id && a.enabled && a.status !== 'paused' && !a.paused);
+              const existingAcc = existingAccounts.find((a) => a.type === id);
+              const linked = Boolean(existingAcc && existingAcc.enabled && existingAcc.status !== 'paused' && !existingAcc.paused);
+              const isOff = Boolean(existingAcc && !linked);
               const blockMsg = getProviderExclusivityMessage(id, existingAccounts);
               const disabled = saving || Boolean(blockMsg);
-              const isDisconnected = !linked;
+              const isDisconnected = !existingAcc;
               return (
                 <button key={id} type="button" disabled={disabled} onClick={() => handleChooseProvider(id)}
                   className={`w-full text-left p-4 rounded-2xl border transition flex items-start gap-4 group ${
@@ -268,9 +270,11 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
                         {featured && !blockMsg && <Sparkles className="w-2.5 h-2.5" />} {badge}
                       </span>
                       {linked ? (
-                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30">Connected · Pulling</span>
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30">Connected · Syncing</span>
                       ) : blockMsg ? (
-                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-300/60 dark:border-slate-700">Via macOS · Disconnected</span>
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-300/60 dark:border-slate-700">Handled via macOS</span>
+                      ) : isOff ? (
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-100/80 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-200/80 dark:border-amber-500/30">Off · Cached</span>
                       ) : (
                         <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-300/60 dark:border-slate-700">Disconnected</span>
                       )}

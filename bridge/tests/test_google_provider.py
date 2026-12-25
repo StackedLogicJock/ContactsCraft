@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from bridge.providers.google import (
     consolidate_google_duplicate_connections,
@@ -16,6 +16,11 @@ def _make_response(status_code: int, json_body=None, text: str = ""):
 
 
 class TestGoogleProvider(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        p = patch("bridge.providers.google.log_event")
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_extract_google_person_etag_prefers_contact_source(self):
         person = {
             "resourceName": "people/c100",

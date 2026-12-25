@@ -253,7 +253,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <div className={kickerCls}>Sync Sources</div>
                 <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
                   {activeProviders.length > 0
-                    ? `Pulling from ${activeProviders.length} active ${activeProviders.length === 1 ? 'source' : 'sources'}. Inactive sources are disconnected.`
+                    ? `Syncing with ${activeProviders.length} active ${activeProviders.length === 1 ? 'source' : 'sources'}. Inactive sources are off or disconnected.`
                     : 'No active sources pulling. Connect a source below.'}
                 </p>
               </div>
@@ -336,12 +336,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       </div>
                       {!isActive ? (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[5px] text-[10px] font-medium bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400 ring-1 ring-inset ring-slate-300/60 dark:ring-slate-700/80 shrink-0">
-                          <PauseCircle className="w-2.5 h-2.5" /> Paused
+                          <PauseCircle className="w-2.5 h-2.5" /> Off
                         </span>
                       ) : badge ? (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[5px] text-[10px] font-semibold bg-emerald-100/80 dark:bg-emerald-500/20 text-emerald-800 dark:text-emerald-300 ring-1 ring-inset ring-emerald-200 dark:ring-emerald-500/30 shrink-0">
                           <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                          Pulling
+                          Syncing
                         </span>
                       ) : (
                         <span className="inline-flex items-center px-1.5 py-0.5 rounded-[5px] text-[10px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 ring-1 ring-inset ring-slate-200/80 dark:ring-slate-700/80 shrink-0">
@@ -375,7 +375,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         </div>
                       </div>
                       <span className="inline-flex items-center px-2 py-0.5 rounded-[5px] text-[10px] font-medium bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400 ring-1 ring-inset ring-slate-300/60 dark:ring-slate-700/80 shrink-0">
-                        {blockMsg ? 'Via macOS · Disconnected' : 'Disconnected'}
+                        {blockMsg ? 'Handled via macOS' : 'Disconnected'}
                       </span>
                     </button>
                   );

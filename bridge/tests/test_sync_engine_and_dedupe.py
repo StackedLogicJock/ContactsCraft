@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from bridge.backups import (
     create_provider_snapshot,
@@ -68,6 +69,12 @@ class _FakeSyncAdapter(BaseSyncAdapter):
 
 
 class TestSyncEngineAndDedupe(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        for target in ("bridge.sync_engine.log_event", "bridge.backups.log_event"):
+            p = patch(target)
+            p.start()
+            self.addCleanup(p.stop)
+
     async def test_three_way_baseline_suppresses_echo_loops(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = os.path.join(tmpdir, "hub_state.json")
