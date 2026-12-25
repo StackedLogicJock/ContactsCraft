@@ -47,6 +47,8 @@
 
 > **Tip for First-Time Sync:** Start new accounts in **Download Only** mode if you want to inspect your imported contacts and backups before enabling **Two-Way Sync**.
 
+> **Google Contacts Note:** Public Google OAuth app verification is currently in progress. Until Google completes verification, you may see an *"App isn't verified"* warning during browser sign-in unless you configure your own Google Cloud OAuth Client ID/Secret in **Advanced Config** or are added as a test user.
+
 ---
 
 ## Getting Started
