@@ -1,0 +1,28 @@
+ContactsCraft
+Copyright (c) 2026 ContactsCraft Team and the ContactsCraft contributors.
+Licensed under the MIT License or the Apache License, Version 2.0, at your option
+(LICENSE-MIT, LICENSE-APACHE).
+
+The ContactsCraft name, wordmark, and logos are trademarks of the ContactsCraft Team.
+They are not covered by the license above.
+
+Third-party material
+
+This product uses open-source libraries under their respective licenses, including:
+
+Backend (Python, bridge/requirements.txt):
+- FastAPI & Starlette — MIT License
+- Uvicorn — BSD-3-Clause License
+- Pydantic — MIT License
+- httpx — BSD-3-Clause License
+- vobject — Apache-2.0 License
+- phonenumbers — Apache-2.0 License
+- google-api-python-client & google-auth-oauthlib — Apache-2.0 License
+- msal — MIT License
+- Pillow — HPND / MIT-CMU License
+
+Frontend (TypeScript/React, app/package.json):
+- React & React DOM — MIT License
+- Vite — MIT License
+- Tailwind CSS — MIT License
+- Lucide React — ISC License
