@@ -47,8 +47,8 @@ class TestMacOSContactsProvider(unittest.TestCase):
                 CNContainerTypeCardDAV=3,
                 CNContactStore=MagicMock(),
                 CNContact=MagicMock(),
-                CNSaveRequest=MagicMock,
-                CNMutableContact=MagicMock,
+                CNSaveRequest=MagicMock(),
+                CNMutableContact=MagicMock(),
             )
             cp = patch.object(macos_contacts, "Contacts", fake_contacts)
             cp.start()
