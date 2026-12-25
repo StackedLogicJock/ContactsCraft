@@ -570,6 +570,21 @@ class TestFastAPIWithoutMacOS(unittest.TestCase):
 
                 self.assertEqual(len(isolated_engine.accounts), 5)
 
+                # Duplicate same Apple ID with add_new=True is rejected
+                dup_resp = client.post(
+                    "/accounts/icloud",
+                    json={
+                        "name": "Apple iCloud (user1@example.com)",
+                        "apple_id": "user1@example.com",
+                        "app_password": "fake-app-password",
+                        "sync_direction": "two_way",
+                        "paused": False,
+                        "add_new": True,
+                    },
+                )
+                self.assertEqual(dup_resp.status_code, 400)
+                self.assertIn("already connected", dup_resp.json()["detail"])
+
                 # 6th account hits soft cap of 5
                 over_cap = client.post(
                     "/accounts/icloud",

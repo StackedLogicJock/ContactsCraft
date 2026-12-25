@@ -2614,12 +2614,53 @@ def _get_macos_bridged_containers(request_if_needed: bool = False) -> List[Bridg
     return result
 
 
+_EMAIL_BACKFILL_ATTEMPTED: Set[str] = set()
+
+
+async def _backfill_google_account_email(acc_id: str) -> None:
+    """One-time background attempt to populate missing email on older Google tokens."""
+    creds = sync_engine.get_credentials(acc_id)
+    if not isinstance(creds, dict) or creds.get("email"):
+        return
+    token = creds.get("access_token")
+    if not token:
+        return
+    try:
+        from bridge.providers.google import _fetch_google_profile_email
+
+        found_email = await run_in_threadpool(_fetch_google_profile_email, str(token))
+        if found_email:
+            updated_creds = dict(creds)
+            updated_creds["email"] = found_email
+            acc = sync_engine.accounts.get(acc_id)
+            if acc is not None:
+                new_name = acc.name
+                if "(" not in (new_name or ""):
+                    new_name = f"Google Contacts ({found_email})"
+                sync_engine.upsert_account(
+                    acc.model_copy(update={"name": new_name}),
+                    credentials=updated_creds,
+                )
+                _save_credentials_store()
+    except Exception:
+        pass
+
+
 @app.get("/accounts", response_model=List[AccountConfig])
 async def get_accounts():
     accounts = sync_engine.list_accounts()
     enriched: List[AccountConfig] = []
     for acc in accounts:
         creds = sync_engine.get_credentials(acc.id)
+        if (
+            acc.type == "google"
+            and isinstance(creds, dict)
+            and not creds.get("email")
+            and creds.get("access_token")
+            and acc.id not in _EMAIL_BACKFILL_ATTEMPTED
+        ):
+            _EMAIL_BACKFILL_ATTEMPTED.add(acc.id)
+            asyncio.create_task(_backfill_google_account_email(acc.id))
         acc_status, has_creds, is_expired = compute_account_health(acc, creds, _is_token_expired)
         updates: Dict[str, Any] = {
             "status": acc_status,
@@ -2659,31 +2700,58 @@ def _provider_from_account_id(account_id: str) -> str:
     return raw.split(":", 1)[0] if ":" in raw else raw
 
 
+def _find_matching_account_id_by_identity(
+    provider_key: str, email_or_user: Optional[str]
+) -> Optional[str]:
+    pkey = str(provider_key or "").strip().lower()
+    ident = str(email_or_user or "").strip().lower()
+    if not ident:
+        return None
+    for acc in sync_engine.accounts.values():
+        if acc.type.lower() != pkey:
+            continue
+        creds = sync_engine.get_credentials(acc.id) or {}
+        acc_ident = str(
+            creds.get("email") or creds.get("apple_id") or creds.get("username") or ""
+        ).strip().lower()
+        if acc_ident == ident or acc.id.lower() == f"{pkey}:{ident}":
+            return acc.id
+    return None
+
+
 def _resolve_account_id(
     provider_key: str,
     email_or_user: Optional[str] = None,
     explicit_id: Optional[str] = None,
+    add_new: bool = False,
 ) -> str:
     """Resolve a unique AccountConfig.id for single or multi-account cloud setups (soft cap 5 per provider)."""
     pkey = str(provider_key or "").strip().lower()
     if pkey == "macos":
         return "macos"
+
+    existing_match = _find_matching_account_id_by_identity(pkey, email_or_user)
+    if add_new and existing_match:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{email_or_user} is already connected under {pkey}.",
+        )
+
     if explicit_id:
         clean_id = str(explicit_id).strip().lower()
         if clean_id == pkey or clean_id.startswith(f"{pkey}:"):
+            if existing_match and existing_match != clean_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{email_or_user} is already connected as another {pkey} account.",
+                )
             return clean_id
+
+    if existing_match:
+        return existing_match
 
     ident = str(email_or_user or "").strip().lower()
     same_type = [a for a in sync_engine.accounts.values() if a.type.lower() == pkey]
-
-    if ident:
-        for acc in same_type:
-            creds = sync_engine.get_credentials(acc.id) or {}
-            acc_ident = str(
-                creds.get("email") or creds.get("apple_id") or creds.get("username") or ""
-            ).strip().lower()
-            if acc_ident == ident or acc.id.lower() == f"{pkey}:{ident}":
-                return acc.id
 
     if not same_type:
         return pkey
@@ -2801,7 +2869,12 @@ async def oauth_connect_account(provider: str, payload: Dict[str, Any] = Body(de
         raise HTTPException(status_code=502, detail=f"Browser OAuth sign-in failed: {exc}")
 
     email = oauth_result.get("email")
-    target_id = _resolve_account_id(provider_key, email_or_user=email, explicit_id=explicit_id)
+    target_id = _resolve_account_id(
+        provider_key,
+        email_or_user=email,
+        explicit_id=explicit_id,
+        add_new=add_new,
+    )
     existing = sync_engine.accounts.get(target_id)
     requested_name = (payload.get("name") or "").strip() if isinstance(payload.get("name"), str) else ""
     if requested_name:
@@ -2858,6 +2931,7 @@ async def start_account_oauth(provider: str, payload: Dict[str, Any] = Body(defa
             provider_key,
             email_or_user=creds.get("email"),
             explicit_id=payload.get("account_id"),
+            add_new=bool(payload.get("add_new")),
         )
         existing = sync_engine.accounts.get(target_id)
         merged_creds = dict(sync_engine.get_credentials(target_id))
@@ -3169,7 +3243,12 @@ async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
         raw_creds = config.get("credentials") if isinstance(config.get("credentials"), dict) else config
         apple_ident = raw_creds.get("apple_id") or raw_creds.get("username") if isinstance(raw_creds, dict) else None
         if apple_ident or config.get("add_new"):
-            target_id = _resolve_account_id("icloud", email_or_user=apple_ident, explicit_id=config.get("account_id"))
+            target_id = _resolve_account_id(
+                "icloud",
+                email_or_user=apple_ident,
+                explicit_id=config.get("account_id"),
+                add_new=bool(config.get("add_new")),
+            )
     prev_acc = sync_engine.accounts.get(target_id)
     was_active = bool(prev_acc and prev_acc.enabled and not prev_acc.paused)
 

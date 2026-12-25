@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertCircle, ArrowRight, CheckCircle2, CircleSlash, Download, ExternalLink, Info,
-  Loader2, Pause, Plus, RefreshCw, Sparkles, Unplug, Upload,
+  Loader2, Pause, Pencil, Plus, RefreshCw, Sparkles, Unplug, Upload,
 } from 'lucide-react';
 import { connectAccount, disconnectAccount, oauthConnectAccount, triggerSync } from '../api';
 import { AccountConfig, BridgeMode, CanonicalContact, ProviderId, SyncDirection, SyncingTarget } from '../types';
@@ -81,11 +81,11 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
   const isAnySyncing = syncingTarget !== null;
   const isSyncingAll = syncingTarget === 'all';
 
-  const countForProvider = (provider: ProviderId) => {
-    const linked = contacts.filter((c) => Boolean(c.links?.[provider])).length;
+  const countForAccount = (acc: AccountConfig) => {
+    const key = acc.id || acc.type;
+    const linked = contacts.filter((c) => Boolean(c.links?.[key])).length;
     if (linked > 0) return linked;
-    const acc = accounts.find((a) => a.type === provider);
-    return (acc?.stats?.pulled ?? 0) + (acc?.stats?.pushed ?? 0);
+    return (acc.stats?.pulled ?? 0) + (acc.stats?.pushed ?? 0);
   };
 
   const updateAccount = async (acc: AccountConfig, patch: Partial<AccountConfig>, label: string) => {
@@ -215,7 +215,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
     if (p !== 'google' && p !== 'm365') return;
     setBusyId(acc.id);
     try {
-      const connected = await oauthConnectAccount(p, {});
+      const connected = await oauthConnectAccount(p, { account_id: acc.id });
       await onRefreshAll();
       onNotify(`Reconnected ${connected.name || PROVIDERS[p].title}`);
     } catch (err) {
@@ -432,7 +432,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                       : hasErr
                         ? (showReconnect ? 'Connection requires re-authentication.' : 'Last sync encountered an error.')
                         : null);
-                const contactCount = countForProvider(p);
+                const contactCount = countForAccount(acc);
                 const macICloudCount = p === 'macos' ? getICloudViaMacCount(acc) : null;
                 return (
                   <div
@@ -453,6 +453,21 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                             <span className="text-sm font-bold text-slate-900 dark:text-slate-50">
                               {acc.name || PROVIDERS[p].title}
                             </span>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              title="Rename account"
+                              aria-label={`Rename ${acc.name || PROVIDERS[p].title}`}
+                              onClick={() => {
+                                const nextName = window.prompt('Account name:', acc.name || PROVIDERS[p].title);
+                                if (nextName && nextName.trim() && nextName.trim() !== acc.name) {
+                                  void updateAccount(acc, { name: nextName.trim() }, 'Account renamed');
+                                }
+                              }}
+                              className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                            >
+                              <Pencil className="w-3 h-3" />
+                            </button>
                             {hasErr ? (
                               <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-500/30">
                                 <AlertCircle className="w-3 h-3" /> Sync Error
@@ -493,15 +508,20 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
-                        {showReconnect && (
+                        {(showReconnect || ((p === 'google' || p === 'm365') && !/\S+@\S+/.test(acc.name || ''))) && (
                           <button
                             type="button"
                             onClick={() => handleReconnect(acc)}
                             disabled={busy}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-600 hover:bg-amber-700 text-white disabled:opacity-50 shadow-xs"
+                            title={showReconnect ? 'Reconnect account' : 'Sign in again to display account email'}
+                            className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold disabled:opacity-50 shadow-xs ${
+                              showReconnect
+                                ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                                : 'border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                            }`}
                           >
                             {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                            {busy ? 'Reconnecting...' : 'Reconnect'}
+                            {busy ? 'Signing in...' : showReconnect ? 'Reconnect' : 'Detect Email'}
                           </button>
                         )}
                         <select
@@ -633,7 +653,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                               ? `Syncing through Local macOS Contacts${icloudViaMacCount !== null ? ` · iCloud (via macOS): ${icloudViaMacCount} contacts` : ''}`
                               : handledViaDirectICloud
                                 ? 'Paused while Apple iCloud CardDAV is active · Switch back anytime'
-                                : `${countForProvider(p)} contacts saved locally · Turn on to sync again`}
+                                : `${countForAccount(acc)} contacts saved locally · Turn on to sync again`}
                           </div>
                           {APPLE_TRADEOFF_COPY[p] && (
                             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
