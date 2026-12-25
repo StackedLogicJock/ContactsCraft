@@ -4480,17 +4480,22 @@ class HubSyncEngine:
         return bool(reason and ("read_only" in reason or "code=206" in reason or "cnerrordomain" in reason))
 
     @staticmethod
-    def _is_unlinked_create_queued(contact: CanonicalContact, provider_key: str) -> bool:
+    def _is_unlinked_create_queued(
+        contact: CanonicalContact,
+        provider_key: str,
+        link_key: Optional[str] = None,
+    ) -> bool:
         """Return True if an unlinked contact is a brand-new local card or queued for this provider."""
         if not contact.links:
             return True
         pkey = str(provider_key or "").strip().lower()
+        lkey = str(link_key or pkey).strip().lower()
         create_set = {
             str(p).strip().lower()
             for p in (contact.create_in_providers or [])
             if str(p).strip()
         }
-        return (pkey in create_set) or ("*" in create_set)
+        return (lkey in create_set) or (pkey in create_set) or ("*" in create_set)
 
     def is_contact_unsynced(
         self,
@@ -4517,7 +4522,7 @@ class HubSyncEngine:
             if self._is_link_read_only(existing_link):
                 continue
             if existing_link is None or not str(existing_link.remote_id or "").strip():
-                if self._is_unlinked_create_queued(contact, provider_key):
+                if self._is_unlinked_create_queued(contact, provider_key, link_key=link_key):
                     return True
                 continue
             link_pushed = (
@@ -4619,7 +4624,7 @@ class HubSyncEngine:
                         continue
                     reason: Optional[str] = None
                     if existing_link is None or not str(existing_link.remote_id or "").strip():
-                        if self._is_unlinked_create_queued(contact, provider_key):
+                        if self._is_unlinked_create_queued(contact, provider_key, link_key=link_key):
                             reason = "New local contact"
                     else:
                         link_pushed = (
@@ -5854,6 +5859,13 @@ class HubSyncEngine:
                         rec.updated_at,
                         provider_key,
                     )
+                    other_push_targets = [
+                        str(a.id or a.type or "").strip().lower()
+                        for a in self.active_push_accounts()
+                        if str(a.id or a.type or "").strip().lower() != link_key
+                    ]
+                    if other_push_targets:
+                        candidate.create_in_providers = other_push_targets
                     self.contacts.append(candidate)
                     pulled_contacts.append({"id": str(candidate.id), "name": contact_display_name(candidate)})
                     report["pulled"] += 1

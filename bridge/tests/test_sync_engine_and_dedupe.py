@@ -220,6 +220,67 @@ class TestSyncEngineAndDedupe(unittest.IsolatedAsyncioTestCase):
             self.assertIn(str(brand_new_local.id), flagged_ids)
             self.assertNotIn(str(existing_synced.id), flagged_ids)
 
+    async def test_pulled_contact_queues_for_other_active_push_accounts(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "hub_state.json")
+            backup_dir = os.path.join(tmpdir, "backups")
+            ignored_path = os.path.join(tmpdir, "ignored.json")
+
+            google = _FakeSyncAdapter()
+            google.remote_records["people/remote-new"] = RemoteContactRecord(
+                provider="google",
+                remote_id="people/remote-new",
+                etag="%etag-new",
+                first_name="Pulled",
+                last_name="FromGoogle",
+                emails=[EmailEntry(label="Work", email="pulled.google@example.com")],
+            )
+            icloud = _FakeSyncAdapter()
+            icloud.provider = "icloud"
+
+            dedupe = ContactDeduplicator(
+                backup_dir=backup_dir, ignored_state_path=ignored_path
+            )
+            engine = HubSyncEngine(
+                state_path=state_path,
+                backup_dir=backup_dir,
+                deduplicator=dedupe,
+                adapters={"google": google, "icloud": icloud},
+                seed_contacts=[],
+            )
+            engine.accounts = {
+                "google": AccountConfig(
+                    id="google",
+                    name="Google",
+                    type="google",
+                    enabled=True,
+                    sync_direction="two_way",
+                ),
+                "icloud": AccountConfig(
+                    id="icloud",
+                    name="iCloud",
+                    type="icloud",
+                    enabled=True,
+                    sync_direction="two_way",
+                ),
+            }
+            engine._credentials = {
+                "google": {"access_token": "fake"},
+                "icloud": {"apple_id": "alex@example.com", "app_password": "fake"},
+            }
+
+            # Pull-only reconcile pulls from Google and queues for iCloud without pushing yet
+            await engine.sync(provider_filter="google", pull_only_reconcile=True)
+            self.assertEqual(len(engine.contacts), 1)
+            self.assertIn("icloud", engine.contacts[0].create_in_providers)
+            self.assertEqual(len(icloud.pushed), 0)
+            self.assertEqual(engine.compute_pending_changes()["pending_changes"], 1)
+
+            # Full sync propagates the queued contact out to iCloud
+            await engine.sync()
+            self.assertEqual(len(icloud.pushed), 1)
+            self.assertEqual(engine.compute_pending_changes()["pending_changes"], 0)
+
     def test_deduplicator_finds_synthetic_duplicate_cluster(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             dedupe = ContactDeduplicator(
