@@ -5,8 +5,7 @@ use egui::{CornerRadius, Margin, Panel, RichText, Stroke, TextEdit, Ui, Vec2};
 
 use crate::i18n::Catalog;
 use crate::state::{
-    ALL_COLUMNS, ActiveModal, ColumnId, ContactDraft, HostAction, NavSection, SortColumn, SortDir,
-    UiState,
+    ALL_COLUMNS, ActiveModal, ColumnId, ContactDraft, HostAction, SortColumn, SortDir, UiState,
 };
 use crate::theme::{
     NameFormat, RowDensity, ThemeMode, ThemePalette, primary_button, semibold_font,
@@ -37,10 +36,12 @@ pub fn render_header_bar(
         .frame(frame)
         .resizable(false)
         .show(ui, |ui| {
+            let avail_w = ui.available_width();
+            let compact_header = avail_w < 780.0;
             ui.horizontal(|ui| {
-                render_search_cluster(ui, state, catalog, palette, &mut out);
+                render_search_cluster(ui, state, avail_w, catalog, palette, &mut out);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    render_right_actions(ui, state, catalog, palette, &mut out);
+                    render_right_actions(ui, state, compact_header, catalog, palette, &mut out);
                 });
             });
         });
@@ -51,10 +52,12 @@ pub fn render_header_bar(
 fn render_search_cluster(
     ui: &mut Ui,
     state: &mut UiState,
+    avail_w: f32,
     catalog: &Catalog,
     palette: &ThemePalette,
     out: &mut HeaderOutput,
 ) {
+    let search_w = (avail_w * 0.24).clamp(130.0, 230.0);
     let search_frame = egui::Frame::NONE
         .fill(palette.panel)
         .stroke(Stroke::new(1.0, palette.border))
@@ -68,7 +71,7 @@ fn render_search_cluster(
                     .id(egui::Id::unique("cc_search_input"))
                     .hint_text(catalog.tr("Search contacts..."))
                     .frame(egui::Frame::NONE)
-                    .desired_width(230.0),
+                    .desired_width(search_w),
             );
             if state.focus_search {
                 resp.request_focus();
@@ -98,26 +101,12 @@ fn render_search_cluster(
             }
         });
     });
-
-    if !matches!(
-        state.nav,
-        NavSection::Dashboard
-            | NavSection::SyncSources
-            | NavSection::Backups
-            | NavSection::Trash
-            | NavSection::Activity
-    ) && ui
-        .button(catalog.tr("Save as Smart Filter"))
-        .on_hover_text("Save filters as a Smart Filter")
-        .clicked()
-    {
-        out.open_modal = Some(ActiveModal::SmartFilterEditor);
-    }
 }
 
 fn render_right_actions(
     ui: &mut Ui,
     state: &mut UiState,
+    compact_header: bool,
     catalog: &Catalog,
     palette: &ThemePalette,
     out: &mut HeaderOutput,
@@ -137,9 +126,9 @@ fn render_right_actions(
         out.open_inspector = Some(ContactDraft::new_empty());
     }
 
-    render_sync_buttons(ui, state, catalog, palette, out);
+    render_sync_buttons(ui, state, compact_header, catalog, palette, out);
     render_display_menu(ui, state, catalog, palette);
-    render_data_menus(ui, catalog, out);
+    render_data_menus(ui, state, compact_header, catalog, palette, out);
 
     if !state.duplicates.is_empty() {
         let label = if state.duplicates.len() == 1 {
@@ -170,6 +159,7 @@ fn render_right_actions(
 fn render_sync_buttons(
     ui: &mut Ui,
     state: &UiState,
+    compact_header: bool,
     catalog: &Catalog,
     palette: &ThemePalette,
     out: &mut HeaderOutput,
@@ -197,10 +187,11 @@ fn render_sync_buttons(
                 force: false,
             });
         }
-        if ui
-            .button(catalog.tr("Dry-Run"))
-            .on_hover_text("Inspect pending outbound changes")
-            .clicked()
+        if !compact_header
+            && ui
+                .button(catalog.tr("Dry-Run"))
+                .on_hover_text("Inspect pending outbound changes")
+                .clicked()
         {
             out.open_modal = Some(ActiveModal::DryRunPreview);
         }
@@ -220,18 +211,31 @@ fn render_sync_buttons(
                 force: false,
             });
         }
-        if ui
-            .button(catalog.tr("Dry-Run"))
-            .on_hover_text("Inspect pending outbound changes")
-            .clicked()
+        if !compact_header
+            && ui
+                .button(catalog.tr("Dry-Run"))
+                .on_hover_text("Inspect pending outbound changes")
+                .clicked()
         {
             out.open_modal = Some(ActiveModal::DryRunPreview);
         }
     }
 }
 
-fn render_data_menus(ui: &mut Ui, catalog: &Catalog, out: &mut HeaderOutput) {
+fn render_data_menus(
+    ui: &mut Ui,
+    state: &UiState,
+    compact_header: bool,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+    out: &mut HeaderOutput,
+) {
     ui.menu_button(catalog.tr("Export"), |ui| {
+        ui.label(
+            RichText::new(format!("EXPORT ALL {} CONTACTS", state.contacts.len()))
+                .font(semibold_font(10.0))
+                .color(palette.text_muted),
+        );
         if ui.button("CSV spreadsheet (.csv)").clicked() {
             out.host_actions
                 .push(HostAction::PickExportFile(ExportFormat::Csv));
@@ -247,12 +251,24 @@ fn render_data_menus(ui: &mut Ui, catalog: &Catalog, out: &mut HeaderOutput) {
             out.host_actions.push(HostAction::PickImportFile);
             ui.close();
         }
+        if compact_header {
+            ui.separator();
+            if ui.button(catalog.tr("Smart Fill")).clicked() {
+                out.open_modal = Some(ActiveModal::SmartFill);
+                ui.close();
+            }
+            if ui.button(catalog.tr("Dry-Run")).clicked() {
+                out.open_modal = Some(ActiveModal::DryRunPreview);
+                ui.close();
+            }
+        }
     });
 
-    if ui
-        .button(catalog.tr("Smart Fill"))
-        .on_hover_text("Parse contact from email signature")
-        .clicked()
+    if !compact_header
+        && ui
+            .button(catalog.tr("Smart Fill"))
+            .on_hover_text("Parse contact from email signature")
+            .clicked()
     {
         out.open_modal = Some(ActiveModal::SmartFill);
     }

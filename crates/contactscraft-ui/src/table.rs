@@ -18,8 +18,8 @@ use crate::avatar::{AvatarCache, paint_avatar};
 use crate::i18n::Catalog;
 use crate::sidebar::contact_source_keys;
 use crate::state::{
-    ActiveModal, ColumnFilterMode, ColumnId, ContactDraft, HostAction, InlineEditState, NavSection,
-    SortColumn, SortDir, UiState, format_contact_name,
+    ActiveModal, ColumnFilterMode, ColumnId, ConfirmAction, ContactDraft, HostAction,
+    InlineEditState, NavSection, SortColumn, SortDir, UiState, format_contact_name,
 };
 use crate::theme::{
     NameFormat, RowDensity, ThemePalette, pill_badge, primary_button, provider_badge_style,
@@ -38,6 +38,7 @@ pub struct TableOutput {
     pub host_actions: Vec<HostAction>,
     pub open_modal: Option<ActiveModal>,
     pub open_inspector: Option<ContactDraft>,
+    pub close_inspector: bool,
 }
 
 /// Compute rendered pixel widths for active columns matching V1's dynamic flexing behavior.
@@ -165,24 +166,47 @@ fn matches_nav(c: &CanonicalContact, state: &UiState) -> bool {
     }
 }
 
-fn matches_search(c: &CanonicalContact, query: &str) -> bool {
+fn matches_search(
+    c: &CanonicalContact,
+    query: &str,
+    query_digits: &str,
+    group_names: &HashMap<Uuid, String>,
+) -> bool {
     if query.is_empty() {
         return true;
     }
-    let hay = format!(
-        "{} {} {} {} {}",
-        c.first_name,
-        c.last_name,
-        c.company.as_deref().unwrap_or(""),
-        c.title.as_deref().unwrap_or(""),
-        c.emails
+    let contains_ci = |s: &str| s.to_ascii_lowercase().contains(query);
+    if contains_ci(&c.first_name)
+        || contains_ci(&c.last_name)
+        || c.nick_name.as_deref().is_some_and(contains_ci)
+        || c.company.as_deref().is_some_and(contains_ci)
+        || c.title.as_deref().is_some_and(contains_ci)
+        || c.notes.as_deref().is_some_and(contains_ci)
+        || c.emails.iter().any(|e| contains_ci(&e.email))
+        || c.phones.iter().any(|p| {
+            contains_ci(&p.number)
+                || (query_digits.len() >= 3 && {
+                    let digits: String = p.number.chars().filter(char::is_ascii_digit).collect();
+                    digits.contains(query_digits)
+                })
+        })
+        || c.addresses.iter().any(|a| {
+            a.street.as_deref().is_some_and(contains_ci)
+                || a.city.as_deref().is_some_and(contains_ci)
+                || a.state.as_deref().is_some_and(contains_ci)
+                || a.zip.as_deref().is_some_and(contains_ci)
+                || a.country.as_deref().is_some_and(contains_ci)
+                || a.formatted.as_deref().is_some_and(contains_ci)
+        })
+        || c.groups
             .iter()
-            .map(|e| e.email.as_str())
-            .collect::<Vec<_>>()
-            .join(" ")
-    )
-    .to_ascii_lowercase();
-    hay.contains(query)
+            .filter_map(|gid| group_names.get(gid))
+            .any(|name| contains_ci(name))
+    {
+        return true;
+    }
+    let full = format!("{} {}", c.first_name, c.last_name);
+    contains_ci(&full)
 }
 
 fn matches_letter(c: &CanonicalContact, letter: Option<char>, name_format: NameFormat) -> bool {
@@ -228,43 +252,81 @@ fn matches_column_filters(
 #[must_use]
 pub fn filtered_contacts(state: &UiState) -> Vec<&CanonicalContact> {
     let query = state.search_query.trim().to_ascii_lowercase();
-    let group_names: HashMap<Uuid, String> = if state.column_filters.contains_key(&ColumnId::Groups)
-    {
-        state
-            .groups
-            .iter()
-            .map(|g| (g.id, g.name.clone()))
-            .collect()
-    } else {
-        HashMap::new()
-    };
+    let query_digits: String = query.chars().filter(char::is_ascii_digit).collect();
+    let group_names: HashMap<Uuid, String> =
+        if !query.is_empty() || state.column_filters.contains_key(&ColumnId::Groups) {
+            state
+                .groups
+                .iter()
+                .map(|g| (g.id, g.name.clone()))
+                .collect()
+        } else {
+            HashMap::new()
+        };
 
     let mut rows: Vec<&CanonicalContact> = state
         .contacts
         .iter()
         .filter(|c| matches_nav(c, state))
-        .filter(|c| matches_search(c, &query))
+        .filter(|c| matches_search(c, &query, &query_digits, &group_names))
         .filter(|c| matches_letter(c, state.letter_filter, state.name_format))
         .filter(|c| matches_column_filters(c, state, &group_names))
         .collect();
 
     rows.sort_by(|a, b| {
-        let ord = match state.sort_column {
-            SortColumn::Name => format_contact_name(a, state.name_format)
-                .to_ascii_lowercase()
-                .cmp(&format_contact_name(b, state.name_format).to_ascii_lowercase()),
-            SortColumn::Company => a
-                .company
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .cmp(&b.company.as_deref().unwrap_or("").to_ascii_lowercase()),
-            SortColumn::Updated => a.updated_at.cmp(&b.updated_at),
-        };
-        match state.sort_dir {
-            SortDir::Asc => ord,
-            SortDir::Desc => ord.reverse(),
-        }
+        b.pinned.cmp(&a.pinned).then_with(|| {
+            let ord = match state.sort_column {
+                SortColumn::Name => format_contact_name(a, state.name_format)
+                    .to_ascii_lowercase()
+                    .cmp(&format_contact_name(b, state.name_format).to_ascii_lowercase()),
+                SortColumn::Company => a
+                    .company
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .cmp(&b.company.as_deref().unwrap_or("").to_ascii_lowercase()),
+                SortColumn::Email => a
+                    .emails
+                    .first()
+                    .map_or("", |e| e.email.as_str())
+                    .to_ascii_lowercase()
+                    .cmp(
+                        &b.emails
+                            .first()
+                            .map_or("", |e| e.email.as_str())
+                            .to_ascii_lowercase(),
+                    ),
+                SortColumn::Phone => a
+                    .phones
+                    .first()
+                    .map_or("", |p| p.number.as_str())
+                    .to_ascii_lowercase()
+                    .cmp(
+                        &b.phones
+                            .first()
+                            .map_or("", |p| p.number.as_str())
+                            .to_ascii_lowercase(),
+                    ),
+                SortColumn::City => a
+                    .addresses
+                    .first()
+                    .and_then(|addr| addr.city.as_deref())
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .cmp(
+                        &b.addresses
+                            .first()
+                            .and_then(|addr| addr.city.as_deref())
+                            .unwrap_or("")
+                            .to_ascii_lowercase(),
+                    ),
+                SortColumn::Updated => a.updated_at.cmp(&b.updated_at),
+            };
+            match state.sort_dir {
+                SortDir::Asc => ord,
+                SortDir::Desc => ord.reverse(),
+            }
+        })
     });
     rows
 }
@@ -318,20 +380,61 @@ pub fn render_contacts_view(
             if total_rows == 0 {
                 ui.add_space(48.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("No contacts match the current view.")
-                            .font(semibold_font(14.0))
-                            .color(palette.text),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Clear active filters, adjust search, or add a new contact.")
+                    if state.contacts.is_empty() {
+                        ui.label(
+                            RichText::new("Welcome to ContactsCraft")
+                                .font(semibold_font(16.0))
+                                .color(palette.text),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Connect a sync source (Google, iCloud, Microsoft 365, or Local macOS Contacts), \
+                                 import a .vcf / .csv file, or create your first contact.",
+                            )
                             .small()
                             .color(palette.text_muted),
-                    );
-                    ui.add_space(10.0);
-                    if primary_button(ui, table_ctx.catalog.tr("+ New"), &palette).clicked() {
-                        out.open_inspector = Some(ContactDraft::new_empty());
+                        );
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if primary_button(ui, "Connect Sync Source", &palette).clicked() {
+                                out.open_modal = Some(ActiveModal::AddAccount);
+                            }
+                            if ui.button("Import .vcf / .csv...").clicked() {
+                                out.host_actions.push(HostAction::PickImportFile);
+                            }
+                            if ui.button(table_ctx.catalog.tr("+ New")).clicked() {
+                                out.open_inspector = Some(ContactDraft::new_empty());
+                            }
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new("No contacts match the current view.")
+                                .font(semibold_font(14.0))
+                                .color(palette.text),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Clear active filters, adjust search, or add a new contact.",
+                            )
+                            .small()
+                            .color(palette.text_muted),
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if has_active_filters(state)
+                                && ui.button(table_ctx.catalog.tr("Clear All")).clicked()
+                            {
+                                state.search_query.clear();
+                                state.letter_filter = None;
+                                state.column_filters.clear();
+                            }
+                            if primary_button(ui, table_ctx.catalog.tr("+ New"), &palette).clicked()
+                            {
+                                out.open_inspector = Some(ContactDraft::new_empty());
+                            }
+                        });
                     }
                 });
                 return;
@@ -344,9 +447,16 @@ pub fn render_contacts_view(
                 row_height,
                 group_names: &group_names,
             };
-            ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show_rows(ui, row_height, total_rows, |ui, range| {
+            let mut vscroll = ScrollArea::vertical().auto_shrink([false, false]);
+            if state.scroll_to_focused
+                && let Some(fid) = state.focused_contact_id
+                && let Some(pos) = rows.iter().position(|c| c.id == fid)
+            {
+                let target_y = (pos as f32 * row_height - row_height * 2.0).max(0.0);
+                vscroll = vscroll.vertical_scroll_offset(target_y);
+                state.scroll_to_focused = false;
+            }
+            vscroll.show_rows(ui, row_height, total_rows, |ui, range| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for idx in range {
                         let contact = &rows[idx];
@@ -504,20 +614,11 @@ fn render_selection_bar(
             }
             if count >= 2 && primary_button(ui, catalog.tr("Merge Selected"), palette).clicked() {
                 let ids: Vec<Uuid> = state.selected_ids.iter().copied().collect();
-                out.commands.push(Command::MergeContacts {
-                    contact_ids: ids,
-                    primary_id: None,
-                    overrides: None,
-                });
-                state.selected_ids.clear();
+                out.open_modal = Some(ActiveModal::Confirm(ConfirmAction::MergeSelected { ids }));
             }
             if ui.button(catalog.tr("Delete Selected")).clicked() {
                 let ids: Vec<Uuid> = state.selected_ids.iter().copied().collect();
-                out.commands.push(Command::BulkDeleteContacts {
-                    contact_ids: ids,
-                    force: false,
-                });
-                state.selected_ids.clear();
+                out.open_modal = Some(ActiveModal::Confirm(ConfirmAction::BulkDelete { ids }));
             }
             if ui.small_button(catalog.tr("Clear Selection")).clicked() {
                 state.selected_ids.clear();
@@ -660,6 +761,9 @@ fn render_header_cell(
     let sort_target = match col {
         ColumnId::Name => Some(SortColumn::Name),
         ColumnId::Company => Some(SortColumn::Company),
+        ColumnId::Email => Some(SortColumn::Email),
+        ColumnId::Phone => Some(SortColumn::Phone),
+        ColumnId::City => Some(SortColumn::City),
         ColumnId::Updated => Some(SortColumn::Updated),
         _ => None,
     };
@@ -1101,21 +1205,39 @@ fn render_cell(
         return;
     }
 
+    let reserve_star_w = if col == ColumnId::Name && (contact.pinned || cell.row_hovered) {
+        30.0
+    } else {
+        0.0
+    };
+    let interact_rect = egui::Rect::from_min_max(
+        cell.rect.min,
+        egui::pos2(
+            (cell.rect.max.x - reserve_star_w).max(cell.rect.min.x),
+            cell.rect.max.y,
+        ),
+    );
+    let interact_id = ui.scope_id().with(("cc_cell", contact.id, col));
+    let interact = ui.interact(interact_rect, interact_id, Sense::click());
+
     let mut cell_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(inner_rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     cell_ui.set_clip_rect(inner_rect);
+    let mut star_clicked = false;
     match col {
-        ColumnId::Name => render_name_cell(
-            &mut cell_ui,
-            state,
-            cell,
-            inner_rect.width(),
-            table_ctx,
-            out,
-        ),
+        ColumnId::Name => {
+            star_clicked = render_name_cell(
+                &mut cell_ui,
+                state,
+                cell,
+                inner_rect.width(),
+                table_ctx,
+                out,
+            );
+        }
         ColumnId::Sources => render_sources_cell(&mut cell_ui, contact, palette),
         ColumnId::Groups => render_groups_cell(&mut cell_ui, contact, cell.group_names, palette),
         _ => {
@@ -1131,18 +1253,19 @@ fn render_cell(
         }
     }
 
-    let interact_id = ui.scope_id().with(("cc_cell", contact.id, col));
-    let interact = ui.interact(cell.rect, interact_id, Sense::click());
-    if interact.double_clicked() && is_inline_editable(col) {
-        state.inline_edit = Some(InlineEditState {
-            contact_id: contact.id,
-            column: col,
-            value: val.to_owned(),
-            focus_requested: true,
-        });
-    } else if interact.clicked() {
-        state.focused_contact_id = Some(contact.id);
-        out.open_inspector = Some(ContactDraft::from_contact(contact));
+    if !star_clicked {
+        if interact.double_clicked() && is_inline_editable(col) {
+            state.inline_edit = Some(InlineEditState {
+                contact_id: contact.id,
+                column: col,
+                value: val.to_owned(),
+                focus_requested: true,
+            });
+            out.close_inspector = true;
+        } else if interact.clicked() {
+            state.focused_contact_id = Some(contact.id);
+            out.open_inspector = Some(ContactDraft::from_contact(contact));
+        }
     }
 }
 
@@ -1153,7 +1276,8 @@ fn render_name_cell(
     inner_width: f32,
     table_ctx: &mut TableCtx<'_>,
     out: &mut TableOutput,
-) {
+) -> bool {
+    let mut star_clicked = false;
     let contact = cell.contact;
     let palette = table_ctx.palette;
     let avatar_size = if state.density == RowDensity::Comfy {
@@ -1221,9 +1345,11 @@ fn render_name_cell(
                 out.commands.push(Command::UpdateContact {
                     contact: Box::new(toggled),
                 });
+                star_clicked = true;
             }
         });
     }
+    star_clicked
 }
 
 fn render_sources_cell(ui: &mut Ui, contact: &CanonicalContact, palette: &ThemePalette) {

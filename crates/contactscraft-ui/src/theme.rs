@@ -174,7 +174,7 @@ pub fn resolve_palette(mode: Mode, density: RowDensity) -> ThemePalette {
             text_muted: if is_dark {
                 Color32::from_rgb(148, 163, 184)
             } else {
-                Color32::from_rgb(100, 116, 139)
+                Color32::from_rgb(71, 85, 105)
             },
             accent: Color32::from_rgb(37, 99, 235),
             accent_soft: if is_dark {
@@ -194,7 +194,11 @@ pub fn resolve_palette(mode: Mode, density: RowDensity) -> ThemePalette {
             } else {
                 Color32::from_rgb(236, 253, 245)
             },
-            warn: Color32::from_rgb(217, 119, 6),
+            warn: if is_dark {
+                Color32::from_rgb(251, 191, 36)
+            } else {
+                Color32::from_rgb(180, 83, 9)
+            },
             warn_soft: if is_dark {
                 Color32::from_rgb(56, 38, 14)
             } else {
@@ -220,14 +224,14 @@ pub fn resolve_palette(mode: Mode, density: RowDensity) -> ThemePalette {
             border: Color32::from_rgb(226, 232, 240),
             divider: Color32::from_rgb(236, 240, 245),
             text: Color32::from_rgb(15, 23, 42),
-            text_muted: Color32::from_rgb(100, 116, 139),
+            text_muted: Color32::from_rgb(71, 85, 105),
             accent: Color32::from_rgb(37, 99, 235),
             accent_soft: Color32::from_rgb(239, 246, 255),
             accent_text: Color32::from_rgb(29, 78, 216),
             on_accent: Color32::WHITE,
             good: Color32::from_rgb(22, 163, 74),
             good_soft: Color32::from_rgb(236, 253, 245),
-            warn: Color32::from_rgb(217, 119, 6),
+            warn: Color32::from_rgb(180, 83, 9),
             warn_soft: Color32::from_rgb(255, 251, 235),
             bad: Color32::from_rgb(225, 29, 72),
             bad_soft: Color32::from_rgb(255, 241, 242),

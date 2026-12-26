@@ -2,18 +2,22 @@
 //! Command Palette, Create Group, Smart Filter Editor, and Add Sync Source.
 
 use contactscraft_core::{
-    AccountConfig, AccountProfile, ContactProfile, GroupProviderKind, MatchMode, ProviderKind,
-    SmartFilter, SmartFilterField, SmartFilterOperator, SmartFilterRule, SyncDirection,
-    contact_display_name,
+    AccountConfig, AccountProfile, ContactProfile, GroupProviderKind, MASS_DELETE_THRESHOLD,
+    MatchMode, ProviderKind, SmartFilter, SmartFilterField, SmartFilterOperator, SmartFilterRule,
+    SyncDirection, contact_display_name,
 };
 use contactscraft_engine::{Command, ProviderCredentials};
-use egui::{ComboBox, Context, RichText, ScrollArea, TextEdit, Ui, Window};
+use egui::{Align2, ComboBox, Context, RichText, ScrollArea, TextEdit, Ui, Window};
 use uuid::Uuid;
 
 use crate::i18n::Catalog;
-use crate::state::{ActiveModal, ContactDraft, HelpTab, HostAction, MergeTab, NavSection, UiState};
+use crate::state::{
+    ActiveModal, BulkEditDraft, ConfirmAction, ContactDraft, HelpTab, HostAction, MergeTab,
+    NavSection, UiState,
+};
 use crate::theme::{
-    ThemePalette, card_frame, pill_badge, primary_button, semibold_font, subtle_card_frame,
+    ThemePalette, card_frame, danger_button, pill_badge, primary_button, semibold_font,
+    subtle_card_frame,
 };
 
 /// Actions emitted from active modals.
@@ -35,6 +39,9 @@ pub fn render_modals(
     palette: &ThemePalette,
 ) -> ModalOutput {
     let mut out = ModalOutput::default();
+    if state.active_modal != ActiveModal::None {
+        render_modal_scrim(ctx, palette);
+    }
     match state.active_modal.clone() {
         ActiveModal::None => {}
         ActiveModal::MergeAndFix => render_merge_modal(ctx, state, catalog, palette, &mut out),
@@ -45,11 +52,32 @@ pub fn render_modals(
         ActiveModal::SmartFilterEditor => {
             render_smart_filter_modal(ctx, state, catalog, &mut out);
         }
-        ActiveModal::CommandPalette => render_command_palette(ctx, state, catalog, &mut out),
+        ActiveModal::CommandPalette => {
+            render_command_palette(ctx, state, catalog, palette, &mut out);
+        }
         ActiveModal::AddAccount => render_add_account_modal(ctx, state, catalog, palette, &mut out),
+        ActiveModal::EditCredentials(account_id) => {
+            render_edit_credentials_modal(ctx, state, &account_id, catalog, palette, &mut out);
+        }
+        ActiveModal::Confirm(action) => {
+            render_confirm_modal(ctx, state, &action, palette, &mut out);
+        }
         ActiveModal::Help => render_help_modal(ctx, state, catalog, palette, &mut out),
     }
     out
+}
+
+fn render_modal_scrim(ctx: &Context, palette: &ThemePalette) {
+    let screen = ctx.content_rect();
+    let scrim_color = egui::Color32::from_black_alpha(if palette.is_dark { 115 } else { 55 });
+    egui::Area::new(egui::Id::unique("cc_modal_scrim"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::ZERO, scrim_color);
+        });
 }
 
 fn render_merge_modal(
@@ -60,6 +88,7 @@ fn render_merge_modal(
     out: &mut ModalOutput,
 ) {
     Window::new(catalog.tr("Merge & Fix"))
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .collapsible(false)
         .default_width(640.0)
         .show(ctx, |ui| {
@@ -128,11 +157,25 @@ fn render_duplicates_tab(
             for &cid in &cluster.contacts {
                 if let Some(c) = state.contacts.iter().find(|x| x.id == cid) {
                     let email = c.emails.first().map(|e| e.email.as_str()).unwrap_or("");
-                    ui.radio_value(
-                        selected_primary,
-                        cid,
-                        format!("{} — {email}", contact_display_name(c)),
-                    );
+                    let phone = c.phones.first().map(|p| p.number.as_str()).unwrap_or("");
+                    let company = c.company.as_deref().unwrap_or("");
+                    let details = [email, phone, company]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    let label = if details.is_empty() {
+                        contact_display_name(c)
+                    } else {
+                        format!("{} — {details}", contact_display_name(c))
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.radio_value(selected_primary, cid, label);
+                        for src in c.links.keys().take(2) {
+                            let (badge, fg, bg) = crate::theme::provider_badge_style(src, palette);
+                            pill_badge(ui, badge, fg, bg, palette.border);
+                        }
+                    });
                 }
             }
             ui.horizontal(|ui| {
@@ -144,10 +187,11 @@ fn render_duplicates_tab(
                     });
                 }
                 if cluster.contacts.len() >= 2 && ui.button("Ignore").clicked() {
-                    out.commands.push(Command::IgnoreDuplicatePair {
-                        a: cluster.contacts[0],
-                        b: cluster.contacts[1],
-                    });
+                    let first = cluster.contacts[0];
+                    for &other in &cluster.contacts[1..] {
+                        out.commands
+                            .push(Command::IgnoreDuplicatePair { a: first, b: other });
+                    }
                 }
             });
         });
@@ -182,6 +226,7 @@ fn render_dry_run_modal(
     out: &mut ModalOutput,
 ) {
     Window::new(catalog.tr("Sync Dry-Run Preview"))
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .collapsible(false)
         .default_width(540.0)
         .show(ctx, |ui| {
@@ -234,6 +279,7 @@ fn render_smart_fill_modal(
     out: &mut ModalOutput,
 ) {
     Window::new(catalog.tr("Smart Fill"))
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .collapsible(false)
         .default_width(480.0)
         .show(ctx, |ui| {
@@ -375,6 +421,7 @@ fn render_bulk_edit_modal(
         catalog.tr("Bulk Edit"),
         state.selected_ids.len()
     ))
+    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
     .collapsible(false)
     .show(ctx, |ui| {
         ui.checkbox(&mut state.bulk_draft.apply_company, "Set Company");
@@ -408,6 +455,53 @@ fn render_bulk_edit_modal(
                     "Personal",
                 );
             });
+        ComboBox::from_id_salt("bulk_pin")
+            .selected_text(match state.bulk_draft.pinned {
+                None => "Pinned: Unchanged",
+                Some(true) => "Pinned: Pin Selected",
+                Some(false) => "Pinned: Unpin Selected",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.bulk_draft.pinned, None, "Unchanged");
+                ui.selectable_value(&mut state.bulk_draft.pinned, Some(true), "Pin Selected");
+                ui.selectable_value(&mut state.bulk_draft.pinned, Some(false), "Unpin Selected");
+            });
+        if !state.groups.is_empty() {
+            let add_label = state
+                .bulk_draft
+                .add_group_id
+                .and_then(|gid| state.groups.iter().find(|g| g.id == gid))
+                .map_or("None", |g| g.name.as_str());
+            ComboBox::from_id_salt("bulk_add_group")
+                .selected_text(format!("Add to Group: {add_label}"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut state.bulk_draft.add_group_id, None, "None");
+                    for g in &state.groups {
+                        ui.selectable_value(
+                            &mut state.bulk_draft.add_group_id,
+                            Some(g.id),
+                            &g.name,
+                        );
+                    }
+                });
+            let rem_label = state
+                .bulk_draft
+                .remove_group_id
+                .and_then(|gid| state.groups.iter().find(|g| g.id == gid))
+                .map_or("None", |g| g.name.as_str());
+            ComboBox::from_id_salt("bulk_remove_group")
+                .selected_text(format!("Remove from Group: {rem_label}"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut state.bulk_draft.remove_group_id, None, "None");
+                    for g in &state.groups {
+                        ui.selectable_value(
+                            &mut state.bulk_draft.remove_group_id,
+                            Some(g.id),
+                            &g.name,
+                        );
+                    }
+                });
+        }
         ui.checkbox(&mut state.bulk_draft.clear_notes, "Clear Notes");
 
         ui.horizontal(|ui| {
@@ -429,9 +523,12 @@ fn render_bulk_edit_modal(
                     remove_group_ids: state.bulk_draft.remove_group_id.into_iter().collect(),
                     clear_notes: state.bulk_draft.clear_notes,
                 });
+                state.bulk_draft = BulkEditDraft::default();
+                state.selected_ids.clear();
                 out.close = true;
             }
             if ui.button("Cancel").clicked() {
+                state.bulk_draft = BulkEditDraft::default();
                 out.close = true;
             }
         });
@@ -445,12 +542,25 @@ fn render_create_group_modal(
     out: &mut ModalOutput,
 ) {
     Window::new(catalog.tr("+ New Group"))
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .collapsible(false)
+        .default_width(340.0)
         .show(ctx, |ui| {
             ui.label("Group Name");
-            ui.text_edit_singleline(&mut state.new_group_name);
+            let te = ui.add(
+                TextEdit::singleline(&mut state.new_group_name)
+                    .hint_text("e.g., VIP Clients or Family")
+                    .desired_width(f32::INFINITY),
+            );
+            let valid = !state.new_group_name.trim().is_empty();
+            let submit_enter = te.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button("Create").clicked() && !state.new_group_name.trim().is_empty() {
+                let clicked = ui
+                    .add_enabled(valid, egui::Button::new("Create"))
+                    .on_disabled_hover_text("Enter a group name")
+                    .clicked();
+                if valid && (clicked || submit_enter) {
                     out.commands.push(Command::CreateGroup {
                         name: state.new_group_name.trim().to_owned(),
                         provider: GroupProviderKind::All,
@@ -473,6 +583,7 @@ fn render_smart_filter_modal(
     out: &mut ModalOutput,
 ) {
     Window::new(catalog.tr("+ New Filter"))
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .collapsible(false)
         .default_width(520.0)
         .show(ctx, |ui| {
@@ -542,9 +653,12 @@ fn render_smart_filter_modal(
             }
 
             ui.separator();
+            let can_save = !state.smart_filter_draft.name.trim().is_empty();
             ui.horizontal(|ui| {
-                if ui.button(catalog.tr("Save")).clicked()
-                    && !state.smart_filter_draft.name.trim().is_empty()
+                if ui
+                    .add_enabled(can_save, egui::Button::new(catalog.tr("Save")))
+                    .on_disabled_hover_text("Enter a filter name")
+                    .clicked()
                 {
                     out.commands.push(Command::SaveSmartFilter {
                         filter: SmartFilter {
@@ -564,28 +678,71 @@ fn render_smart_filter_modal(
         });
 }
 
+enum PaletteItem {
+    Command(&'static str, &'static str),
+    Contact(Uuid, String),
+}
+
+fn execute_palette_item(item: &PaletteItem, state: &UiState, out: &mut ModalOutput) {
+    match item {
+        PaletteItem::Command(id, _) => {
+            match *id {
+                "dashboard" => out.navigate = Some(NavSection::Dashboard),
+                "new" => out.open_inspector = Some(ContactDraft::new_empty()),
+                "sync" => out.host_actions.push(HostAction::TriggerSync {
+                    provider: None,
+                    force: false,
+                }),
+                "dry_run" => out.open_modal = Some(ActiveModal::DryRunPreview),
+                "merge" => out.open_modal = Some(ActiveModal::MergeAndFix),
+                "smart_fill" => out.open_modal = Some(ActiveModal::SmartFill),
+                "trash" => out.navigate = Some(NavSection::Trash),
+                "backups" => out.navigate = Some(NavSection::Backups),
+                "sources" => out.navigate = Some(NavSection::SyncSources),
+                "help" => out.open_modal = Some(ActiveModal::Help),
+                _ => {}
+            }
+            if !matches!(*id, "dry_run" | "merge" | "smart_fill" | "help") {
+                out.close = true;
+            }
+        }
+        PaletteItem::Contact(cid, _) => {
+            if let Some(c) = state.contacts.iter().find(|x| x.id == *cid) {
+                out.open_inspector = Some(ContactDraft::from_contact(c));
+                out.close = true;
+            }
+        }
+    }
+}
+
 fn render_command_palette(
     ctx: &Context,
     state: &mut UiState,
     catalog: &Catalog,
+    palette: &ThemePalette,
     out: &mut ModalOutput,
 ) {
     Window::new(catalog.tr("Command Palette"))
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .collapsible(false)
-        .default_width(400.0)
+        .default_width(440.0)
         .show(ctx, |ui| {
             let input = ui.add(
                 TextEdit::singleline(&mut state.palette_query)
                     .id(egui::Id::unique("cc_palette_input"))
-                    .hint_text("Type a command...")
+                    .hint_text("Type a command or contact name...")
                     .desired_width(f32::INFINITY),
             );
             if state.focus_palette {
                 input.request_focus();
                 state.focus_palette = false;
             }
+            if input.changed() {
+                state.palette_selected_idx = 0;
+            }
+
             let q = state.palette_query.trim().to_ascii_lowercase();
-            let items: &[(&str, &str)] = &[
+            const COMMANDS: &[(&str, &str)] = &[
                 ("dashboard", "Open Dashboard"),
                 ("new", "New Contact"),
                 ("sync", "Sync Now"),
@@ -597,35 +754,109 @@ fn render_command_palette(
                 ("sources", "Open Sync Sources"),
                 ("help", "Keyboard Shortcuts"),
             ];
-            for (id, label) in items {
-                if !q.is_empty() && !label.to_ascii_lowercase().contains(&q) {
-                    continue;
+            let mut entries: Vec<PaletteItem> = COMMANDS
+                .iter()
+                .filter(|(_, label)| q.is_empty() || label.to_ascii_lowercase().contains(&q))
+                .map(|&(id, label)| PaletteItem::Command(id, label))
+                .collect();
+
+            if !q.is_empty() {
+                for c in state
+                    .contacts
+                    .iter()
+                    .filter(|c| {
+                        contact_display_name(c).to_ascii_lowercase().contains(&q)
+                            || c.emails
+                                .iter()
+                                .any(|e| e.email.to_ascii_lowercase().contains(&q))
+                    })
+                    .take(5)
+                {
+                    let name = contact_display_name(c);
+                    let email = c.emails.first().map(|e| e.email.as_str()).unwrap_or("");
+                    let label = if email.is_empty() {
+                        format!("Contact: {name}")
+                    } else {
+                        format!("Contact: {name} ({email})")
+                    };
+                    entries.push(PaletteItem::Contact(c.id, label));
                 }
-                if ui.button(*label).clicked() {
-                    match *id {
-                        "dashboard" => out.navigate = Some(NavSection::Dashboard),
-                        "new" => out.open_inspector = Some(ContactDraft::new_empty()),
-                        "sync" => out.host_actions.push(HostAction::TriggerSync {
-                            provider: None,
-                            force: false,
-                        }),
-                        "dry_run" => out.open_modal = Some(ActiveModal::DryRunPreview),
-                        "merge" => out.open_modal = Some(ActiveModal::MergeAndFix),
-                        "smart_fill" => out.open_modal = Some(ActiveModal::SmartFill),
-                        "trash" => out.navigate = Some(NavSection::Trash),
-                        "backups" => out.navigate = Some(NavSection::Backups),
-                        "sources" => out.navigate = Some(NavSection::SyncSources),
-                        "help" => out.open_modal = Some(ActiveModal::Help),
-                        _ => {}
+            }
+
+            let (down, up, enter) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::Enter),
+                )
+            });
+            if !entries.is_empty() {
+                if down {
+                    state.palette_selected_idx = (state.palette_selected_idx + 1) % entries.len();
+                } else if up {
+                    state.palette_selected_idx = state
+                        .palette_selected_idx
+                        .checked_sub(1)
+                        .unwrap_or(entries.len() - 1);
+                } else {
+                    state.palette_selected_idx = state.palette_selected_idx.min(entries.len() - 1);
+                }
+                if enter {
+                    execute_palette_item(&entries[state.palette_selected_idx], state, out);
+                    return;
+                }
+            }
+
+            ui.add_space(6.0);
+            if entries.is_empty() {
+                ui.label(
+                    RichText::new("No matching commands or contacts.")
+                        .small()
+                        .color(palette.text_muted),
+                );
+            } else {
+                for (idx, item) in entries.iter().enumerate() {
+                    let selected = idx == state.palette_selected_idx;
+                    let label = match item {
+                        PaletteItem::Command(_, l) => *l,
+                        PaletteItem::Contact(_, l) => l.as_str(),
+                    };
+                    let fill = if selected {
+                        palette.accent_soft
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    };
+                    let fg = if selected {
+                        palette.accent_text
+                    } else {
+                        palette.text
+                    };
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 28.0],
+                            egui::Button::new(RichText::new(label).color(fg))
+                                .fill(fill)
+                                .stroke(egui::Stroke::NONE),
+                        )
+                        .clicked()
+                    {
+                        execute_palette_item(item, state, out);
                     }
-                    if !matches!(*id, "dry_run" | "merge" | "smart_fill" | "help") {
+                }
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("↑/↓ to navigate · Enter to run · Esc to close")
+                        .small()
+                        .color(palette.text_muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close (Esc)").clicked() {
                         out.close = true;
                     }
-                }
-            }
-            if ui.button("Close (Esc)").clicked() {
-                out.close = true;
-            }
+                });
+            });
         });
 }
 
@@ -636,20 +867,72 @@ fn render_icloud_auth_fields(ui: &mut Ui, draft: &mut crate::state::AccountDraft
     ui.add(TextEdit::singleline(&mut draft.app_password).password(true));
 }
 
-fn render_oauth_auth_fields(ui: &mut Ui, draft: &mut crate::state::AccountDraft, is_m365: bool) {
+fn render_oauth_auth_fields(
+    ui: &mut Ui,
+    state: &mut UiState,
+    is_m365: bool,
+    palette: &ThemePalette,
+    out: &mut ModalOutput,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(if is_m365 {
+                "Sign in with Microsoft Entra OAuth2 PKCE in your browser."
+            } else {
+                "Sign in with Google OAuth2 PKCE in your browser."
+            })
+            .small()
+            .color(palette.text_muted),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("Setup Guide").clicked() {
+                state.help_tab = HelpTab::ConnectingAccounts;
+                out.open_modal = Some(ActiveModal::Help);
+            }
+        });
+    });
+    ui.add_space(4.0);
+    let draft = &mut state.account_draft;
     if is_m365 {
         ui.label("Application (Client) ID");
-        ui.text_edit_singleline(&mut draft.oauth_client_id);
+        ui.add(
+            TextEdit::singleline(&mut draft.oauth_client_id)
+                .hint_text("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
+                .desired_width(f32::INFINITY),
+        );
         ui.label("Tenant ID");
-        ui.text_edit_singleline(&mut draft.oauth_tenant_id);
+        ui.add(
+            TextEdit::singleline(&mut draft.oauth_tenant_id)
+                .hint_text("common")
+                .desired_width(f32::INFINITY),
+        );
     } else {
         ui.label("OAuth Client ID");
-        ui.text_edit_singleline(&mut draft.oauth_client_id);
+        ui.add(
+            TextEdit::singleline(&mut draft.oauth_client_id)
+                .hint_text("xxxx.apps.googleusercontent.com")
+                .desired_width(f32::INFINITY),
+        );
         ui.label("Client Secret (optional)");
-        ui.add(TextEdit::singleline(&mut draft.oauth_client_secret).password(true));
+        ui.add(
+            TextEdit::singleline(&mut draft.oauth_client_secret)
+                .password(true)
+                .desired_width(f32::INFINITY),
+        );
     }
-    ui.label("Manual Access Token (optional)");
-    ui.add(TextEdit::singleline(&mut draft.manual_access_token).password(true));
+    ui.add_space(4.0);
+    ui.collapsing("Advanced: Manual Access Token", |ui| {
+        ui.label(
+            RichText::new("Only needed if you are pasting an existing bearer token manually.")
+                .small()
+                .color(palette.text_muted),
+        );
+        ui.add(
+            TextEdit::singleline(&mut draft.manual_access_token)
+                .password(true)
+                .desired_width(f32::INFINITY),
+        );
+    });
 }
 
 fn make_account_config(id: String, draft: &crate::state::AccountDraft) -> AccountConfig {
@@ -783,8 +1066,12 @@ fn render_provider_cards(
                     ui.label(RichText::new(hint).small().color(palette.text_muted));
                 })
                 .response;
-            if resp.interact(egui::Sense::click()).clicked() {
-                state.account_draft.provider = kind;
+            let card_resp = resp.interact(egui::Sense::click());
+            card_resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::Button, true, selected, title)
+            });
+            if card_resp.clicked() {
+                state.account_draft.set_provider(kind);
             }
             cols[col_idx].add_space(6.0);
         }
@@ -799,6 +1086,7 @@ fn render_add_account_modal(
     out: &mut ModalOutput,
 ) {
     Window::new("Add Sync Source")
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .collapsible(false)
         .default_width(500.0)
         .show(ctx, |ui| {
@@ -867,10 +1155,10 @@ fn render_add_account_modal(
                 match state.account_draft.provider {
                     ProviderKind::ICloud => render_icloud_auth_fields(ui, &mut state.account_draft),
                     ProviderKind::Google => {
-                        render_oauth_auth_fields(ui, &mut state.account_draft, false);
+                        render_oauth_auth_fields(ui, state, false, palette, out);
                     }
                     ProviderKind::M365 => {
-                        render_oauth_auth_fields(ui, &mut state.account_draft, true);
+                        render_oauth_auth_fields(ui, state, true, palette, out);
                     }
                     ProviderKind::MacOs => {
                         ui.label(
@@ -904,8 +1192,25 @@ fn render_add_account_footer(
         state.account_draft.provider,
         ProviderKind::Google | ProviderKind::M365
     );
+    let is_icloud = state.account_draft.provider == ProviderKind::ICloud;
+    let has_icloud_creds = !state.account_draft.apple_id.trim().is_empty()
+        && !state.account_draft.app_password.trim().is_empty();
     let can_browser_oauth =
         has_name && is_oauth && !state.account_draft.oauth_client_id.trim().is_empty();
+
+    let hint = if !has_name {
+        Some("Enter an Account Name to continue.")
+    } else if is_oauth && state.account_draft.oauth_client_id.trim().is_empty() {
+        Some("Enter an OAuth Client ID to sign in with your browser, or click Add Manually.")
+    } else if is_icloud && !has_icloud_creds {
+        Some("Enter both your Apple ID and 16-character App-Specific Password.")
+    } else {
+        None
+    };
+    if let Some(msg) = hint {
+        ui.label(RichText::new(msg).small().color(palette.text_muted));
+        ui.add_space(4.0);
+    }
 
     ui.horizontal(|ui| {
         if is_oauth {
@@ -933,8 +1238,7 @@ fn render_add_account_footer(
                         client_secret,
                         tenant_id,
                     });
-                    state.account_draft.name.clear();
-                    state.account_draft.clear_secrets();
+                    state.account_draft = crate::state::AccountDraft::default();
                     out.close = true;
                 }
             });
@@ -945,7 +1249,8 @@ fn render_add_account_footer(
         } else {
             "Add Source"
         };
-        ui.add_enabled_ui(has_name, |ui| {
+        let can_add_direct = has_name && (!is_icloud || has_icloud_creds);
+        ui.add_enabled_ui(can_add_direct, |ui| {
             let clicked = if is_oauth {
                 ui.button(add_label).clicked()
             } else {
@@ -960,8 +1265,7 @@ fn render_add_account_footer(
                 let account = make_account_config(id.clone(), &state.account_draft);
                 out.commands.push(Command::AddAccount { account });
                 push_manual_credentials(&id, &state.account_draft, out);
-                state.account_draft.name.clear();
-                state.account_draft.clear_secrets();
+                state.account_draft = crate::state::AccountDraft::default();
                 out.close = true;
             }
         });
@@ -975,6 +1279,295 @@ fn render_add_account_footer(
     });
 }
 
+fn render_edit_credentials_modal(
+    ctx: &Context,
+    state: &mut UiState,
+    account_id: &str,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+    out: &mut ModalOutput,
+) {
+    let Some(account) = state.accounts.iter().find(|a| a.id == account_id).cloned() else {
+        out.close = true;
+        return;
+    };
+    let is_oauth = matches!(account.provider, ProviderKind::Google | ProviderKind::M365);
+    Window::new(format!("Sign in — {}", account.name))
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .collapsible(false)
+        .default_width(460.0)
+        .show(ctx, |ui| {
+            subtle_card_frame(palette).show(ui, |ui| match account.provider {
+                ProviderKind::ICloud => render_icloud_auth_fields(ui, &mut state.account_draft),
+                ProviderKind::Google => render_oauth_auth_fields(ui, state, false, palette, out),
+                ProviderKind::M365 => render_oauth_auth_fields(ui, state, true, palette, out),
+                _ => {
+                    ui.label("No manual credentials required for this source.");
+                }
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if is_oauth {
+                    let can_browser = !state.account_draft.oauth_client_id.trim().is_empty();
+                    ui.add_enabled_ui(can_browser, |ui| {
+                        if primary_button(ui, catalog.tr("Sign in with Browser"), palette).clicked()
+                        {
+                            let client_secret = (account.provider == ProviderKind::Google)
+                                .then(|| state.account_draft.oauth_client_secret.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            let tenant_id = (account.provider == ProviderKind::M365)
+                                .then(|| state.account_draft.oauth_tenant_id.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            out.host_actions.push(HostAction::StartBrowserOAuth {
+                                account_id: account.id.clone(),
+                                provider: account.provider,
+                                client_id: state.account_draft.oauth_client_id.trim().to_owned(),
+                                client_secret,
+                                tenant_id,
+                            });
+                            state.account_draft.clear_secrets();
+                            out.close = true;
+                        }
+                    });
+                    let has_manual = !state.account_draft.manual_access_token.trim().is_empty();
+                    ui.add_enabled_ui(has_manual, |ui| {
+                        if ui.button("Save Manual Token").clicked() {
+                            push_manual_credentials(&account.id, &state.account_draft, out);
+                            state.account_draft.clear_secrets();
+                            out.close = true;
+                        }
+                    });
+                } else if account.provider == ProviderKind::ICloud {
+                    let can_save = !state.account_draft.apple_id.trim().is_empty()
+                        && !state.account_draft.app_password.trim().is_empty();
+                    ui.add_enabled_ui(can_save, |ui| {
+                        if primary_button(ui, "Save Credentials", palette).clicked() {
+                            push_manual_credentials(&account.id, &state.account_draft, out);
+                            state.account_draft.clear_secrets();
+                            out.close = true;
+                        }
+                    });
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Cancel").clicked() {
+                        state.account_draft.clear_secrets();
+                        out.close = true;
+                    }
+                });
+            });
+        });
+}
+
+fn render_confirm_modal(
+    ctx: &Context,
+    state: &mut UiState,
+    action: &ConfirmAction,
+    palette: &ThemePalette,
+    out: &mut ModalOutput,
+) {
+    let (title, summary, cta_label, is_danger, needs_mass_guard) = match action {
+        ConfirmAction::EmptyTrash { count } => (
+            "Empty 90-Day Trash?",
+            format!("Permanently delete all {count} trashed contact(s)? This cannot be undone."),
+            "Empty Trash Permanently".to_owned(),
+            true,
+            false,
+        ),
+        ConfirmAction::PurgeContact { name, .. } => (
+            "Delete Contact Permanently?",
+            format!("Permanently remove \"{name}\" from Trash? This cannot be undone."),
+            "Delete Permanently".to_owned(),
+            true,
+            false,
+        ),
+        ConfirmAction::RemoveAccount { name, .. } => (
+            "Remove Sync Source?",
+            format!(
+                "Disconnect \"{name}\"? Your local contacts in ContactsCraft will remain intact, \
+                 but future syncs with this source will stop."
+            ),
+            "Remove Source".to_owned(),
+            true,
+            false,
+        ),
+        ConfirmAction::DeleteGroup { name, .. } => (
+            "Delete Group?",
+            format!("Delete group \"{name}\"? Contacts in this group will not be deleted."),
+            "Delete Group".to_owned(),
+            true,
+            false,
+        ),
+        ConfirmAction::DeleteSmartFilter { name, .. } => (
+            "Delete Smart Filter?",
+            format!("Remove saved Smart Filter \"{name}\"?"),
+            "Delete Filter".to_owned(),
+            true,
+            false,
+        ),
+        ConfirmAction::RestoreBackup {
+            filename,
+            push_to_cloud,
+            ..
+        } => (
+            if *push_to_cloud {
+                "Restore Backup & Push to Cloud?"
+            } else {
+                "Restore Backup Locally?"
+            },
+            if *push_to_cloud {
+                format!(
+                    "Restore snapshot \"{filename}\" and mark restored contacts to push outward \
+                     on the next cloud sync?"
+                )
+            } else {
+                format!("Restore snapshot \"{filename}\" into your local hub only?")
+            },
+            if *push_to_cloud {
+                "Restore & Push to Cloud".to_owned()
+            } else {
+                "Restore Locally".to_owned()
+            },
+            *push_to_cloud,
+            false,
+        ),
+        ConfirmAction::BulkDelete { ids } => {
+            let over_guard = ids.len() > MASS_DELETE_THRESHOLD;
+            (
+                if over_guard {
+                    "Mass-Deletion Guard Triggered"
+                } else {
+                    "Move Selected Contacts to Trash?"
+                },
+                if over_guard {
+                    format!(
+                        "You selected {} contacts, which exceeds the safety threshold of {}. \
+                         A pre-delete .vcf backup will be created and contacts remain recoverable \
+                         in 90-Day Trash.",
+                        ids.len(),
+                        MASS_DELETE_THRESHOLD
+                    )
+                } else {
+                    format!(
+                        "Move {} selected contact(s) to 90-Day Trash? A pre-delete .vcf backup \
+                         will be created automatically.",
+                        ids.len()
+                    )
+                },
+                format!("Move {} to Trash", ids.len()),
+                true,
+                over_guard,
+            )
+        }
+        ConfirmAction::MergeSelected { ids } => (
+            "Merge Selected Contacts?",
+            format!(
+                "Merge {} selected contacts into one record? A pre-merge .vcf snapshot will be \
+                 created automatically.",
+                ids.len()
+            ),
+            format!("Merge {} Contacts", ids.len()),
+            false,
+            false,
+        ),
+    };
+
+    Window::new(title)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .collapsible(false)
+        .default_width(420.0)
+        .show(ctx, |ui| {
+            ui.label(RichText::new(summary).color(palette.text));
+            if needs_mass_guard {
+                ui.add_space(8.0);
+                ui.checkbox(
+                    &mut state.confirm_override_checked,
+                    "I understand — override mass-deletion guard (> 25 contacts)",
+                );
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let can_confirm = !needs_mass_guard || state.confirm_override_checked;
+                ui.add_enabled_ui(can_confirm, |ui| {
+                    let clicked = if is_danger {
+                        danger_button(ui, &cta_label, palette).clicked()
+                    } else {
+                        primary_button(ui, &cta_label, palette).clicked()
+                    };
+                    if clicked {
+                        execute_confirm_action(state, action, out);
+                        state.confirm_override_checked = false;
+                        out.close = true;
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Cancel").clicked() {
+                        state.confirm_override_checked = false;
+                        out.close = true;
+                    }
+                });
+            });
+        });
+}
+
+fn execute_confirm_action(state: &mut UiState, action: &ConfirmAction, out: &mut ModalOutput) {
+    match action {
+        ConfirmAction::EmptyTrash { .. } => {
+            out.commands.push(Command::PurgeTrash { contact_id: None });
+        }
+        ConfirmAction::PurgeContact { id, .. } => {
+            out.commands.push(Command::PurgeTrash {
+                contact_id: Some(*id),
+            });
+        }
+        ConfirmAction::RemoveAccount { id, .. } => {
+            out.commands.push(Command::RemoveAccount { id: id.clone() });
+        }
+        ConfirmAction::DeleteGroup { id, .. } => {
+            if state.nav == NavSection::Group(*id) {
+                state.nav = NavSection::AllContacts;
+            }
+            out.commands.push(Command::DeleteGroup { id: *id });
+        }
+        ConfirmAction::DeleteSmartFilter { id, .. } => {
+            if state.nav == NavSection::SmartFilter(id.clone()) {
+                state.nav = NavSection::AllContacts;
+                state.filter_match_ids = None;
+            }
+            out.commands
+                .push(Command::DeleteSmartFilter { id: id.clone() });
+        }
+        ConfirmAction::RestoreBackup {
+            provider,
+            filename,
+            push_to_cloud,
+        } => {
+            out.commands.push(Command::RestoreBackup {
+                provider: *provider,
+                filename: filename.clone(),
+                push_to_cloud: *push_to_cloud,
+            });
+        }
+        ConfirmAction::BulkDelete { ids } => {
+            let force = ids.len() > MASS_DELETE_THRESHOLD;
+            out.commands.push(Command::BulkDeleteContacts {
+                contact_ids: ids.clone(),
+                force,
+            });
+            state.selected_ids.clear();
+        }
+        ConfirmAction::MergeSelected { ids } => {
+            out.commands.push(Command::MergeContacts {
+                contact_ids: ids.clone(),
+                primary_id: None,
+                overrides: None,
+            });
+            state.selected_ids.clear();
+        }
+    }
+}
+
 fn render_help_modal(
     ctx: &Context,
     state: &mut UiState,
@@ -983,6 +1576,7 @@ fn render_help_modal(
     out: &mut ModalOutput,
 ) {
     Window::new(catalog.tr("Help & Documentation"))
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .collapsible(false)
         .default_width(680.0)
         .default_height(520.0)

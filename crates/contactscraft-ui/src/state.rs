@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use contactscraft_core::{
-    AccountConfig, AccountProfile, BackupEntry, CanonicalContact, ContactGroup, ContactProfile,
-    DryRunPlan, DuplicateCluster, HygieneIssue, MatchMode, ProviderKind, SmartFilter,
-    SmartFilterField, SmartFilterOperator, SyncDirection, TrashedContactView,
+    AccountConfig, AccountProfile, BackupEntry, BackupProvider, CanonicalContact, ContactGroup,
+    ContactProfile, DryRunPlan, DuplicateCluster, HygieneIssue, MatchMode, ProviderKind,
+    SmartFilter, SmartFilterField, SmartFilterOperator, SyncDirection, TrashedContactView,
 };
 use contactscraft_engine::{ActivityEvent, ExportFormat, SignatureReport};
 use uuid::Uuid;
@@ -214,6 +214,9 @@ pub enum SortColumn {
     #[default]
     Name,
     Company,
+    Email,
+    Phone,
+    City,
     Updated,
 }
 
@@ -242,6 +245,41 @@ pub struct InlineEditState {
     pub focus_requested: bool,
 }
 
+/// Destructive or high-impact action awaiting user confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmAction {
+    EmptyTrash {
+        count: usize,
+    },
+    PurgeContact {
+        id: Uuid,
+        name: String,
+    },
+    RemoveAccount {
+        id: String,
+        name: String,
+    },
+    DeleteGroup {
+        id: Uuid,
+        name: String,
+    },
+    DeleteSmartFilter {
+        id: String,
+        name: String,
+    },
+    RestoreBackup {
+        provider: BackupProvider,
+        filename: String,
+        push_to_cloud: bool,
+    },
+    BulkDelete {
+        ids: Vec<Uuid>,
+    },
+    MergeSelected {
+        ids: Vec<Uuid>,
+    },
+}
+
 /// Active modal dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ActiveModal {
@@ -255,6 +293,8 @@ pub enum ActiveModal {
     SmartFilterEditor,
     CommandPalette,
     AddAccount,
+    EditCredentials(String),
+    Confirm(ConfirmAction),
     Help,
 }
 
@@ -470,6 +510,60 @@ impl ContactDraft {
         }
         c
     }
+
+    /// Whether the draft has at least a name, company, email, or phone filled in.
+    #[must_use]
+    pub fn has_minimum_identity(&self) -> bool {
+        !self.first_name.trim().is_empty()
+            || !self.last_name.trim().is_empty()
+            || !self.company.trim().is_empty()
+            || self.emails.iter().any(|(_, v)| !v.trim().is_empty())
+            || self.phones.iter().any(|(_, v)| !v.trim().is_empty())
+    }
+
+    /// Whether the draft differs from its original `CanonicalContact` snapshot.
+    #[must_use]
+    pub fn is_dirty(&self, base: Option<&CanonicalContact>) -> bool {
+        let Some(orig) = base else {
+            return self.has_minimum_identity()
+                || !self.notes.trim().is_empty()
+                || !self.title.trim().is_empty()
+                || !self.nick_name.trim().is_empty()
+                || !self.birthday.trim().is_empty()
+                || !self.street.trim().is_empty()
+                || !self.city.trim().is_empty()
+                || !self.state.trim().is_empty()
+                || !self.zip.trim().is_empty()
+                || !self.country.trim().is_empty()
+                || self.pinned;
+        };
+        let orig_draft = Self::from_contact(orig);
+        self.first_name.trim() != orig_draft.first_name.trim()
+            || self.last_name.trim() != orig_draft.last_name.trim()
+            || self.nick_name.trim() != orig_draft.nick_name.trim()
+            || self.company.trim() != orig_draft.company.trim()
+            || self.title.trim() != orig_draft.title.trim()
+            || self.birthday.trim() != orig_draft.birthday.trim()
+            || self.profile != orig_draft.profile
+            || self.pinned != orig_draft.pinned
+            || self.notes.trim() != orig_draft.notes.trim()
+            || self.groups != orig_draft.groups
+            || self.street.trim() != orig_draft.street.trim()
+            || self.city.trim() != orig_draft.city.trim()
+            || self.state.trim() != orig_draft.state.trim()
+            || self.zip.trim() != orig_draft.zip.trim()
+            || self.country.trim() != orig_draft.country.trim()
+            || normalized_pairs(&self.emails) != normalized_pairs(&orig_draft.emails)
+            || normalized_pairs(&self.phones) != normalized_pairs(&orig_draft.phones)
+    }
+}
+
+fn normalized_pairs(items: &[(String, String)]) -> Vec<(String, String)> {
+    items
+        .iter()
+        .filter(|(_, v)| !v.trim().is_empty())
+        .map(|(l, v)| (l.trim().to_owned(), v.trim().to_owned()))
+        .collect()
 }
 
 fn non_empty(s: &str) -> Option<String> {
@@ -531,6 +625,36 @@ pub struct AccountDraft {
 }
 
 impl AccountDraft {
+    /// Friendly default display name for a provider card.
+    #[must_use]
+    pub const fn default_name_for(provider: ProviderKind) -> &'static str {
+        match provider {
+            ProviderKind::Google => "Google Contacts",
+            ProviderKind::M365 => "Microsoft 365",
+            ProviderKind::ICloud => "Apple iCloud",
+            ProviderKind::MacOs => "Local macOS Contacts",
+            ProviderKind::Local => "Local Hub",
+        }
+    }
+
+    /// Switch the selected provider and update `name` automatically unless the user customized it.
+    pub fn set_provider(&mut self, provider: ProviderKind) {
+        let cur = self.name.trim();
+        let is_default_or_empty = cur.is_empty()
+            || matches!(
+                cur,
+                "Google Contacts"
+                    | "Microsoft 365"
+                    | "Apple iCloud"
+                    | "Local macOS Contacts"
+                    | "Local Hub"
+            );
+        self.provider = provider;
+        if is_default_or_empty {
+            self.name = Self::default_name_for(provider).to_owned();
+        }
+    }
+
     /// Wipe secret fields from memory after submitting or closing the modal.
     pub fn clear_secrets(&mut self) {
         self.app_password.clear();
@@ -543,7 +667,7 @@ impl Default for AccountDraft {
     fn default() -> Self {
         Self {
             id: String::new(),
-            name: String::new(),
+            name: Self::default_name_for(ProviderKind::Google).to_owned(),
             provider: ProviderKind::Google,
             sync_direction: SyncDirection::TwoWay,
             account_profile: AccountProfile::All,
@@ -582,6 +706,7 @@ pub struct UiState {
     pub help_tab: HelpTab,
     pub diagnostics_copied: bool,
     pub force_sync_checked: bool,
+    pub confirm_override_checked: bool,
     pub smart_fill_input: String,
     pub smart_fill_result: Option<SignatureReport>,
     pub bulk_draft: BulkEditDraft,
@@ -589,9 +714,11 @@ pub struct UiState {
     pub smart_filter_draft: SmartFilterDraft,
     pub account_draft: AccountDraft,
     pub palette_query: String,
+    pub palette_selected_idx: usize,
     pub primary_merge_selection: BTreeMap<Uuid, Uuid>,
     pub focus_search: bool,
     pub focus_palette: bool,
+    pub scroll_to_focused: bool,
     pub sync_running: bool,
     pub oauth_in_progress: Option<String>,
     pub live_status: String,
@@ -635,6 +762,7 @@ impl Default for UiState {
             help_tab: HelpTab::HowSyncWorks,
             diagnostics_copied: false,
             force_sync_checked: false,
+            confirm_override_checked: false,
             smart_fill_input: String::new(),
             smart_fill_result: None,
             bulk_draft: BulkEditDraft::default(),
@@ -642,9 +770,11 @@ impl Default for UiState {
             smart_filter_draft: SmartFilterDraft::default(),
             account_draft: AccountDraft::default(),
             palette_query: String::new(),
+            palette_selected_idx: 0,
             primary_merge_selection: BTreeMap::new(),
             focus_search: false,
             focus_palette: false,
+            scroll_to_focused: false,
             sync_running: false,
             oauth_in_progress: None,
             live_status: "Ready".to_owned(),

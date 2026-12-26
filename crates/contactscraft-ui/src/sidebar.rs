@@ -7,18 +7,15 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Margin, Panel, RichText, ScrollArea, Sense, Stroke, Ui,
     Vec2,
 };
-use uuid::Uuid;
 
 use crate::i18n::Catalog;
-use crate::state::{ActiveModal, NavSection, UiState};
+use crate::state::{ActiveModal, ConfirmAction, NavSection, UiState};
 use crate::theme::{ThemePalette, pill_badge, provider_badge_style, semibold_font};
 
 /// Actions triggered by sidebar navigation clicks.
 pub enum SidebarAction {
     Navigate(NavSection),
     OpenModal(ActiveModal),
-    DeleteGroup(Uuid),
-    DeleteSmartFilter(String),
 }
 
 /// Count unique source keys on a contact (`links` union `source_accounts`).
@@ -199,6 +196,14 @@ fn nav_row(
             pill_fg,
         );
     }
+
+    let a11y_label = match spec.count {
+        Some(n) => format!("{} ({n})", spec.label),
+        None => spec.label.to_owned(),
+    };
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, true, selected, &a11y_label)
+    });
 
     if resp.clicked() {
         *action = Some(SidebarAction::Navigate(spec.target));
@@ -492,7 +497,12 @@ fn render_filters_section(
                     .on_hover_text(format!("Delete filter {}", filter.name))
                     .clicked()
                 {
-                    *action = Some(SidebarAction::DeleteSmartFilter(filter.id.clone()));
+                    *action = Some(SidebarAction::OpenModal(ActiveModal::Confirm(
+                        ConfirmAction::DeleteSmartFilter {
+                            id: filter.id.clone(),
+                            name: filter.name.clone(),
+                        },
+                    )));
                 }
             });
         });
@@ -537,7 +547,12 @@ fn render_groups_section(
                     .on_hover_text(format!("Delete group {}", group.name))
                     .clicked()
                 {
-                    *action = Some(SidebarAction::DeleteGroup(group.id));
+                    *action = Some(SidebarAction::OpenModal(ActiveModal::Confirm(
+                        ConfirmAction::DeleteGroup {
+                            id: group.id,
+                            name: group.name.clone(),
+                        },
+                    )));
                 }
             });
         });

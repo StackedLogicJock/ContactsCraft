@@ -171,16 +171,50 @@ impl ContactsCraftApp {
         }
         if matches!(nav, NavSection::Duplicates) {
             self.state.merge_tab = MergeTab::Duplicates;
-            self.state.active_modal = ActiveModal::MergeAndFix;
+            self.open_modal(ActiveModal::MergeAndFix);
+            if matches!(
+                self.state.nav,
+                NavSection::Dashboard
+                    | NavSection::SyncSources
+                    | NavSection::Backups
+                    | NavSection::Trash
+                    | NavSection::Activity
+            ) {
+                self.state.nav = NavSection::AllContacts;
+            }
+            return;
         }
         self.state.nav = nav;
     }
 
     /// Open a modal dialog.
     pub fn open_modal(&mut self, modal: ActiveModal) {
-        if modal == ActiveModal::CommandPalette {
-            self.state.palette_query.clear();
-            self.state.focus_palette = true;
+        match &modal {
+            ActiveModal::CommandPalette => {
+                self.state.palette_query.clear();
+                self.state.palette_selected_idx = 0;
+                self.state.focus_palette = true;
+            }
+            ActiveModal::Confirm(_) => {
+                self.state.confirm_override_checked = false;
+            }
+            ActiveModal::BulkEdit => {
+                self.state.bulk_draft = crate::state::BulkEditDraft::default();
+            }
+            ActiveModal::AddAccount => {
+                self.state.account_draft = crate::state::AccountDraft::default();
+            }
+            ActiveModal::EditCredentials(acc_id) => {
+                self.state.account_draft.clear_secrets();
+                self.state.account_draft.apple_id.clear();
+                self.state.account_draft.oauth_client_id.clear();
+                self.state.account_draft.oauth_tenant_id = "common".to_owned();
+                if let Some(acc) = self.state.accounts.iter().find(|a| a.id == *acc_id) {
+                    self.state.account_draft.provider = acc.provider;
+                    self.state.account_draft.name = acc.name.clone();
+                }
+            }
+            _ => {}
         }
         self.state.active_modal = modal;
     }
@@ -296,6 +330,7 @@ impl ContactsCraftApp {
             None => rows.len() - 1,
         };
         self.state.focused_contact_id = Some(rows[next_idx].id);
+        self.state.scroll_to_focused = true;
     }
 
     fn handle_shortcuts(&mut self, ctx: &Context) {
@@ -438,23 +473,6 @@ impl ContactsCraftApp {
             match sidebar_action {
                 SidebarAction::Navigate(nav) => self.set_nav(nav),
                 SidebarAction::OpenModal(modal) => self.open_modal(modal),
-                SidebarAction::DeleteGroup(gid) => {
-                    if self.state.nav == NavSection::Group(gid) {
-                        self.state.nav = NavSection::AllContacts;
-                    }
-                    if let Err(err) = self.dispatch(Command::DeleteGroup { id: gid }) {
-                        self.state.live_status = err.to_string();
-                    }
-                }
-                SidebarAction::DeleteSmartFilter(fid) => {
-                    if self.state.nav == NavSection::SmartFilter(fid.clone()) {
-                        self.state.nav = NavSection::AllContacts;
-                        self.state.filter_match_ids = None;
-                    }
-                    if let Err(err) = self.dispatch(Command::DeleteSmartFilter { id: fid }) {
-                        self.state.live_status = err.to_string();
-                    }
-                }
             }
         }
 
@@ -508,6 +526,10 @@ impl ContactsCraftApp {
                         self.state.live_status = "Removed contact photo".to_owned();
                     }
                 }
+                InspectorAction::CopyText { label, value } => {
+                    ctx.copy_text(value);
+                    self.state.live_status = format!("Copied {label} to clipboard");
+                }
                 InspectorAction::OpenSmartFill => self.open_modal(ActiveModal::SmartFill),
                 InspectorAction::Close => self.state.inspector = None,
             }
@@ -545,10 +567,16 @@ impl ContactsCraftApp {
                 }
                 NavSection::Backups => {
                     let out = render_backups(ui, &self.state, &self.catalog, &palette);
+                    if let Some(m) = out.open_modal {
+                        self.open_modal(m);
+                    }
                     self.run_command_list(out.commands);
                 }
                 NavSection::Trash => {
                     let out = render_trash(ui, &self.state, &self.catalog, &palette);
+                    if let Some(m) = out.open_modal {
+                        self.open_modal(m);
+                    }
                     self.run_command_list(out.commands);
                 }
                 NavSection::Activity => {
@@ -561,7 +589,9 @@ impl ContactsCraftApp {
                         palette: &palette,
                     };
                     let out = render_contacts_view(ui, &mut self.state, &mut table_ctx);
-                    if let Some(draft) = out.open_inspector {
+                    if out.close_inspector {
+                        self.state.inspector = None;
+                    } else if let Some(draft) = out.open_inspector {
                         self.state.inspector = Some(draft);
                     }
                     if let Some(modal) = out.open_modal {

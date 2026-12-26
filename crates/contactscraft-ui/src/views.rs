@@ -8,7 +8,7 @@ use egui::{ComboBox, Margin, RichText, ScrollArea, Ui};
 use uuid::Uuid;
 
 use crate::i18n::Catalog;
-use crate::state::{ActiveModal, HostAction, UiState};
+use crate::state::{ActiveModal, ConfirmAction, HostAction, UiState};
 use crate::theme::{
     ThemePalette, card_frame, danger_button, pill_badge, primary_button, provider_badge_style,
     semibold_font,
@@ -124,14 +124,33 @@ pub fn render_sync_sources(
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if danger_button(ui, "Remove", palette).clicked() {
-                                    out.commands
-                                        .push(Command::RemoveAccount { id: acc.id.clone() });
+                                    out.open_modal =
+                                        Some(ActiveModal::Confirm(ConfirmAction::RemoveAccount {
+                                            id: acc.id.clone(),
+                                            name: acc.name.clone(),
+                                        }));
                                 }
                                 if ui.button(catalog.tr("Sync Now")).clicked() {
                                     out.host_actions.push(HostAction::TriggerSync {
                                         provider: Some(acc.id.clone()),
                                         force: false,
                                     });
+                                }
+                                if acc.provider != ProviderKind::MacOs {
+                                    let cred_label = if is_connected {
+                                        "Credentials"
+                                    } else {
+                                        "Sign in"
+                                    };
+                                    let clicked = if is_connected {
+                                        ui.button(cred_label).clicked()
+                                    } else {
+                                        primary_button(ui, cred_label, palette).clicked()
+                                    };
+                                    if clicked {
+                                        out.open_modal =
+                                            Some(ActiveModal::EditCredentials(acc.id.clone()));
+                                    }
                                 }
                                 if ui.checkbox(&mut updated.enabled, "Enabled").changed() {
                                     changed = true;
@@ -275,18 +294,22 @@ pub fn render_backups(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui.button(catalog.tr("Push to Cloud")).clicked() {
-                                        out.commands.push(Command::RestoreBackup {
-                                            provider: b.provider,
-                                            filename: b.filename.clone(),
-                                            push_to_cloud: true,
-                                        });
+                                        out.open_modal = Some(ActiveModal::Confirm(
+                                            ConfirmAction::RestoreBackup {
+                                                provider: b.provider,
+                                                filename: b.filename.clone(),
+                                                push_to_cloud: true,
+                                            },
+                                        ));
                                     }
                                     if ui.button(catalog.tr("Local Only")).clicked() {
-                                        out.commands.push(Command::RestoreBackup {
-                                            provider: b.provider,
-                                            filename: b.filename.clone(),
-                                            push_to_cloud: false,
-                                        });
+                                        out.open_modal = Some(ActiveModal::Confirm(
+                                            ConfirmAction::RestoreBackup {
+                                                provider: b.provider,
+                                                filename: b.filename.clone(),
+                                                push_to_cloud: false,
+                                            },
+                                        ));
                                     }
                                 },
                             );
@@ -328,7 +351,9 @@ pub fn render_trash(
                     if !state.trash.is_empty()
                         && danger_button(ui, catalog.tr("Empty Trash"), palette).clicked()
                     {
-                        out.commands.push(Command::PurgeTrash { contact_id: None });
+                        out.open_modal = Some(ActiveModal::Confirm(ConfirmAction::EmptyTrash {
+                            count: state.trash.len(),
+                        }));
                     }
                 });
             });
@@ -356,9 +381,12 @@ pub fn render_trash(
                                     if danger_button(ui, catalog.tr("Delete Permanently"), palette)
                                         .clicked()
                                     {
-                                        out.commands.push(Command::PurgeTrash {
-                                            contact_id: Some(id),
-                                        });
+                                        out.open_modal = Some(ActiveModal::Confirm(
+                                            ConfirmAction::PurgeContact {
+                                                id,
+                                                name: item.display_name.clone(),
+                                            },
+                                        ));
                                     }
                                     if ui.button(catalog.tr("Restore")).clicked() {
                                         out.commands.push(Command::RestoreTrash { contact_id: id });
@@ -372,6 +400,13 @@ pub fn render_trash(
             });
         });
     out
+}
+
+fn format_opt_value(val: Option<&str>) -> &str {
+    match val.map(str::trim) {
+        Some(s) if !s.is_empty() => s,
+        _ => "(empty)",
+    }
 }
 
 /// Render redacted Activity Log view.
@@ -429,11 +464,11 @@ pub fn render_activity(
                         for change in &evt.field_changes {
                             ui.label(
                                 RichText::new(format!(
-                                    "  {} · {}: {:?} → {:?}",
+                                    "  {} · {}: {} → {}",
                                     change.contact_name,
                                     change.field,
-                                    change.old_value,
-                                    change.new_value
+                                    format_opt_value(change.old_value.as_deref()),
+                                    format_opt_value(change.new_value.as_deref()),
                                 ))
                                 .small()
                                 .color(palette.text_muted),

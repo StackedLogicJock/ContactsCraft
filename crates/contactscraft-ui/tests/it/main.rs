@@ -4,9 +4,10 @@ use contactscraft_core::{
 };
 use contactscraft_engine::{Command, CommandOutput, Engine};
 use contactscraft_ui::{
-    ActiveModal, AvatarCache, Catalog, ColumnFilterMode, ColumnId, ContactDraft, ContactsCraftApp,
-    DEFAULT_VISIBLE_COLUMNS, HelpTab, NameFormat, NavSection, RowDensity, ThemeMode,
-    compute_rendered_column_widths, contact_initials, filtered_contacts, resolve_palette,
+    AccountDraft, ActiveModal, AvatarCache, Catalog, ColumnFilterMode, ColumnId, ConfirmAction,
+    ContactDraft, ContactsCraftApp, DEFAULT_VISIBLE_COLUMNS, HelpTab, NameFormat, NavSection,
+    RowDensity, SortColumn, ThemeMode, compute_rendered_column_widths, contact_initials,
+    filtered_contacts, resolve_palette,
 };
 use craft_theme::Mode;
 use egui::{Context, RawInput, Rect, pos2, vec2};
@@ -360,4 +361,114 @@ fn compute_rendered_column_widths_flexes_pins_and_clamps() {
     let (narrow, narrow_total) = compute_rendered_column_widths(cols, &empty, 400.0);
     assert!(narrow_total > 400.0);
     assert_eq!(narrow[&ColumnId::Name], ColumnId::Name.min_width());
+}
+
+#[test]
+fn search_matches_phone_digits_city_notes_and_groups_and_pins_float_first()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app = seeded_app()?;
+    let group_id = app.ui_state().groups[0].id;
+    let mut extra = CanonicalContact {
+        id: Uuid::new_v4(),
+        first_name: "Alan".to_owned(),
+        last_name: "Turing".to_owned(),
+        phones: vec![PhoneEntry {
+            label: "Mobile".to_owned(),
+            number: "(212) 555-0142".to_owned(),
+            country_code: None,
+        }],
+        addresses: vec![contactscraft_core::AddressEntry {
+            label: "Work".to_owned(),
+            street: None,
+            city: Some("Bletchley".to_owned()),
+            state: None,
+            zip: None,
+            country: Some("UK".to_owned()),
+            formatted: Some("Bletchley, UK".to_owned()),
+        }],
+        notes: Some("Enigma cryptanalysis".to_owned()),
+        groups: vec![group_id],
+        pinned: false,
+        ..CanonicalContact::default()
+    };
+    extra.emails.push(EmailEntry {
+        label: "Work".to_owned(),
+        email: "alan@example.org".to_owned(),
+    });
+    app.dispatch(Command::CreateContact {
+        contact: Box::new(extra),
+    })?;
+
+    // Pinned contact ("Ada Lovelace") floats ahead of unpinned "Alan Turing" even when sorting by Name asc.
+    let all = filtered_contacts(app.ui_state());
+    assert!(all[0].pinned);
+
+    // Digits-only phone search matches formatted phone number.
+    app.ui_state_mut().search_query = "2125550142".to_owned();
+    assert_eq!(filtered_contacts(app.ui_state()).len(), 1);
+    assert_eq!(filtered_contacts(app.ui_state())[0].first_name, "Alan");
+
+    // City search matches address city.
+    app.ui_state_mut().search_query = "bletchley".to_owned();
+    assert_eq!(filtered_contacts(app.ui_state()).len(), 1);
+
+    // Notes search matches contact notes.
+    app.ui_state_mut().search_query = "enigma".to_owned();
+    assert_eq!(filtered_contacts(app.ui_state()).len(), 1);
+
+    // Group name search matches member contacts.
+    app.ui_state_mut().search_query = "core".to_owned();
+    assert_eq!(filtered_contacts(app.ui_state()).len(), 1);
+
+    // Sort by City works cleanly.
+    app.ui_state_mut().search_query.clear();
+    app.ui_state_mut().sort_column = SortColumn::City;
+    assert!(!filtered_contacts(app.ui_state()).is_empty());
+    Ok(())
+}
+
+#[test]
+fn account_draft_auto_fills_and_confirm_and_credentials_modals_render()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut draft = AccountDraft::default();
+    assert_eq!(draft.name, "Google Contacts");
+    draft.set_provider(ProviderKind::MacOs);
+    assert_eq!(draft.name, "Local macOS Contacts");
+    draft.name = "My Work Account".to_owned();
+    draft.set_provider(ProviderKind::ICloud);
+    assert_eq!(draft.name, "My Work Account");
+
+    let empty = ContactDraft::new_empty();
+    assert!(!empty.has_minimum_identity());
+    assert!(!empty.is_dirty(None));
+    let mut named = empty.clone();
+    named.first_name = "Ada".to_owned();
+    assert!(named.has_minimum_identity());
+    assert!(named.is_dirty(None));
+
+    let ctx = Context::default();
+    let mut app = seeded_app()?;
+    let many_ids: Vec<Uuid> = (0..30).map(|_| Uuid::new_v4()).collect();
+    for modal in [
+        ActiveModal::Confirm(ConfirmAction::EmptyTrash { count: 2 }),
+        ActiveModal::Confirm(ConfirmAction::BulkDelete { ids: many_ids }),
+        ActiveModal::Confirm(ConfirmAction::RemoveAccount {
+            id: "google-main".to_owned(),
+            name: "Main Google".to_owned(),
+        }),
+        ActiveModal::EditCredentials("google-main".to_owned()),
+    ] {
+        app.open_modal(modal);
+        render_once(&ctx, &mut app);
+    }
+
+    // Empty workspace onboarding + narrow 960px viewport render cleanly.
+    let mut empty_app = ContactsCraftApp::new(Engine::new());
+    let narrow = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 620.0))),
+        ..RawInput::default()
+    };
+    let mut out = ctx.run_ui(narrow, |ui| empty_app.render(ui));
+    out.textures_delta.clear();
+    Ok(())
 }

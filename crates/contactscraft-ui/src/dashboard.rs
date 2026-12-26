@@ -69,7 +69,15 @@ fn kpi_card(
             });
         })
         .response;
-    resp.interact(Sense::click()).clicked()
+    let click_resp = resp.interact(Sense::click());
+    click_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            true,
+            format!("{title}: {value} — {subtitle}"),
+        )
+    });
+    click_resp.clicked()
 }
 
 fn render_header_actions(
@@ -247,7 +255,11 @@ fn hygiene_row(
                 });
             })
             .response;
-        if resp.interact(Sense::click()).clicked() {
+        let click_resp = resp.interact(Sense::click());
+        click_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{label} ({count})"))
+        });
+        if click_resp.clicked() {
             clicked = true;
         }
     });

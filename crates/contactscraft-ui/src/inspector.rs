@@ -19,6 +19,7 @@ pub enum InspectorAction {
     Delete(Command),
     PickPhoto(Uuid),
     RemovePhoto(Uuid),
+    CopyText { label: String, value: String },
     OpenSmartFill,
     Close,
 }
@@ -87,7 +88,9 @@ pub fn render_inspector(
                         catalog.tr("Emails"),
                         &mut draft.emails,
                         "Work",
+                        "name@example.com",
                         palette,
+                        &mut action,
                     );
                     ui.add_space(6.0);
                     render_list_fields(
@@ -95,7 +98,9 @@ pub fn render_inspector(
                         catalog.tr("Phones"),
                         &mut draft.phones,
                         "Mobile",
+                        "+1 555-0100",
                         palette,
+                        &mut action,
                     );
                 });
                 ui.add_space(8.0);
@@ -156,20 +161,25 @@ pub fn render_inspector(
             });
 
             ui.add_space(8.0);
+            let can_save = !draft.is_new || draft.has_minimum_identity();
             ui.horizontal(|ui| {
-                if primary_button(ui, catalog.tr("Save"), palette).clicked() {
-                    let contact = draft.to_contact(base_contact);
-                    let cmd = if draft.is_new {
-                        Command::CreateContact {
-                            contact: Box::new(contact),
-                        }
-                    } else {
-                        Command::UpdateContact {
-                            contact: Box::new(contact),
-                        }
-                    };
-                    action = Some(InspectorAction::Save(cmd));
-                }
+                ui.add_enabled_ui(can_save, |ui| {
+                    let save_resp = primary_button(ui, catalog.tr("Save"), palette)
+                        .on_disabled_hover_text("Enter a name, company, email, or phone to save");
+                    if save_resp.clicked() {
+                        let contact = draft.to_contact(base_contact);
+                        let cmd = if draft.is_new {
+                            Command::CreateContact {
+                                contact: Box::new(contact),
+                            }
+                        } else {
+                            Command::UpdateContact {
+                                contact: Box::new(contact),
+                            }
+                        };
+                        action = Some(InspectorAction::Save(cmd));
+                    }
+                });
                 if ui.button(catalog.tr("Smart Fill")).clicked() {
                     action = Some(InspectorAction::OpenSmartFill);
                 }
@@ -206,11 +216,22 @@ fn render_drawer_header(
             "Contact Details".to_owned()
         };
         ui.vertical(|ui| {
-            ui.label(
-                RichText::new(title)
-                    .font(semibold_font(16.0))
-                    .color(palette.text),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(title)
+                        .font(semibold_font(16.0))
+                        .color(palette.text),
+                );
+                if draft.is_dirty(base_contact) {
+                    pill_badge(
+                        ui,
+                        "Unsaved",
+                        palette.warn,
+                        palette.warn_soft,
+                        palette.border,
+                    );
+                }
+            });
             let sub = [draft.title.trim(), draft.company.trim()]
                 .into_iter()
                 .filter(|s| !s.is_empty())
@@ -320,7 +341,11 @@ fn render_identity_fields(
         cols[0].label(RichText::new("Nickname").small().color(palette.text_muted));
         cols[0].add(TextEdit::singleline(&mut draft.nick_name).desired_width(f32::INFINITY));
         cols[1].label(RichText::new("Birthday").small().color(palette.text_muted));
-        cols[1].add(TextEdit::singleline(&mut draft.birthday).desired_width(f32::INFINITY));
+        cols[1].add(
+            TextEdit::singleline(&mut draft.birthday)
+                .hint_text("YYYY-MM-DD")
+                .desired_width(f32::INFINITY),
+        );
     });
     ui.add_space(6.0);
     ui.horizontal(|ui| {
@@ -353,7 +378,9 @@ fn render_list_fields(
     heading: &str,
     items: &mut Vec<(String, String)>,
     default_label: &str,
+    placeholder: &str,
     palette: &ThemePalette,
+    action: &mut Option<InspectorAction>,
 ) {
     ui.horizontal(|ui| {
         ui.label(
@@ -374,8 +401,24 @@ fn render_list_fields(
     let mut remove_idx = None;
     for (idx, (label, val)) in items.iter_mut().enumerate() {
         ui.horizontal(|ui| {
-            ui.add(TextEdit::singleline(label).desired_width(64.0));
-            ui.add(TextEdit::singleline(val).desired_width(185.0));
+            ui.add(TextEdit::singleline(label).desired_width(58.0));
+            let val_w = if val.trim().is_empty() { 185.0 } else { 148.0 };
+            ui.add(
+                TextEdit::singleline(val)
+                    .hint_text(placeholder)
+                    .desired_width(val_w),
+            );
+            if !val.trim().is_empty()
+                && ui
+                    .small_button("Copy")
+                    .on_hover_text(format!("Copy {heading}"))
+                    .clicked()
+            {
+                *action = Some(InspectorAction::CopyText {
+                    label: heading.to_owned(),
+                    value: val.trim().to_owned(),
+                });
+            }
             if ui
                 .small_button("×")
                 .on_hover_text(format!("Remove {heading} row"))
