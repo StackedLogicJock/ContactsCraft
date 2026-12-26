@@ -643,3 +643,77 @@ fn app_prefs_store_round_trips_via_craft_settings() -> Result<(), Box<dyn std::e
     fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+#[test]
+fn rejects_duplicate_account_connections() -> Result<(), Box<dyn std::error::Error>> {
+    let mut engine = Engine::new();
+    let make_acc = |id: &str, name: &str, provider: ProviderKind| AccountConfig {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        provider,
+        enabled: true,
+        sync_direction: contactscraft_core::SyncDirection::TwoWay,
+        auto_sync_minutes: 15,
+        account_profile: contactscraft_core::AccountProfile::All,
+        scoped_groups: Vec::new(),
+        last_error: None,
+    };
+
+    // Only one Local macOS Contacts source is allowed.
+    engine.dispatch(Command::AddAccount {
+        account: make_acc("macos-1", "Local macOS Contacts", ProviderKind::MacOs),
+    })?;
+    assert!(matches!(
+        engine.dispatch(Command::AddAccount {
+            account: make_acc("macos-2", "Second Mac", ProviderKind::MacOs),
+        }),
+        Err(EngineError::Validation(_))
+    ));
+
+    // Same provider + same name (case/whitespace-insensitive) is rejected.
+    engine.dispatch(Command::AddAccount {
+        account: make_acc("icloud-1", "Personal iCloud", ProviderKind::ICloud),
+    })?;
+    assert!(matches!(
+        engine.dispatch(Command::AddAccount {
+            account: make_acc("icloud-2", "  personal icloud  ", ProviderKind::ICloud),
+        }),
+        Err(EngineError::Validation(_))
+    ));
+
+    // Distinct name on same provider is allowed, unless credentials reuse the same Apple ID.
+    engine.dispatch(Command::AddAccount {
+        account: make_acc("icloud-2", "Work iCloud", ProviderKind::ICloud),
+    })?;
+    engine.dispatch(Command::SaveAccountCredentials {
+        account_id: "icloud-1".to_owned(),
+        credentials: contactscraft_engine::ProviderCredentials::AppPassword {
+            apple_id: "alex@example.com".to_owned(),
+            app_password: "aaaa-bbbb-cccc-dddd".to_owned(),
+        },
+    })?;
+    assert!(matches!(
+        engine.dispatch(Command::SaveAccountCredentials {
+            account_id: "icloud-2".to_owned(),
+            credentials: contactscraft_engine::ProviderCredentials::AppPassword {
+                apple_id: "ALEX@example.com".to_owned(),
+                app_password: "eeee-ffff-gggg-hhhh".to_owned(),
+            },
+        }),
+        Err(EngineError::Validation(_))
+    ));
+
+    // Renaming an account to collide with another same-provider account is rejected.
+    assert!(matches!(
+        engine.dispatch(Command::UpdateAccount {
+            account: make_acc("icloud-2", "Personal iCloud", ProviderKind::ICloud),
+        }),
+        Err(EngineError::Validation(_))
+    ));
+
+    // Same name on a different provider is allowed.
+    engine.dispatch(Command::AddAccount {
+        account: make_acc("google-1", "Personal iCloud", ProviderKind::Google),
+    })?;
+    Ok(())
+}

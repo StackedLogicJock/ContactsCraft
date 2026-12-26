@@ -1275,6 +1275,32 @@ impl Engine {
                 account.id
             )));
         }
+        if matches!(account.provider, ProviderKind::MacOs | ProviderKind::Local)
+            && self
+                .workspace
+                .hub
+                .accounts
+                .iter()
+                .any(|a| a.provider == account.provider)
+        {
+            return Err(EngineError::Validation(format!(
+                "{} is already connected. Edit or remove the existing source instead.",
+                provider_display_label(account.provider)
+            )));
+        }
+        let normalized_name = account.name.trim().to_ascii_lowercase();
+        if !normalized_name.is_empty()
+            && self.workspace.hub.accounts.iter().any(|a| {
+                a.provider == account.provider
+                    && a.name.trim().to_ascii_lowercase() == normalized_name
+            })
+        {
+            return Err(EngineError::Validation(format!(
+                "A {} source named \"{}\" already exists.",
+                provider_display_label(account.provider),
+                account.name.trim()
+            )));
+        }
         if matches!(
             account.provider,
             ProviderKind::Google | ProviderKind::ICloud | ProviderKind::M365
@@ -1309,6 +1335,20 @@ impl Engine {
             .iter()
             .position(|a| a.id == account.id)
             .ok_or_else(|| EngineError::NotFound(format!("account {}", account.id)))?;
+        let normalized_name = account.name.trim().to_ascii_lowercase();
+        if !normalized_name.is_empty()
+            && self.workspace.hub.accounts.iter().any(|a| {
+                a.id != account.id
+                    && a.provider == account.provider
+                    && a.name.trim().to_ascii_lowercase() == normalized_name
+            })
+        {
+            return Err(EngineError::Validation(format!(
+                "A {} source named \"{}\" already exists.",
+                provider_display_label(account.provider),
+                account.name.trim()
+            )));
+        }
         self.workspace.hub.accounts[idx] = account.clone();
         self.persist()?;
         Ok(CommandOutput::Account(account))
@@ -1331,16 +1371,34 @@ impl Engine {
         account_id: String,
         credentials: ProviderCredentials,
     ) -> Result<CommandOutput, EngineError> {
-        let Some(provider) = self
+        let Some(provider_kind) = self
             .workspace
             .hub
             .accounts
             .iter()
             .find(|a| a.id == account_id)
-            .map(|a| a.provider.as_key().to_owned())
+            .map(|a| a.provider)
         else {
             return Err(EngineError::NotFound(format!("account {account_id}")));
         };
+        if let Some(identity) = credential_identity(&credentials) {
+            let existing = self.credentials.load_all()?;
+            let duplicate = self.workspace.hub.accounts.iter().any(|other| {
+                other.id != account_id
+                    && other.provider == provider_kind
+                    && existing
+                        .get(&other.id)
+                        .and_then(credential_identity)
+                        .is_some_and(|other_id| other_id == identity)
+            });
+            if duplicate {
+                return Err(EngineError::Validation(format!(
+                    "A {} connection for {identity} already exists.",
+                    provider_display_label(provider_kind)
+                )));
+            }
+        }
+        let provider = provider_kind.as_key().to_owned();
         self.credentials.set(&account_id, credentials)?;
         self.record_activity(
             "auth",
@@ -1585,4 +1643,30 @@ struct BulkUpdateArgs {
     add_group_ids: Vec<Uuid>,
     remove_group_ids: Vec<Uuid>,
     clear_notes: bool,
+}
+
+fn provider_display_label(provider: ProviderKind) -> &'static str {
+    match provider {
+        ProviderKind::Google => "Google Contacts",
+        ProviderKind::ICloud => "Apple iCloud",
+        ProviderKind::M365 => "Microsoft 365",
+        ProviderKind::MacOs => "Local macOS Contacts",
+        ProviderKind::Local => "Local",
+    }
+}
+
+fn credential_identity(creds: &ProviderCredentials) -> Option<String> {
+    match creds {
+        ProviderCredentials::AppPassword { apple_id, .. } => {
+            let trimmed = apple_id.trim().to_ascii_lowercase();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        ProviderCredentials::OAuth2 {
+            email: Some(email), ..
+        } => {
+            let trimmed = email.trim().to_ascii_lowercase();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        ProviderCredentials::OAuth2 { email: None, .. } | ProviderCredentials::LocalOs => None,
+    }
 }

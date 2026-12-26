@@ -1013,6 +1013,10 @@ fn render_provider_cards(
             .color(palette.text_muted),
     );
     ui.add_space(4.0);
+    let macos_connected = state
+        .accounts
+        .iter()
+        .any(|a| a.provider == ProviderKind::MacOs);
     let choices = [
         (
             0usize,
@@ -1040,7 +1044,11 @@ fn render_provider_cards(
             ProviderKind::MacOs,
             catalog.tr("Local macOS Contacts"),
             "Native Mac address book fallback",
-            "1-Click",
+            if macos_connected {
+                "Connected"
+            } else {
+                "1-Click"
+            },
         ),
     ];
     ui.columns(2, |cols| {
@@ -1215,7 +1223,8 @@ fn render_add_account_footer(
     palette: &ThemePalette,
     out: &mut ModalOutput,
 ) {
-    let has_name = !state.account_draft.name.trim().is_empty();
+    let trimmed_name = state.account_draft.name.trim();
+    let has_name = !trimmed_name.is_empty();
     let is_oauth = matches!(
         state.account_draft.provider,
         ProviderKind::Google | ProviderKind::M365
@@ -1223,20 +1232,79 @@ fn render_add_account_footer(
     let is_icloud = state.account_draft.provider == ProviderKind::ICloud;
     let has_icloud_creds = !state.account_draft.apple_id.trim().is_empty()
         && !state.account_draft.app_password.trim().is_empty();
+    let duplicate_singleton = matches!(
+        state.account_draft.provider,
+        ProviderKind::MacOs | ProviderKind::Local
+    ) && state
+        .accounts
+        .iter()
+        .any(|a| a.provider == state.account_draft.provider);
+    let normalized_name = trimmed_name.to_ascii_lowercase();
+    let duplicate_name = has_name
+        && state.accounts.iter().any(|a| {
+            a.provider == state.account_draft.provider
+                && a.name.trim().to_ascii_lowercase() == normalized_name
+        });
+    let provider_at_cap = matches!(
+        state.account_draft.provider,
+        ProviderKind::Google | ProviderKind::ICloud | ProviderKind::M365
+    ) && state
+        .accounts
+        .iter()
+        .filter(|a| a.provider == state.account_draft.provider)
+        .count()
+        >= contactscraft_engine::MAX_ACCOUNTS_PER_PROVIDER;
+    let blocked = duplicate_singleton || duplicate_name || provider_at_cap;
     let can_browser_oauth =
-        has_name && is_oauth && !state.account_draft.oauth_client_id.trim().is_empty();
+        !blocked && has_name && is_oauth && !state.account_draft.oauth_client_id.trim().is_empty();
 
-    let hint = if !has_name {
-        Some("Enter an Account Name to continue.")
+    let (hint, is_warn) = if duplicate_singleton {
+        (
+            Some(
+                "Local macOS Contacts is already connected. Edit or remove the existing source instead."
+                    .to_owned(),
+            ),
+            true,
+        )
+    } else if duplicate_name {
+        (
+            Some(format!(
+                "A source named \"{trimmed_name}\" already exists for this provider. Choose a unique name."
+            )),
+            true,
+        )
+    } else if provider_at_cap {
+        (
+            Some(format!(
+                "Maximum of {} accounts reached for this provider.",
+                contactscraft_engine::MAX_ACCOUNTS_PER_PROVIDER
+            )),
+            true,
+        )
+    } else if !has_name {
+        (Some("Enter an Account Name to continue.".to_owned()), false)
     } else if is_oauth && state.account_draft.oauth_client_id.trim().is_empty() {
-        Some("Enter an OAuth Client ID to sign in with your browser, or click Add Manually.")
+        (
+            Some(
+                "Enter an OAuth Client ID to sign in with your browser, or click Add Manually."
+                    .to_owned(),
+            ),
+            false,
+        )
     } else if is_icloud && !has_icloud_creds {
-        Some("Enter both your Apple ID and 16-character App-Specific Password.")
+        (
+            Some("Enter both your Apple ID and 16-character App-Specific Password.".to_owned()),
+            false,
+        )
     } else {
-        None
+        (None, false)
     };
     if let Some(msg) = hint {
-        ui.label(RichText::new(msg).small().color(palette.text_muted));
+        ui.label(RichText::new(msg).small().color(if is_warn {
+            palette.warn
+        } else {
+            palette.text_muted
+        }));
         ui.add_space(4.0);
     }
 
@@ -1277,7 +1345,7 @@ fn render_add_account_footer(
         } else {
             "Add Source"
         };
-        let can_add_direct = has_name && (!is_icloud || has_icloud_creds);
+        let can_add_direct = !blocked && has_name && (!is_icloud || has_icloud_creds);
         ui.add_enabled_ui(can_add_direct, |ui| {
             let clicked = if is_oauth {
                 ui.button(add_label).clicked()
