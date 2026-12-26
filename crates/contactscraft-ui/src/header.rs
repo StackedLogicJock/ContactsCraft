@@ -167,7 +167,7 @@ fn render_right_actions(
         out.open_modal = Some(ActiveModal::Help);
     }
 
-    render_display_menu(ui, state, catalog, palette);
+    render_display_menu(ui, state, catalog, palette, &mut out.host_actions);
 
     if primary_button(ui, catalog.tr("+ New"), palette)
         .on_hover_text("New Contact (N)")
@@ -534,6 +534,7 @@ fn render_display_menu(
     state: &mut UiState,
     catalog: &Catalog,
     palette: &ThemePalette,
+    host_actions: &mut Vec<HostAction>,
 ) {
     let (btn_rect, btn_resp) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
     let menu_open = egui::Popup::is_id_open(ui.ctx(), btn_resp.id);
@@ -633,6 +634,43 @@ fn render_display_menu(
                     SortDir::Asc => SortDir::Desc,
                     SortDir::Desc => SortDir::Asc,
                 };
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label(
+            RichText::new("RUNTIME & FOLDERS")
+                .font(semibold_font(10.0))
+                .color(palette.text_muted),
+        );
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Tray").small().color(palette.text_muted));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(if state.runtime_info.tray_active {
+                        "Active"
+                    } else {
+                        "Off"
+                    })
+                    .small()
+                    .color(if state.runtime_info.tray_active {
+                        palette.good
+                    } else {
+                        palette.text_muted
+                    }),
+                );
+            });
+        });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            if ui.button("Open data folder").clicked() {
+                host_actions.push(HostAction::OpenDataFolder);
+                ui.close();
+            }
+            if ui.button("Open logs").clicked() {
+                host_actions.push(HostAction::OpenLogsFolder);
+                ui.close();
             }
         });
     });

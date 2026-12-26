@@ -1,6 +1,7 @@
 //! Desktop GUI entrypoint for ContactsCraft with background sync, persistent prefs, and optional system tray.
 
 mod background;
+mod logging;
 mod tray;
 
 use std::path::PathBuf;
@@ -11,7 +12,7 @@ use contactscraft_engine::{
     AppPrefs, Command, Engine, ExportFormat, FileCredentialStore, SettingsLocation, SettingsStore,
     open_prefs_store,
 };
-use contactscraft_ui::{ContactsCraftApp, HostAction};
+use contactscraft_ui::{ContactsCraftApp, HostAction, RuntimeInfo};
 use eframe::egui::ViewportCommand;
 
 use crate::background::{BackgroundSyncEvent, BackgroundSyncHandle, OAuthStartParams};
@@ -35,6 +36,22 @@ struct DesktopShell {
     prefs_store: SettingsStore<AppPrefs>,
     bg_sync: BackgroundSyncHandle,
     tray: Option<DesktopTray>,
+    data_dir: PathBuf,
+    logs_dir: PathBuf,
+}
+
+fn open_directory_in_os(path: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(path).map_err(|e| format!("failed creating folder: {e}"))?;
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut cmd = std::process::Command::new("explorer");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(path)
+        .spawn()
+        .map_err(|e| format!("failed opening folder: {e}"))?;
+    Ok(())
 }
 
 impl Drop for DesktopShell {
@@ -49,6 +66,7 @@ impl DesktopShell {
             match action {
                 HostAction::TriggerSync { provider, force } => {
                     let target = provider.clone().unwrap_or_else(|| "all".to_owned());
+                    logging::log_info(&format!("Triggering sync (target={target}, force={force})"));
                     self.app.set_syncing_target(Some(target));
                     self.app.notify("Syncing accounts...");
                     self.bg_sync.trigger_sync(provider, force);
@@ -60,6 +78,10 @@ impl DesktopShell {
                     client_secret,
                     tenant_id,
                 } => {
+                    logging::log_info(&format!(
+                        "Starting browser OAuth (provider={}, account_id={account_id})",
+                        provider.as_key()
+                    ));
                     self.app.set_oauth_in_progress(Some(account_id.clone()));
                     self.app.notify("Waiting for browser sign-in...");
                     self.bg_sync.start_oauth(OAuthStartParams {
@@ -77,13 +99,18 @@ impl DesktopShell {
                     {
                         match self.app.dispatch(Command::ImportFile { path }) {
                             Ok(contactscraft_engine::CommandOutput::Imported(report)) => {
-                                self.app.notify(format!(
+                                let msg = format!(
                                     "Imported {} contact(s), skipped {} duplicate(s)",
                                     report.imported, report.skipped
-                                ));
+                                );
+                                logging::log_info(&msg);
+                                self.app.notify(msg);
                             }
                             Ok(_) => self.app.notify("Imported contacts file"),
-                            Err(err) => self.app.notify(err.to_string()),
+                            Err(err) => {
+                                logging::log_error(&format!("Import failed: {err}"));
+                                self.app.notify(err.to_string());
+                            }
                         }
                     }
                 }
@@ -99,7 +126,7 @@ impl DesktopShell {
                     {
                         match self.app.dispatch(Command::ExportFile { path, format }) {
                             Ok(contactscraft_engine::CommandOutput::Exported(report)) => {
-                                self.app.notify(format!(
+                                let msg = format!(
                                     "Exported {} contact(s) to {}",
                                     report.exported,
                                     report
@@ -107,10 +134,15 @@ impl DesktopShell {
                                         .file_name()
                                         .and_then(|n| n.to_str())
                                         .unwrap_or("export file")
-                                ));
+                                );
+                                logging::log_info(&msg);
+                                self.app.notify(msg);
                             }
                             Ok(_) => self.app.notify("Exported contacts file"),
-                            Err(err) => self.app.notify(err.to_string()),
+                            Err(err) => {
+                                logging::log_error(&format!("Export failed: {err}"));
+                                self.app.notify(err.to_string());
+                            }
                         }
                     }
                 }
@@ -121,7 +153,15 @@ impl DesktopShell {
                         .set_file_name(format!("contactscraft-diagnostics-{stamp}.txt"))
                         .save_file()
                     {
-                        match std::fs::write(&path, text.as_bytes()) {
+                        let tail = logging::read_recent_log_tail(200);
+                        let payload = if tail.is_empty() {
+                            text
+                        } else {
+                            format!(
+                                "{text}\n\n=== Runtime Log Tail (contactscraft.log) ===\n{tail}\n"
+                            )
+                        };
+                        match std::fs::write(&path, payload.as_bytes()) {
                             Ok(()) => self.app.notify(format!(
                                 "Exported diagnostics to {}",
                                 path.file_name()
@@ -129,6 +169,7 @@ impl DesktopShell {
                                     .unwrap_or("diagnostics.txt")
                             )),
                             Err(err) => {
+                                logging::log_error(&format!("Failed to export diagnostics: {err}"));
                                 self.app
                                     .notify(format!("Failed to export diagnostics: {err}"));
                             }
@@ -137,6 +178,18 @@ impl DesktopShell {
                 }
                 HostAction::PickContactPhoto(contact_id) => {
                     self.pick_contact_photo(contact_id);
+                }
+                HostAction::OpenDataFolder => {
+                    if let Err(err) = open_directory_in_os(&self.data_dir) {
+                        logging::log_error(&err);
+                        self.app.notify(err);
+                    }
+                }
+                HostAction::OpenLogsFolder => {
+                    if let Err(err) = open_directory_in_os(&self.logs_dir) {
+                        logging::log_error(&err);
+                        self.app.notify(err);
+                    }
                 }
             }
         }
@@ -278,6 +331,43 @@ fn main() -> ExitCode {
         |p| p.join("credentials.json"),
     );
 
+    let log_path = logging::init_logging(&base);
+    let data_dir = db_path
+        .parent()
+        .map_or_else(|| base.clone(), std::path::Path::to_path_buf);
+    let logs_dir = base.join("logs");
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let loc = info.location().map_or_else(
+            || "unknown".to_owned(),
+            |l| format!("{}:{}", l.file(), l.line()),
+        );
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        logging::log_error(&format!("PANIC at {loc}: {msg}"));
+        default_hook(info);
+    }));
+    let google_oauth_configured = contactscraft_ui::AccountDraft::env_oauth_client_id(
+        contactscraft_core::ProviderKind::Google,
+    )
+    .is_some();
+    let m365_oauth_configured =
+        contactscraft_ui::AccountDraft::env_oauth_client_id(contactscraft_core::ProviderKind::M365)
+            .is_some();
+    logging::log_info(&format!(
+        "Starting ContactsCraft v{} (db={}, backup_dir={}, log={}, google_oauth_env={}, m365_oauth_env={})",
+        env!("CARGO_PKG_VERSION"),
+        db_path.display(),
+        backup_dir.display(),
+        log_path.display(),
+        google_oauth_configured,
+        m365_oauth_configured
+    ));
+
     let engine = match Engine::open(
         &db_path,
         backup_dir.clone(),
@@ -286,6 +376,7 @@ fn main() -> ExitCode {
     ) {
         Ok(e) => e,
         Err(err) => {
+            logging::log_error(&format!("contactscraft failed to open store: {err}"));
             eprintln!("contactscraft failed to open store: {err}");
             return ExitCode::FAILURE;
         }
@@ -313,17 +404,25 @@ fn main() -> ExitCode {
             let bg_sync =
                 BackgroundSyncHandle::spawn(db_path, backup_dir, creds_path, cc.egui_ctx.clone());
             let tray = DesktopTray::try_new();
+            app.set_runtime_info(RuntimeInfo {
+                tray_active: tray.is_some(),
+                data_dir: data_dir.display().to_string(),
+                logs_dir: logs_dir.display().to_string(),
+            });
             Ok(Box::new(DesktopShell {
                 app,
                 prefs_store,
                 bg_sync,
                 tray,
+                data_dir,
+                logs_dir,
             }))
         }),
     );
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            logging::log_error(&format!("contactscraft failed to start: {err}"));
             eprintln!("contactscraft failed to start: {err}");
             ExitCode::FAILURE
         }

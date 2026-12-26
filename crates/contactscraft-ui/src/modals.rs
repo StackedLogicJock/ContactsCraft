@@ -20,8 +20,8 @@ use crate::state::{
     MergeClusterSelection, MergeTab, NavSection, UiState,
 };
 use crate::theme::{
-    ThemePalette, card_frame, danger_button, pill_badge, primary_button, semibold_font,
-    subtle_card_frame,
+    ThemePalette, card_frame, craft_tab_button, danger_button, pill_badge, primary_button,
+    semibold_font, subtle_card_frame,
 };
 
 /// Actions emitted from active modals.
@@ -132,32 +132,7 @@ fn render_merge_modal(
                     ),
                 ] {
                     let active = state.merge_tab == tab;
-                    let fill = if active {
-                        palette.accent_soft
-                    } else {
-                        palette.panel
-                    };
-                    let fg = if active {
-                        palette.accent_text
-                    } else {
-                        palette.text_muted
-                    };
-                    let stroke = if active {
-                        egui::Stroke::new(1.0, palette.accent)
-                    } else {
-                        egui::Stroke::new(1.0, palette.border)
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(format!("{label} ({count})"))
-                                    .font(semibold_font(12.0))
-                                    .color(fg),
-                            )
-                            .fill(fill)
-                            .stroke(stroke)
-                            .corner_radius(egui::CornerRadius::same(7)),
-                        )
+                    if craft_tab_button(ui, &format!("{label} ({count})"), active, palette)
                         .clicked()
                     {
                         state.merge_tab = tab;
@@ -2928,30 +2903,7 @@ fn render_help_modal(
                 ];
                 for (tab, label) in tabs {
                     let selected = state.help_tab == tab;
-                    let fill = if selected {
-                        palette.accent_soft
-                    } else {
-                        palette.panel
-                    };
-                    let fg = if selected {
-                        palette.accent_text
-                    } else {
-                        palette.text_muted
-                    };
-                    let stroke = if selected {
-                        egui::Stroke::new(1.0, palette.accent)
-                    } else {
-                        egui::Stroke::new(1.0, palette.border)
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(label).font(semibold_font(12.0)).color(fg))
-                                .fill(fill)
-                                .stroke(stroke)
-                                .corner_radius(egui::CornerRadius::same(7)),
-                        )
-                        .clicked()
-                    {
+                    if craft_tab_button(ui, label, selected, palette).clicked() {
                         state.help_tab = tab;
                     }
                 }
@@ -2964,7 +2916,7 @@ fn render_help_modal(
                     HelpTab::HowSyncWorks => render_help_sync_tab(ui, palette),
                     HelpTab::ConnectingAccounts => render_help_cloud_tab(ui, catalog, palette, out),
                     HelpTab::SafetyAndShortcuts => render_help_safety_tab(ui, palette),
-                    HelpTab::About => render_help_about_tab(ui, ctx, state, catalog, palette),
+                    HelpTab::About => render_help_about_tab(ui, ctx, state, catalog, palette, out),
                 });
 
             ui.separator();
@@ -3303,6 +3255,7 @@ fn render_help_about_tab(
     state: &mut UiState,
     catalog: &Catalog,
     palette: &ThemePalette,
+    out: &mut ModalOutput,
 ) {
     ui.columns(2, |cols| {
         subtle_card_frame(palette).show(&mut cols[0], |ui| {
@@ -3359,6 +3312,73 @@ fn render_help_about_tab(
         ),
         palette,
     );
+    card_frame(palette).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(
+            RichText::new("Runtime & folders")
+                .font(semibold_font(12.5))
+                .color(palette.text),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Tray status")
+                    .small()
+                    .color(palette.text_muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(if state.runtime_info.tray_active {
+                        "Active"
+                    } else {
+                        "Off"
+                    })
+                    .small()
+                    .color(if state.runtime_info.tray_active {
+                        palette.good
+                    } else {
+                        palette.text_muted
+                    }),
+                );
+            });
+        });
+        if !state.runtime_info.data_dir.is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Data folder")
+                    .small()
+                    .color(palette.text_muted),
+            );
+            ui.label(
+                RichText::new(&state.runtime_info.data_dir)
+                    .small()
+                    .color(palette.text),
+            );
+        }
+        if !state.runtime_info.logs_dir.is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Logs folder")
+                    .small()
+                    .color(palette.text_muted),
+            );
+            ui.label(
+                RichText::new(&state.runtime_info.logs_dir)
+                    .small()
+                    .color(palette.text),
+            );
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("Open data folder").clicked() {
+                out.host_actions.push(HostAction::OpenDataFolder);
+            }
+            if ui.button("Open logs").clicked() {
+                out.host_actions.push(HostAction::OpenLogsFolder);
+            }
+        });
+    });
+    ui.add_space(8.0);
     let label = if state.diagnostics_copied {
         "Copied Diagnostics!"
     } else {

@@ -15,8 +15,8 @@ use crate::icons::{
 };
 use crate::state::{ActiveModal, ActivityFilter, ConfirmAction, HelpTab, HostAction, UiState};
 use crate::theme::{
-    ThemePalette, card_frame, danger_button, pill_badge, primary_button, semibold_font,
-    subtle_card_frame,
+    ThemePalette, card_frame, craft_tab_button, danger_button, pill_badge, primary_button,
+    semibold_font, subtle_card_frame,
 };
 
 /// Output emitted by secondary views.
@@ -465,13 +465,6 @@ fn render_account_card(
                         }
                     } else {
                         ui.label(RichText::new(&acc.name).font(semibold_font(14.0)));
-                        if ui
-                            .small_button("Rename")
-                            .on_hover_text("Rename this source")
-                            .clicked()
-                        {
-                            state.renaming_account = Some((acc.id.clone(), acc.name.clone()));
-                        }
                     }
                     if card_syncing {
                         render_syncing_pill(ui, "Syncing...", palette);
@@ -527,14 +520,62 @@ fn render_account_card(
             });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if danger_button(ui, "Remove", palette).clicked() {
-                    out.open_modal = Some(ActiveModal::Confirm(ConfirmAction::RemoveAccount {
-                        id: acc.id.clone(),
-                        name: acc.name.clone(),
-                    }));
-                }
+                let overflow_resp = ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("•••")
+                                .font(semibold_font(11.5))
+                                .color(palette.text_muted),
+                        )
+                        .fill(palette.control)
+                        .stroke(egui::Stroke::new(1.0, palette.border))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .min_size(egui::Vec2::new(30.0, 28.0)),
+                    )
+                    .on_hover_text("Source actions");
+                overflow_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        true,
+                        format!("{} actions", acc.name),
+                    )
+                });
+                egui::Popup::menu(&overflow_resp).show(|ui| {
+                    ui.set_min_width(170.0);
+                    if ui.button("Rename").clicked() {
+                        state.renaming_account = Some((acc.id.clone(), acc.name.clone()));
+                        ui.close();
+                    }
+                    if acc.provider != ProviderKind::MacOs {
+                        let cred_label = if is_connected {
+                            "Credentials / Reconnect"
+                        } else {
+                            "Sign in"
+                        };
+                        if ui.button(cred_label).clicked() {
+                            out.open_modal = Some(ActiveModal::EditCredentials(acc.id.clone()));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui
+                        .button(RichText::new("Remove source").color(palette.bad))
+                        .clicked()
+                    {
+                        out.open_modal = Some(ActiveModal::Confirm(ConfirmAction::RemoveAccount {
+                            id: acc.id.clone(),
+                            name: acc.name.clone(),
+                        }));
+                        ui.close();
+                    }
+                });
+
                 if card_syncing {
                     render_syncing_pill(ui, "Syncing...", palette);
+                } else if acc.provider != ProviderKind::MacOs && !is_connected {
+                    if primary_button(ui, "Sign in", palette).clicked() {
+                        out.open_modal = Some(ActiveModal::EditCredentials(acc.id.clone()));
+                    }
                 } else if ui
                     .add_enabled(
                         !state.sync_running,
@@ -546,21 +587,6 @@ fn render_account_card(
                         provider: Some(acc.id.clone()),
                         force: false,
                     });
-                }
-                if acc.provider != ProviderKind::MacOs {
-                    let cred_label = if is_connected {
-                        "Credentials"
-                    } else {
-                        "Sign in"
-                    };
-                    let clicked = if is_connected {
-                        ui.button(cred_label).clicked()
-                    } else {
-                        primary_button(ui, cred_label, palette).clicked()
-                    };
-                    if clicked {
-                        out.open_modal = Some(ActiveModal::EditCredentials(acc.id.clone()));
-                    }
                 }
                 if toggle_switch(ui, &mut updated.enabled, "Enabled", palette).changed() {
                     changed = true;
@@ -913,27 +939,7 @@ pub fn render_backups(
                             Some(p) => state.backups.iter().filter(|b| b.provider == p).count(),
                         };
                         let active = state.backup_filter_tab == tab;
-                        let fill = if active {
-                            palette.accent
-                        } else {
-                            palette.control
-                        };
-                        let fg = if active {
-                            palette.on_accent
-                        } else {
-                            palette.text_muted
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(format!("{label} ({count})"))
-                                        .font(semibold_font(11.5))
-                                        .color(fg),
-                                )
-                                .fill(fill)
-                                .stroke(egui::Stroke::NONE)
-                                .corner_radius(egui::CornerRadius::same(6)),
-                            )
+                        if craft_tab_button(ui, &format!("{label} ({count})"), active, palette)
                             .clicked()
                         {
                             state.backup_filter_tab = tab;

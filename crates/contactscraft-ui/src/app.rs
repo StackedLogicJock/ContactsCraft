@@ -13,7 +13,7 @@ use crate::modals::render_modals;
 use crate::sidebar::{SidebarAction, render_sidebar};
 use crate::state::{
     ActiveModal, ColumnId, ContactDraft, DEFAULT_VISIBLE_COLUMNS, HostAction, MergeTab, NavSection,
-    UiState,
+    RuntimeInfo, ToastNotice, ToastTone, UiState,
 };
 use crate::table::{TableCtx, filtered_contacts, render_contacts_view};
 use crate::theme::{NameFormat, RowDensity, ThemeMode, apply_theme, install_fonts, pill_badge};
@@ -153,8 +153,120 @@ impl ContactsCraftApp {
     }
 
     /// Push a live-region status message.
+    /// Show a status-bar notification and surface a transient bottom-right toast.
     pub fn notify(&mut self, msg: impl Into<String>) {
-        self.state.live_status = msg.into();
+        let message = msg.into();
+        self.state.live_status = message.clone();
+        let low = message.to_ascii_lowercase();
+        let tone = if low.contains("fail")
+            || low.contains("error")
+            || low.contains("blocked")
+            || low.contains("exceeds")
+        {
+            ToastTone::Error
+        } else if low.contains("finished")
+            || low.contains("imported")
+            || low.contains("exported")
+            || low.contains("connected")
+            || low.contains("saved")
+            || low.contains("updated")
+        {
+            ToastTone::Success
+        } else {
+            ToastTone::Info
+        };
+        if self
+            .state
+            .toasts
+            .last()
+            .is_some_and(|t| t.message == message && t.created_at.elapsed().as_secs() < 2)
+        {
+            return;
+        }
+        let id = self.state.next_toast_id;
+        self.state.next_toast_id = self.state.next_toast_id.saturating_add(1);
+        self.state.toasts.push(ToastNotice {
+            id,
+            message,
+            tone,
+            created_at: std::time::Instant::now(),
+        });
+        if self.state.toasts.len() > 3 {
+            let overflow = self.state.toasts.len() - 3;
+            self.state.toasts.drain(0..overflow);
+        }
+    }
+
+    /// Populate host runtime metadata shown in `Runtime & folders`.
+    pub fn set_runtime_info(&mut self, info: RuntimeInfo) {
+        self.state.runtime_info = info;
+    }
+
+    fn render_toasts(&mut self, ctx: &egui::Context, palette: &crate::theme::ThemePalette) {
+        let lifetime = std::time::Duration::from_millis(4500);
+        self.state
+            .toasts
+            .retain(|t| t.created_at.elapsed() < lifetime);
+        if self.state.toasts.is_empty() {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        let mut dismissed_id: Option<u64> = None;
+        egui::Area::new(egui::Id::unique("cc_toasts"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -38.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for toast in self.state.toasts.iter().rev() {
+                        let dot_color = match toast.tone {
+                            ToastTone::Success => palette.good,
+                            ToastTone::Error => palette.bad,
+                            ToastTone::Info => palette.accent,
+                        };
+                        let frame = egui::Frame::NONE
+                            .fill(palette.raised)
+                            .stroke(egui::Stroke::new(1.0, palette.border))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(12, 8));
+                        let resp = frame
+                            .show(ui, |ui| {
+                                ui.set_max_width(340.0);
+                                ui.horizontal(|ui| {
+                                    let (dot_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(7.0, 7.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        dot_rect,
+                                        egui::CornerRadius::same(1),
+                                        dot_color,
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&toast.message)
+                                                .font(crate::theme::semibold_font(11.5))
+                                                .color(palette.text),
+                                        )
+                                        .wrap()
+                                        .selectable(false),
+                                    );
+                                });
+                            })
+                            .response;
+                        if resp
+                            .interact(egui::Sense::click())
+                            .on_hover_text("Click to dismiss")
+                            .clicked()
+                        {
+                            dismissed_id = Some(toast.id);
+                        }
+                    }
+                });
+            });
+        if let Some(id) = dismissed_id {
+            self.state.toasts.retain(|t| t.id != id);
+        }
     }
 
     /// Mark whether background sync is currently executing.
@@ -507,8 +619,8 @@ impl ContactsCraftApp {
                         );
                     }
                     let status_resp = ui.label(
-                        RichText::new(&self.state.live_status)
-                            .small()
+                        RichText::new(self.state.live_status.to_ascii_uppercase())
+                            .font(crate::theme::semibold_font(10.0))
                             .color(palette.text_muted),
                     );
                     status_resp.widget_info(|| {
@@ -520,12 +632,15 @@ impl ContactsCraftApp {
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!(
-                                "{} contacts · {} pending",
-                                self.state.contacts.len(),
-                                self.state.dry_run.total
-                            ))
-                            .small()
+                            RichText::new(
+                                format!(
+                                    "{} contacts · {} pending",
+                                    self.state.contacts.len(),
+                                    self.state.dry_run.total
+                                )
+                                .to_ascii_uppercase(),
+                            )
+                            .font(crate::theme::semibold_font(10.0))
                             .color(palette.text_muted),
                         );
                     });
@@ -716,5 +831,8 @@ impl ContactsCraftApp {
         }
         self.pending_host_actions.extend(modal_out.host_actions);
         self.run_command_list(modal_out.commands);
+
+        // Bottom-right ArtCraft-style toast notifications.
+        self.render_toasts(&ctx, &palette);
     }
 }

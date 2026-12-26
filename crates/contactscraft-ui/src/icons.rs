@@ -868,7 +868,6 @@ pub fn toggle_switch(
             sw_resp
                 .widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, label));
 
-            let radius = rect.height() * 0.5;
             let track_fill = if *on {
                 palette.accent
             } else if sw_resp.hovered() {
@@ -883,20 +882,24 @@ pub fn toggle_switch(
             };
             ui.painter().rect(
                 rect,
-                CornerRadius::from(radius),
+                CornerRadius::same(3),
                 track_fill,
                 track_stroke,
                 egui::StrokeKind::Inside,
             );
 
-            let thumb_r = radius - 2.5;
+            let thumb_side = rect.height() - 4.0;
             let thumb_x = if *on {
-                rect.right() - radius
+                rect.right() - thumb_side - 2.0
             } else {
-                rect.left() + radius
+                rect.left() + 2.0
             };
+            let thumb_rect = egui::Rect::from_min_size(
+                pos2(thumb_x, rect.top() + 2.0),
+                vec2(thumb_side, thumb_side),
+            );
             ui.painter()
-                .circle_filled(pos2(thumb_x, rect.center().y), thumb_r, Color32::WHITE);
+                .rect_filled(thumb_rect, CornerRadius::same(2), Color32::WHITE);
 
             if !label.is_empty() {
                 let lbl_resp = ui.add(

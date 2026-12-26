@@ -6,6 +6,22 @@
     <string>org.storytold.contactscraft</string>
     <key>CFBundleName</key>
     <string>ContactsCraft</string>
+    <key>CFBundleDisplayName</key>
+    <string>ContactsCraft</string>
+    <key>CFBundleExecutable</key>
+    <string>contactscraft</string>
+    <key>CFBundleIconFile</key>
+    <string>contactscraft</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleVersion</key>
+    <string>2.0.0-alpha.1</string>
+    <key>CFBundleShortVersionString</key>
+    <string>2.0.0-alpha.1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
     <key>NSContactsUsageDescription</key>
     <string>ContactsCraft syncs your local macOS Contacts when you enable the Local macOS Contacts source.</string>
 </dict>

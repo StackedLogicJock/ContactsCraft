@@ -345,6 +345,33 @@ pub enum HostAction {
     PickExportFile(ExportFormat),
     ExportDiagnostics(String),
     PickContactPhoto(Uuid),
+    OpenDataFolder,
+    OpenLogsFolder,
+}
+
+/// Host runtime metadata shown in the `Runtime & folders` diagnostics card.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeInfo {
+    pub tray_active: bool,
+    pub data_dir: String,
+    pub logs_dir: String,
+}
+
+/// Visual tone for bottom-right toast notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastTone {
+    Info,
+    Success,
+    Error,
+}
+
+/// Transient bottom-right toast notification.
+#[derive(Debug, Clone)]
+pub struct ToastNotice {
+    pub id: u64,
+    pub message: String,
+    pub tone: ToastTone,
+    pub created_at: std::time::Instant,
 }
 
 /// Editable draft backing the right-hand Inspector panel.
@@ -684,6 +711,9 @@ impl AccountDraft {
         }
     }
 
+    /// Public Microsoft Entra Application (Client) ID for PKCE desktop sign-in (non-secret).
+    pub const DEFAULT_MICROSOFT_CLIENT_ID: &'static str = "dd7fffeb-bbc7-490e-abbb-fd9281720617";
+
     /// Resolve a bundled or environment-configured OAuth Client ID for `provider`.
     #[must_use]
     pub fn env_oauth_client_id(provider: ProviderKind) -> Option<String> {
@@ -707,11 +737,34 @@ impl AccountDraft {
                 return Some(val.trim().to_owned());
             }
         }
+        if provider == ProviderKind::M365 {
+            return Some(Self::DEFAULT_MICROSOFT_CLIENT_ID.to_owned());
+        }
         None
+    }
+
+    /// Resolve a bundled or environment-configured Microsoft Entra Tenant ID (defaults to `"common"`).
+    #[must_use]
+    pub fn env_oauth_tenant_id() -> String {
+        if let Some(val) = option_env!("MICROSOFT_TENANT_ID")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return val.to_owned();
+        }
+        for key in ["MICROSOFT_TENANT_ID", "AZURE_TENANT_ID"] {
+            if let Ok(val) = std::env::var(key)
+                && !val.trim().is_empty()
+            {
+                return val.trim().to_owned();
+            }
+        }
+        "common".to_owned()
     }
 
     /// Switch the selected provider and update `name` automatically unless the user customized it.
     pub fn set_provider(&mut self, provider: ProviderKind) {
+        let prev_provider = self.provider;
         let cur = self.name.trim();
         let is_default_or_empty = cur.is_empty()
             || matches!(
@@ -727,10 +780,18 @@ impl AccountDraft {
         if is_default_or_empty {
             self.name = Self::default_name_for(provider).to_owned();
         }
-        if self.oauth_client_id.trim().is_empty()
-            && let Some(env_id) = Self::env_oauth_client_id(provider)
+        let prev_default = Self::env_oauth_client_id(prev_provider);
+        let client_id_is_default = self.oauth_client_id.trim().is_empty()
+            || prev_default
+                .as_deref()
+                .is_some_and(|d| self.oauth_client_id.trim() == d);
+        if client_id_is_default {
+            self.oauth_client_id = Self::env_oauth_client_id(provider).unwrap_or_default();
+        }
+        if provider == ProviderKind::M365
+            && (self.oauth_tenant_id.trim().is_empty() || self.oauth_tenant_id == "common")
         {
-            self.oauth_client_id = env_id;
+            self.oauth_tenant_id = Self::env_oauth_tenant_id();
         }
     }
 
@@ -757,7 +818,7 @@ impl Default for AccountDraft {
             app_password: String::new(),
             oauth_client_id: Self::env_oauth_client_id(ProviderKind::Google).unwrap_or_default(),
             oauth_client_secret: String::new(),
-            oauth_tenant_id: "common".to_owned(),
+            oauth_tenant_id: Self::env_oauth_tenant_id(),
             manual_access_token: String::new(),
             show_advanced: false,
             advanced_notice: None,
@@ -819,6 +880,9 @@ pub struct UiState {
     pub syncing_target: Option<String>,
     pub oauth_in_progress: Option<String>,
     pub live_status: String,
+    pub runtime_info: RuntimeInfo,
+    pub toasts: Vec<ToastNotice>,
+    pub next_toast_id: u64,
 
     // Cached snapshots refreshed from Engine
     pub contacts: Vec<CanonicalContact>,
@@ -889,6 +953,9 @@ impl Default for UiState {
             syncing_target: None,
             oauth_in_progress: None,
             live_status: "Ready".to_owned(),
+            runtime_info: RuntimeInfo::default(),
+            toasts: Vec::new(),
+            next_toast_id: 1,
             contacts: Vec::new(),
             groups: Vec::new(),
             smart_filters: Vec::new(),

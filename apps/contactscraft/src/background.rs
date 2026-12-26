@@ -244,8 +244,14 @@ fn run_oauth_once(
         db_path, backup_dir, creds_path, &params, evt_tx, egui_ctx,
     ));
     match result {
-        Ok(msg) => emit_event(evt_tx, egui_ctx, BackgroundSyncEvent::OAuthCompleted(msg)),
-        Err(err) => emit_event(evt_tx, egui_ctx, BackgroundSyncEvent::OAuthFailed(err)),
+        Ok(msg) => {
+            crate::logging::log_info(&format!("OAuth completed: {msg}"));
+            emit_event(evt_tx, egui_ctx, BackgroundSyncEvent::OAuthCompleted(msg));
+        }
+        Err(err) => {
+            crate::logging::log_error(&format!("OAuth failed: {err}"));
+            emit_event(evt_tx, egui_ctx, BackgroundSyncEvent::OAuthFailed(err));
+        }
     }
 }
 
@@ -280,8 +286,13 @@ async fn execute_oauth_flow(
         }
     };
 
-    emit_event(evt_tx, egui_ctx, BackgroundSyncEvent::OpenUrl(auth_url));
     let redirect_uri = listener.redirect_uri().to_owned();
+    crate::logging::log_info(&format!(
+        "OAuth loopback listener ready (provider={}, account_id={}, redirect_uri={redirect_uri})",
+        params.provider.as_key(),
+        params.account_id
+    ));
+    emit_event(evt_tx, egui_ctx, BackgroundSyncEvent::OpenUrl(auth_url));
     let code = listener
         .wait_for_code(&pkce.state, Duration::from_secs(300))
         .await
@@ -319,6 +330,12 @@ async fn execute_oauth_flow(
     } else {
         None
     };
+    crate::logging::log_info(&format!(
+        "OAuth token exchange succeeded (provider={}, account_id={}, email_hydrated={})",
+        params.provider.as_key(),
+        params.account_id,
+        fetched_email.is_some()
+    ));
 
     let mut store = FileCredentialStore::new(creds_path.to_path_buf());
     store
@@ -373,6 +390,10 @@ struct SyncJobCtx<'a> {
 }
 
 fn run_sync_once(ctx: &SyncJobCtx<'_>, provider: Option<String>, force: bool) {
+    crate::logging::log_info(&format!(
+        "Background sync started (provider={}, force={force})",
+        provider.as_deref().unwrap_or("all")
+    ));
     emit_event(
         ctx.evt_tx,
         ctx.egui_ctx,
@@ -386,6 +407,7 @@ fn run_sync_once(ctx: &SyncJobCtx<'_>, provider: Option<String>, force: bool) {
     ) {
         Ok(e) => e,
         Err(err) => {
+            crate::logging::log_error(&format!("Failed opening engine for sync: {err}"));
             emit_event(
                 ctx.evt_tx,
                 ctx.egui_ctx,
@@ -400,10 +422,25 @@ fn run_sync_once(ctx: &SyncJobCtx<'_>, provider: Option<String>, force: bool) {
     }));
     match res {
         Ok(CommandOutput::SyncResult(report)) => {
+            for (acc_id, acc_report) in &report.accounts {
+                if let Some(err) = acc_report.error.as_deref() {
+                    crate::logging::log_error(&format!("Account {acc_id} sync error: {err}"));
+                } else {
+                    crate::logging::log_info(&format!(
+                        "Account {acc_id}: pulled={}, pushed={}, deleted={}, conflicts={}, skipped={}",
+                        acc_report.pulled,
+                        acc_report.pushed,
+                        acc_report.deleted,
+                        acc_report.conflicts,
+                        acc_report.skipped
+                    ));
+                }
+            }
             let msg = format!(
                 "Sync finished: {} pulled, {} pushed, {} conflicts",
                 report.pulled, report.pushed, report.conflicts
             );
+            crate::logging::log_info(&msg);
             emit_event(
                 ctx.evt_tx,
                 ctx.egui_ctx,
@@ -411,6 +448,7 @@ fn run_sync_once(ctx: &SyncJobCtx<'_>, provider: Option<String>, force: bool) {
             );
         }
         Ok(_) => {
+            crate::logging::log_info("Sync finished");
             emit_event(
                 ctx.evt_tx,
                 ctx.egui_ctx,
@@ -418,6 +456,7 @@ fn run_sync_once(ctx: &SyncJobCtx<'_>, provider: Option<String>, force: bool) {
             );
         }
         Err(err) => {
+            crate::logging::log_error(&format!("Background sync failed: {err}"));
             emit_event(
                 ctx.evt_tx,
                 ctx.egui_ctx,

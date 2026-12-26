@@ -286,10 +286,10 @@ pub fn apply_theme(
         Mode::Dark => Visuals::dark(),
     };
 
-    let rounding = CornerRadius::same(7);
+    let rounding = CornerRadius::same(4);
     visuals.window_fill = palette.raised;
     visuals.window_stroke = Stroke::new(1.0, palette.border);
-    visuals.window_corner_radius = CornerRadius::same(12);
+    visuals.window_corner_radius = CornerRadius::same(6);
     visuals.window_shadow = Shadow {
         offset: [0, 8],
         blur: 24,
@@ -372,12 +372,12 @@ pub fn apply_theme(
     palette
 }
 
-/// Elevated card container frame with 10px corners, hairline border, and generous padding.
+/// Elevated card container frame with crisp ArtCraft 6px corners and hairline border.
 pub fn card_frame(palette: &ThemePalette) -> egui::Frame {
     egui::Frame::NONE
         .fill(palette.raised)
         .stroke(Stroke::new(1.0, palette.border))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::same(16))
 }
 
@@ -386,11 +386,11 @@ pub fn subtle_card_frame(palette: &ThemePalette) -> egui::Frame {
     egui::Frame::NONE
         .fill(palette.panel)
         .stroke(Stroke::new(1.0, palette.border))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::same(12))
 }
 
-/// Render a primary ContactsCraft Blue CTA button.
+/// Render a primary ContactsCraft Blue CTA button with crisp 4px Craft geometry.
 pub fn primary_button(ui: &mut Ui, label: &str, palette: &ThemePalette) -> egui::Response {
     ui.add(
         egui::Button::new(
@@ -400,12 +400,12 @@ pub fn primary_button(ui: &mut Ui, label: &str, palette: &ThemePalette) -> egui:
         )
         .fill(palette.accent)
         .stroke(Stroke::new(1.0, palette.accent))
-        .corner_radius(CornerRadius::same(7))
+        .corner_radius(CornerRadius::same(4))
         .min_size(Vec2::new(0.0, 28.0)),
     )
 }
 
-/// Render a danger-tinted action button.
+/// Render a danger-tinted action button with crisp 4px Craft geometry.
 pub fn danger_button(ui: &mut Ui, label: &str, palette: &ThemePalette) -> egui::Response {
     ui.add(
         egui::Button::new(
@@ -415,9 +415,67 @@ pub fn danger_button(ui: &mut Ui, label: &str, palette: &ThemePalette) -> egui::
         )
         .fill(palette.bad_soft)
         .stroke(Stroke::new(1.0, palette.border))
-        .corner_radius(CornerRadius::same(7))
+        .corner_radius(CornerRadius::same(4))
         .min_size(Vec2::new(0.0, 28.0)),
     )
+}
+
+/// Render an ArtCraft-style tab button with a crisp 2px bottom accent underline when selected.
+pub fn craft_tab_button(
+    ui: &mut Ui,
+    label: &str,
+    selected: bool,
+    palette: &ThemePalette,
+) -> egui::Response {
+    let fg = if selected {
+        palette.text
+    } else {
+        palette.text_muted
+    };
+    let font = semibold_font(12.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), fg);
+    let pad_x = 12.0;
+    let h = 28.0;
+    let w = (galley.size().x + pad_x * 2.0).max(48.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click());
+    let bg = if selected {
+        palette.raised
+    } else if resp.hovered() {
+        palette.hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(3),
+        bg,
+        Stroke::NONE,
+        egui::StrokeKind::Inside,
+    );
+    if selected {
+        let line = egui::Rect::from_min_max(
+            egui::pos2(rect.left(), rect.bottom() - 2.0),
+            egui::pos2(rect.right(), rect.bottom()),
+        );
+        ui.painter()
+            .rect_filled(line, CornerRadius::ZERO, palette.accent);
+    }
+    let text_color = if selected || resp.hovered() {
+        palette.text
+    } else {
+        palette.text_muted
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        text_color,
+    );
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, label));
+    resp
 }
 
 /// Render a compact non-interactive pill badge (provider badge, count chip, group tag).
