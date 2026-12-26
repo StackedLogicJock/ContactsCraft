@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/StackedLogicJock/ContactsCraft/actions/workflows/ci.yml"><img src="https://github.com/StackedLogicJock/ContactsCraft/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
-  <a href="https://github.com/StackedLogicJock/ContactsCraft/releases/latest"><img src="https://img.shields.io/github/v/release/StackedLogicJock/ContactsCraft?display_name=tag&sort=semver" alt="Latest Release" /></a>
+  <a href="https://github.com/KernelJock/ContactsCraft/actions/workflows/ci.yml"><img src="https://github.com/KernelJock/ContactsCraft/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
+  <a href="https://github.com/KernelJock/ContactsCraft/releases/latest"><img src="https://img.shields.io/github/v/release/KernelJock/ContactsCraft?display_name=tag&sort=semver" alt="Latest Release" /></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue" alt="License: MIT / Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-slate" alt="Platforms: macOS, Windows, Linux" />
 </p>
@@ -107,7 +107,7 @@ Most multi-account contact sync tools and personal CRM apps lock basic features 
 ### Download Desktop Installers (macOS, Windows & Linux)
 No Python or Node.js setup required—download the latest release directly:
 
-- [**Download Latest Release**](https://github.com/StackedLogicJock/ContactsCraft/releases/latest)
+- [**Download Latest Release**](https://github.com/KernelJock/ContactsCraft/releases/latest)
   - **macOS (`*-macos.dmg`):** Open the disk image, drag `ContactsCraft.app` to **Applications**, and grant **Contacts** permission when prompted.
   - **Windows (`*-windows.zip`):** Extract the zip and double-click `ContactsCraft.exe`.
   - **Linux (`*-linux.tar.gz`):** Extract the archive and run `./contactscraft`.
