@@ -133,7 +133,7 @@ jobs:
           if [ -n "${BUILD_KEYCHAIN_PATH:-}" ] && [ -f "$BUILD_KEYCHAIN_PATH" ]; then
             security delete-keychain "$BUILD_KEYCHAIN_PATH" || true
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ContactsCraft-macos-dmg
           path: dist/macos/ContactsCraft-*-macos.dmg
@@ -171,7 +171,7 @@ jobs:
           $ver = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.TrimStart('v') } else { '0.1.8' }
           ./packaging/windows/package.ps1 -Version $ver
           ./packaging/windows/verify.ps1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ContactsCraft-windows-zip
           path: dist/windows/ContactsCraft-*-windows.zip
@@ -205,7 +205,7 @@ jobs:
           if [[ "$GITHUB_REF" != refs/tags/v* ]]; then VER="0.1.8"; fi
           ./packaging/linux/package.sh "$VER"
           ./packaging/linux/verify.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ContactsCraft-linux-tarball
           path: dist/linux/ContactsCraft-*-linux.tar.gz
