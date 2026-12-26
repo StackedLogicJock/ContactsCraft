@@ -485,3 +485,58 @@ fn partitioned_vcf_snapshots_round_trip_and_reject_traversal()
     fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+#[test]
+fn provider_enum_serde_canonical_names_and_legacy_aliases() -> Result<(), Box<dyn std::error::Error>>
+{
+    assert_eq!(serde_json::to_string(&ProviderKind::ICloud)?, "\"icloud\"");
+    assert_eq!(serde_json::to_string(&ProviderKind::MacOs)?, "\"macos\"");
+    assert_eq!(
+        serde_json::from_str::<ProviderKind>("\"i_cloud\"")?,
+        ProviderKind::ICloud
+    );
+    assert_eq!(
+        serde_json::from_str::<ProviderKind>("\"mac_os\"")?,
+        ProviderKind::MacOs
+    );
+    assert_eq!(
+        serde_json::from_str::<ProviderKind>("\"icloud\"")?,
+        ProviderKind::ICloud
+    );
+    assert_eq!(
+        serde_json::from_str::<ProviderKind>("\"macos\"")?,
+        ProviderKind::MacOs
+    );
+
+    assert_eq!(
+        serde_json::to_string(&GroupProviderKind::ICloud)?,
+        "\"icloud\""
+    );
+    assert_eq!(
+        serde_json::to_string(&GroupProviderKind::MacOs)?,
+        "\"macos\""
+    );
+    assert_eq!(
+        serde_json::from_str::<GroupProviderKind>("\"i_cloud\"")?,
+        GroupProviderKind::ICloud
+    );
+    assert_eq!(
+        serde_json::from_str::<GroupProviderKind>("\"mac_os\"")?,
+        GroupProviderKind::MacOs
+    );
+
+    assert_eq!(
+        serde_json::to_string(&BackupProvider::ICloud)?,
+        "\"icloud\""
+    );
+    assert_eq!(serde_json::to_string(&BackupProvider::MacOs)?, "\"macos\"");
+    assert_eq!(
+        serde_json::from_str::<BackupProvider>(" \"i_cloud\" ")?,
+        BackupProvider::ICloud
+    );
+    assert_eq!(
+        serde_json::from_str::<BackupProvider>(" \"mac_os\" ")?,
+        BackupProvider::MacOs
+    );
+    Ok(())
+}

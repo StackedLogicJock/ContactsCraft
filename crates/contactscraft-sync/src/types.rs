@@ -17,6 +17,7 @@ use thiserror::Error;
 #[serde(rename_all = "snake_case")]
 pub enum V1Provider {
     Google,
+    #[serde(rename = "icloud", alias = "i_cloud")]
     ICloud,
     M365,
 }

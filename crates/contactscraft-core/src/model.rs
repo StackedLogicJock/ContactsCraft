@@ -21,8 +21,10 @@ pub const TRASH_RETENTION_DAYS: i64 = 90;
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
     Google,
+    #[serde(rename = "icloud", alias = "i_cloud")]
     ICloud,
     M365,
+    #[serde(rename = "macos", alias = "mac_os")]
     MacOs,
     Local,
 }
@@ -47,7 +49,9 @@ impl ProviderKind {
 pub enum GroupProviderKind {
     #[default]
     All,
+    #[serde(rename = "macos", alias = "mac_os")]
     MacOs,
+    #[serde(rename = "icloud", alias = "i_cloud")]
     ICloud,
     Google,
     M365,
@@ -68,7 +72,9 @@ pub enum GroupOrigin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackupProvider {
+    #[serde(rename = "macos", alias = "mac_os")]
     MacOs,
+    #[serde(rename = "icloud", alias = "i_cloud")]
     ICloud,
     Google,
     M365,

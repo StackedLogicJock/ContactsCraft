@@ -611,3 +611,17 @@ async fn hub_sync_enforces_mass_delete_guard_and_isolation()
     assert!(state.contacts.is_empty());
     Ok(())
 }
+
+#[test]
+fn v1_provider_icloud_serde_canonical_and_alias() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(serde_json::to_string(&V1Provider::ICloud)?, "\"icloud\"");
+    assert_eq!(
+        serde_json::from_str::<V1Provider>("\"icloud\"")?,
+        V1Provider::ICloud
+    );
+    assert_eq!(
+        serde_json::from_str::<V1Provider>("\"i_cloud\"")?,
+        V1Provider::ICloud
+    );
+    Ok(())
+}
