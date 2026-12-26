@@ -1,0 +1,26 @@
+[package]
+name = "contactscraft-vcard"
+description = "Pure-Rust vCard 3.0/4.0, CardDAV group/XML, CSV/LinkedIn CSV, and Smart Fill codec primitives for ContactsCraft."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+autotests = false
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+craft-csv.workspace = true
+craft-dav.workspace = true
+regex.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

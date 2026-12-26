@@ -1,0 +1,333 @@
+//! Pure-Rust OAuth2 PKCE (S256) and ephemeral `127.0.0.1:0` loopback callback listener.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use url::Url;
+use uuid::Uuid;
+
+use crate::types::{ProviderCredentials, SyncError};
+
+/// OAuth2 PKCE code verifier and S256 challenge pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PkcePair {
+    pub verifier: String,
+    pub challenge: String,
+    pub state: String,
+}
+
+impl PkcePair {
+    /// Generate a cryptographically random PKCE S256 pair and CSRF `state` token.
+    #[must_use]
+    pub fn generate() -> Self {
+        let mut raw = [0u8; 32];
+        raw[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+        raw[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+        let verifier = URL_SAFE_NO_PAD.encode(raw);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let state = URL_SAFE_NO_PAD.encode(Uuid::new_v4().as_bytes());
+        Self {
+            verifier,
+            challenge,
+            state,
+        }
+    }
+}
+
+/// Build the Google OAuth2 authorization URL with PKCE S256.
+pub fn build_google_auth_url(
+    client_id: &str,
+    redirect_uri: &str,
+    pkce: &PkcePair,
+) -> Result<String, SyncError> {
+    let mut url = Url::parse("https://accounts.google.com/o/oauth2/v2/auth")
+        .map_err(|e| SyncError::Auth(e.to_string()))?;
+    url.query_pairs_mut()
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("response_type", "code")
+        .append_pair("scope", "https://www.googleapis.com/auth/contacts")
+        .append_pair("access_type", "offline")
+        .append_pair("prompt", "consent")
+        .append_pair("code_challenge", &pkce.challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", &pkce.state);
+    Ok(url.into())
+}
+
+/// Build the Microsoft 365 / Entra ID OAuth2 authorization URL with PKCE S256.
+pub fn build_m365_auth_url(
+    client_id: &str,
+    tenant_id: &str,
+    redirect_uri: &str,
+    pkce: &PkcePair,
+) -> Result<String, SyncError> {
+    let tenant = if tenant_id.trim().is_empty() {
+        "common"
+    } else {
+        tenant_id.trim()
+    };
+    let mut url = Url::parse(&format!(
+        "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize"
+    ))
+    .map_err(|e| SyncError::Auth(e.to_string()))?;
+    url.query_pairs_mut()
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("response_type", "code")
+        .append_pair("response_mode", "query")
+        .append_pair("scope", "offline_access User.Read Contacts.ReadWrite")
+        .append_pair("code_challenge", &pkce.challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", &pkce.state);
+    Ok(url.into())
+}
+
+/// Ephemeral loopback listener waiting for a single `/callback` OAuth2 redirect.
+pub struct LoopbackOAuthListener {
+    listener: TcpListener,
+    redirect_uri: String,
+}
+
+impl LoopbackOAuthListener {
+    /// Bind an ephemeral `127.0.0.1:0` callback socket.
+    pub async fn bind() -> Result<Self, SyncError> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| SyncError::Auth(format!("failed binding loopback socket: {e}")))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| SyncError::Auth(e.to_string()))?
+            .port();
+        Ok(Self {
+            listener,
+            redirect_uri: format!("http://localhost:{port}/callback"),
+        })
+    }
+
+    /// Return the redirect URI registered for this listener.
+    #[must_use]
+    pub fn redirect_uri(&self) -> &str {
+        &self.redirect_uri
+    }
+
+    /// Wait for the OAuth2 redirect, verify `state`, and return the authorization code.
+    pub async fn wait_for_code(
+        self,
+        expected_state: &str,
+        timeout: Duration,
+    ) -> Result<String, SyncError> {
+        let (mut socket, _addr) = tokio::time::timeout(timeout, self.listener.accept())
+            .await
+            .map_err(|_| SyncError::Auth("OAuth callback timed out".to_owned()))?
+            .map_err(|e| SyncError::Auth(format!("OAuth accept failed: {e}")))?;
+
+        let mut buf = [0u8; 4096];
+        let n = socket
+            .read(&mut buf)
+            .await
+            .map_err(|e| SyncError::Auth(format!("OAuth read failed: {e}")))?;
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let request_line = req.lines().next().unwrap_or("");
+        let target = request_line.split_whitespace().nth(1).unwrap_or("/");
+
+        let parsed = Url::parse(&format!("http://localhost{target}"))
+            .map_err(|e| SyncError::Auth(format!("invalid callback URL: {e}")))?;
+        if parsed.path() != "/callback" {
+            write_html_response(&mut socket, 404, "Not found").await;
+            return Err(SyncError::Auth("unexpected OAuth callback path".to_owned()));
+        }
+
+        let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+        if let Some(err) = params.get("error") {
+            write_html_response(&mut socket, 400, "Sign-in failed").await;
+            return Err(SyncError::Auth(format!("OAuth error: {err}")));
+        }
+        let got_state = params.get("state").map(String::as_str).unwrap_or("");
+        if got_state != expected_state {
+            write_html_response(&mut socket, 400, "Invalid OAuth state").await;
+            return Err(SyncError::Auth("invalid OAuth state".to_owned()));
+        }
+        let Some(code) = params.get("code").filter(|c| !c.is_empty()) else {
+            write_html_response(&mut socket, 400, "Missing authorization code").await;
+            return Err(SyncError::Auth("missing authorization code".to_owned()));
+        };
+
+        write_html_response(
+            &mut socket,
+            200,
+            "Connected to ContactsCraft. You may close this tab.",
+        )
+        .await;
+        Ok(code.clone())
+    }
+}
+
+async fn write_html_response(socket: &mut tokio::net::TcpStream, status: u16, message: &str) {
+    let reason = if status == 200 { "OK" } else { "Bad Request" };
+    let body = format!(
+        "<html><body style='font-family:system-ui;padding:32px'><h2>{message}</h2></body></html>"
+    );
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = socket.write_all(resp.as_bytes()).await;
+    let _ = socket.shutdown().await;
+}
+
+/// Parameters for exchanging an authorization code for OAuth2 tokens.
+pub struct TokenExchangeParams<'a> {
+    pub token_url: &'a str,
+    pub client_id: &'a str,
+    pub client_secret: Option<&'a str>,
+    pub tenant_id: Option<&'a str>,
+    pub code: &'a str,
+    pub verifier: &'a str,
+    pub redirect_uri: &'a str,
+    pub scope: Option<&'a str>,
+    pub now: DateTime<Utc>,
+}
+
+/// Exchange an authorization code for `ProviderCredentials::OAuth2`.
+pub async fn exchange_oauth_code(
+    client: &reqwest::Client,
+    params: TokenExchangeParams<'_>,
+) -> Result<ProviderCredentials, SyncError> {
+    let mut form = vec![
+        ("client_id", params.client_id),
+        ("code", params.code),
+        ("code_verifier", params.verifier),
+        ("grant_type", "authorization_code"),
+        ("redirect_uri", params.redirect_uri),
+    ];
+    if let Some(secret) = params.client_secret.filter(|s| !s.is_empty()) {
+        form.push(("client_secret", secret));
+    }
+    if let Some(scope) = params.scope.filter(|s| !s.is_empty()) {
+        form.push(("scope", scope));
+    }
+
+    let resp = client
+        .post(params.token_url)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| SyncError::Auth(format!("token exchange request failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(SyncError::Auth(format!(
+            "token exchange failed with HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| SyncError::Auth(format!("invalid token response JSON: {e}")))?;
+    let access_token = json
+        .get("access_token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| SyncError::Auth("token response missing access_token".to_owned()))?
+        .to_owned();
+    let refresh_token = json
+        .get("refresh_token")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let expires_at = json
+        .get("expires_in")
+        .and_then(serde_json::Value::as_i64)
+        .map(|secs| params.now + chrono::Duration::seconds(secs));
+
+    Ok(ProviderCredentials::OAuth2 {
+        client_id: params.client_id.to_owned(),
+        client_secret: params.client_secret.map(str::to_owned),
+        tenant_id: params.tenant_id.map(str::to_owned),
+        access_token,
+        refresh_token,
+        expires_at,
+        email: None,
+    })
+}
+
+/// Refresh an OAuth2 credential using its `refresh_token`.
+pub async fn refresh_oauth_token(
+    client: &reqwest::Client,
+    token_url: &str,
+    creds: &ProviderCredentials,
+    now: DateTime<Utc>,
+) -> Result<ProviderCredentials, SyncError> {
+    let ProviderCredentials::OAuth2 {
+        client_id,
+        client_secret,
+        tenant_id,
+        refresh_token,
+        email,
+        ..
+    } = creds
+    else {
+        return Ok(creds.clone());
+    };
+    let Some(rt) = refresh_token.as_deref().filter(|s| !s.is_empty()) else {
+        return Err(SyncError::Auth(
+            "no refresh_token available to renew session".to_owned(),
+        ));
+    };
+
+    let mut form = vec![
+        ("client_id", client_id.as_str()),
+        ("refresh_token", rt),
+        ("grant_type", "refresh_token"),
+    ];
+    if let Some(secret) = client_secret.as_deref().filter(|s| !s.is_empty()) {
+        form.push(("client_secret", secret));
+    }
+
+    let resp = client
+        .post(token_url)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| SyncError::Auth(format!("token refresh failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(SyncError::Auth(format!(
+            "token refresh failed with HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| SyncError::Auth(format!("invalid refresh response JSON: {e}")))?;
+    let access_token = json
+        .get("access_token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| SyncError::Auth("refresh response missing access_token".to_owned()))?
+        .to_owned();
+    let new_refresh = json
+        .get("refresh_token")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| refresh_token.clone());
+    let expires_at = json
+        .get("expires_in")
+        .and_then(serde_json::Value::as_i64)
+        .map(|secs| now + chrono::Duration::seconds(secs));
+
+    Ok(ProviderCredentials::OAuth2 {
+        client_id: client_id.clone(),
+        client_secret: client_secret.clone(),
+        tenant_id: tenant_id.clone(),
+        access_token,
+        refresh_token: new_refresh,
+        expires_at,
+        email: email.clone(),
+    })
+}

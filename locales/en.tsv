@@ -1,0 +1,53 @@
+# ContactsCraft English catalog (craft-i18n 3-column TSV: context<TAB>source<TAB>translation)
+	ContactsCraft	ContactsCraft
+	All Contacts	All Contacts
+	Pinned	Pinned
+	Duplicates	Duplicates
+	Smart Filters	Smart Filters
+	Groups & Lists	Groups & Lists
+	Sync Sources	Sync Sources
+	Backups	Backups
+	90-Day Trash	90-Day Trash
+	Activity Log	Activity Log
+	+ New	+ New
+	+ New Group	+ New Group
+	+ New Filter	+ New Filter
+	Smart Fill	Smart Fill
+	Bulk Edit	Bulk Edit
+	Import	Import
+	Export	Export
+	Dry-Run	Dry-Run
+	Sync Now	Sync Now
+	Merge & Fix	Merge & Fix
+	Merge All Exact Matches	Merge All Exact Matches
+	Hygiene Fixes	Hygiene Fixes
+	Sync Dry-Run Preview	Sync Dry-Run Preview
+	Run Sync Now	Run Sync Now
+	Force sync (override mass-deletion guard)	Force sync (override mass-deletion guard)
+	Save	Save
+	Move to Trash	Move to Trash
+	Restore	Restore
+	Empty Trash	Empty Trash
+	Delete Permanently	Delete Permanently
+	Create Manual Backup	Create Manual Backup
+	Local Only	Local Only
+	Push to Cloud	Push to Cloud
+	Command Palette	Command Palette
+	Columns	Columns
+	Search contacts...	Search contacts...
+	Comfy	Comfy
+	Compact	Compact
+	First Last	First Last
+	Last, First	Last, First
+	Auto	Auto
+	Light	Light
+	Dark	Dark
+	Two-Way Sync	Two-Way Sync
+	Download Only	Download Only
+	Upload Only	Upload Only
+	Google Contacts	Google Contacts
+	Apple iCloud CardDAV	Apple iCloud CardDAV
+	Microsoft 365	Microsoft 365
+	Local macOS Contacts	Local macOS Contacts
+	macOS (Local)	macOS (Local)
+	Mass-deletion safety guard blocked sync	Mass-deletion safety guard blocked sync

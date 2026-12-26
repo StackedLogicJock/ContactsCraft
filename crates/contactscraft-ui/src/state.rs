@@ -1,0 +1,502 @@
+//! UI state, navigation sections, table columns, drafts, and host actions.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use contactscraft_core::{
+    AccountConfig, AccountProfile, BackupEntry, CanonicalContact, ContactGroup, ContactProfile,
+    DryRunPlan, DuplicateCluster, HygieneIssue, MatchMode, ProviderKind, SmartFilter,
+    SmartFilterField, SmartFilterOperator, SyncDirection, TrashedContactView,
+};
+use contactscraft_engine::{ActivityEvent, ExportFormat, SignatureReport};
+use uuid::Uuid;
+
+use crate::theme::{NameFormat, RowDensity, ThemeMode};
+
+/// Left sidebar navigation sections.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum NavSection {
+    #[default]
+    AllContacts,
+    Pinned,
+    Duplicates,
+    SmartFilter(String),
+    Group(Uuid),
+    SyncSources,
+    Backups,
+    Trash,
+    Activity,
+}
+
+/// All 14 supported contact table columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ColumnId {
+    Name,
+    Company,
+    Email,
+    Phone,
+    Groups,
+    City,
+    Region,
+    Country,
+    Address,
+    Title,
+    Birthday,
+    Notes,
+    Updated,
+    Sources,
+}
+
+impl ColumnId {
+    /// Display header label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Company => "Company",
+            Self::Email => "Email",
+            Self::Phone => "Phone",
+            Self::Groups => "Groups / Lists",
+            Self::City => "City",
+            Self::Region => "State / Province",
+            Self::Country => "Country",
+            Self::Address => "Address",
+            Self::Title => "Job Title",
+            Self::Birthday => "Birthday",
+            Self::Notes => "Notes",
+            Self::Updated => "Last Updated",
+            Self::Sources => "Sources",
+        }
+    }
+
+    /// Default column width in logical points.
+    #[must_use]
+    pub const fn default_width(self) -> f32 {
+        match self {
+            Self::Name => 200.0,
+            Self::Company => 150.0,
+            Self::Email => 190.0,
+            Self::Phone => 135.0,
+            Self::Groups => 140.0,
+            Self::City => 110.0,
+            Self::Region => 110.0,
+            Self::Country => 100.0,
+            Self::Address => 180.0,
+            Self::Title => 150.0,
+            Self::Birthday => 100.0,
+            Self::Notes => 180.0,
+            Self::Updated => 110.0,
+            Self::Sources => 110.0,
+        }
+    }
+}
+
+/// Canonical ordered list of all 14 columns.
+pub const ALL_COLUMNS: &[ColumnId] = &[
+    ColumnId::Name,
+    ColumnId::Company,
+    ColumnId::Email,
+    ColumnId::Phone,
+    ColumnId::Groups,
+    ColumnId::City,
+    ColumnId::Region,
+    ColumnId::Country,
+    ColumnId::Address,
+    ColumnId::Title,
+    ColumnId::Birthday,
+    ColumnId::Notes,
+    ColumnId::Updated,
+    ColumnId::Sources,
+];
+
+/// Default 5 visible columns matching V1.
+pub const DEFAULT_VISIBLE_COLUMNS: &[ColumnId] = &[
+    ColumnId::Name,
+    ColumnId::Company,
+    ColumnId::Email,
+    ColumnId::Phone,
+    ColumnId::Sources,
+];
+
+/// Sortable columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortColumn {
+    #[default]
+    Name,
+    Company,
+    Updated,
+}
+
+/// Sort direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortDir {
+    #[default]
+    Asc,
+    Desc,
+}
+
+/// Active modal dialog.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ActiveModal {
+    #[default]
+    None,
+    BulkEdit,
+    MergeAndFix,
+    DryRunPreview,
+    SmartFill,
+    CreateGroup,
+    SmartFilterEditor,
+    CommandPalette,
+    AddAccount,
+}
+
+/// Tab inside the Merge & Fix modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MergeTab {
+    #[default]
+    Duplicates,
+    Hygiene,
+}
+
+/// Host-only actions surfaced from `contactscraft-ui` to `apps/contactscraft`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostAction {
+    TriggerSync {
+        provider: Option<String>,
+        force: bool,
+    },
+    PickImportFile,
+    PickExportFile(ExportFormat),
+}
+
+/// Editable draft backing the right-hand Inspector panel.
+#[derive(Debug, Clone, Default)]
+pub struct ContactDraft {
+    pub is_new: bool,
+    pub id: Uuid,
+    pub first_name: String,
+    pub last_name: String,
+    pub nick_name: String,
+    pub company: String,
+    pub title: String,
+    pub birthday: String,
+    pub profile: ContactProfile,
+    pub pinned: bool,
+    pub notes: String,
+    pub emails: Vec<(String, String)>,
+    pub phones: Vec<(String, String)>,
+    pub groups: BTreeSet<Uuid>,
+    pub street: String,
+    pub city: String,
+    pub state: String,
+    pub zip: String,
+    pub country: String,
+    pub source_badges: Vec<String>,
+}
+
+impl ContactDraft {
+    /// Start a blank draft for creating a new contact.
+    #[must_use]
+    pub fn new_empty() -> Self {
+        Self {
+            is_new: true,
+            id: Uuid::new_v4(),
+            emails: vec![("Work".to_owned(), String::new())],
+            phones: vec![("Mobile".to_owned(), String::new())],
+            ..Self::default()
+        }
+    }
+
+    /// Populate a draft from an existing canonical contact.
+    #[must_use]
+    pub fn from_contact(c: &CanonicalContact) -> Self {
+        let addr = c.addresses.first();
+        let mut badges: Vec<String> = c.links.keys().cloned().collect();
+        for src in c.source_accounts.keys() {
+            if !badges.contains(src) {
+                badges.push(src.clone());
+            }
+        }
+        Self {
+            is_new: false,
+            id: c.id,
+            first_name: c.first_name.clone(),
+            last_name: c.last_name.clone(),
+            nick_name: c.nick_name.clone().unwrap_or_default(),
+            company: c.company.clone().unwrap_or_default(),
+            title: c.title.clone().unwrap_or_default(),
+            birthday: c.birthday.clone().unwrap_or_default(),
+            profile: c.profile,
+            pinned: c.pinned,
+            notes: c.notes.clone().unwrap_or_default(),
+            emails: c
+                .emails
+                .iter()
+                .map(|e| (e.label.clone(), e.email.clone()))
+                .collect(),
+            phones: c
+                .phones
+                .iter()
+                .map(|p| (p.label.clone(), p.number.clone()))
+                .collect(),
+            groups: c.groups.iter().copied().collect(),
+            street: addr.and_then(|a| a.street.clone()).unwrap_or_default(),
+            city: addr.and_then(|a| a.city.clone()).unwrap_or_default(),
+            state: addr.and_then(|a| a.state.clone()).unwrap_or_default(),
+            zip: addr.and_then(|a| a.zip.clone()).unwrap_or_default(),
+            country: addr.and_then(|a| a.country.clone()).unwrap_or_default(),
+            source_badges: badges,
+        }
+    }
+
+    /// Convert back to `CanonicalContact`, preserving existing links/metadata from `base`.
+    #[must_use]
+    pub fn to_contact(&self, base: Option<&CanonicalContact>) -> CanonicalContact {
+        let mut c = base.cloned().unwrap_or_else(|| CanonicalContact {
+            id: self.id,
+            ..CanonicalContact::default()
+        });
+        c.id = self.id;
+        c.first_name = self.first_name.trim().to_owned();
+        c.last_name = self.last_name.trim().to_owned();
+        c.nick_name = non_empty(&self.nick_name);
+        c.company = non_empty(&self.company);
+        c.title = non_empty(&self.title);
+        c.birthday = non_empty(&self.birthday);
+        c.profile = self.profile;
+        c.pinned = self.pinned;
+        c.notes = non_empty(&self.notes);
+        c.emails = self
+            .emails
+            .iter()
+            .filter(|(_, v)| !v.trim().is_empty())
+            .map(|(l, v)| contactscraft_core::EmailEntry {
+                label: l.trim().to_owned(),
+                email: v.trim().to_owned(),
+            })
+            .collect();
+        c.phones = self
+            .phones
+            .iter()
+            .filter(|(_, v)| !v.trim().is_empty())
+            .map(|(l, v)| contactscraft_core::PhoneEntry {
+                label: l.trim().to_owned(),
+                number: v.trim().to_owned(),
+                country_code: None,
+            })
+            .collect();
+        c.groups = self.groups.iter().copied().collect();
+
+        let has_addr = !self.street.trim().is_empty()
+            || !self.city.trim().is_empty()
+            || !self.state.trim().is_empty()
+            || !self.zip.trim().is_empty()
+            || !self.country.trim().is_empty();
+        if has_addr {
+            let parts: Vec<&str> = [
+                self.street.trim(),
+                self.city.trim(),
+                self.state.trim(),
+                self.zip.trim(),
+                self.country.trim(),
+            ]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+            c.addresses = vec![contactscraft_core::AddressEntry {
+                label: "Work".to_owned(),
+                street: non_empty(&self.street),
+                city: non_empty(&self.city),
+                state: non_empty(&self.state),
+                zip: non_empty(&self.zip),
+                country: non_empty(&self.country),
+                formatted: Some(parts.join(", ")),
+            }];
+        } else {
+            c.addresses.clear();
+        }
+        c
+    }
+}
+
+fn non_empty(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Editable draft for Bulk Edit modal.
+#[derive(Debug, Clone, Default)]
+pub struct BulkEditDraft {
+    pub apply_company: bool,
+    pub company: String,
+    pub apply_title: bool,
+    pub title: String,
+    pub profile: Option<ContactProfile>,
+    pub pinned: Option<bool>,
+    pub clear_notes: bool,
+    pub add_group_id: Option<Uuid>,
+    pub remove_group_id: Option<Uuid>,
+}
+
+/// Editable draft for creating a Smart Filter.
+#[derive(Debug, Clone)]
+pub struct SmartFilterDraft {
+    pub name: String,
+    pub match_mode: MatchMode,
+    pub field: SmartFilterField,
+    pub operator: SmartFilterOperator,
+    pub value: String,
+}
+
+impl Default for SmartFilterDraft {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            match_mode: MatchMode::All,
+            field: SmartFilterField::Company,
+            operator: SmartFilterOperator::Contains,
+            value: String::new(),
+        }
+    }
+}
+
+/// Editable draft for adding a cloud sync account.
+#[derive(Debug, Clone)]
+pub struct AccountDraft {
+    pub id: String,
+    pub name: String,
+    pub provider: ProviderKind,
+    pub sync_direction: SyncDirection,
+    pub account_profile: AccountProfile,
+    pub auto_sync_minutes: u32,
+}
+
+impl Default for AccountDraft {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            provider: ProviderKind::Google,
+            sync_direction: SyncDirection::TwoWay,
+            account_profile: AccountProfile::All,
+            auto_sync_minutes: 15,
+        }
+    }
+}
+
+/// Complete mutable UI state rendered each frame.
+#[derive(Debug, Clone)]
+pub struct UiState {
+    pub nav: NavSection,
+    pub search_query: String,
+    pub letter_filter: Option<char>,
+    pub visible_columns: Vec<ColumnId>,
+    pub column_widths: BTreeMap<ColumnId, f32>,
+    pub sort_column: SortColumn,
+    pub sort_dir: SortDir,
+    pub density: RowDensity,
+    pub name_format: NameFormat,
+    pub theme_mode: ThemeMode,
+    pub show_columns_popover: bool,
+    pub selected_ids: BTreeSet<Uuid>,
+    pub inspector: Option<ContactDraft>,
+    pub active_modal: ActiveModal,
+    pub merge_tab: MergeTab,
+    pub force_sync_checked: bool,
+    pub smart_fill_input: String,
+    pub smart_fill_result: Option<SignatureReport>,
+    pub bulk_draft: BulkEditDraft,
+    pub new_group_name: String,
+    pub smart_filter_draft: SmartFilterDraft,
+    pub account_draft: AccountDraft,
+    pub palette_query: String,
+    pub primary_merge_selection: BTreeMap<Uuid, Uuid>,
+    pub focus_search: bool,
+    pub focus_palette: bool,
+    pub sync_running: bool,
+    pub live_status: String,
+
+    // Cached snapshots refreshed from Engine
+    pub contacts: Vec<CanonicalContact>,
+    pub groups: Vec<ContactGroup>,
+    pub smart_filters: Vec<SmartFilter>,
+    pub accounts: Vec<AccountConfig>,
+    pub duplicates: Vec<DuplicateCluster>,
+    pub hygiene: Vec<HygieneIssue>,
+    pub dry_run: DryRunPlan,
+    pub backups: Vec<BackupEntry>,
+    pub trash: Vec<TrashedContactView>,
+    pub activity: Vec<ActivityEvent>,
+    pub filter_match_ids: Option<BTreeSet<Uuid>>,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        let mut column_widths = BTreeMap::new();
+        for &col in ALL_COLUMNS {
+            column_widths.insert(col, col.default_width());
+        }
+        Self {
+            nav: NavSection::AllContacts,
+            search_query: String::new(),
+            letter_filter: None,
+            visible_columns: DEFAULT_VISIBLE_COLUMNS.to_vec(),
+            column_widths,
+            sort_column: SortColumn::Name,
+            sort_dir: SortDir::Asc,
+            density: RowDensity::Comfy,
+            name_format: NameFormat::FirstLast,
+            theme_mode: ThemeMode::Auto,
+            show_columns_popover: false,
+            selected_ids: BTreeSet::new(),
+            inspector: None,
+            active_modal: ActiveModal::None,
+            merge_tab: MergeTab::Duplicates,
+            force_sync_checked: false,
+            smart_fill_input: String::new(),
+            smart_fill_result: None,
+            bulk_draft: BulkEditDraft::default(),
+            new_group_name: String::new(),
+            smart_filter_draft: SmartFilterDraft::default(),
+            account_draft: AccountDraft::default(),
+            palette_query: String::new(),
+            primary_merge_selection: BTreeMap::new(),
+            focus_search: false,
+            focus_palette: false,
+            sync_running: false,
+            live_status: "Ready".to_owned(),
+            contacts: Vec::new(),
+            groups: Vec::new(),
+            smart_filters: Vec::new(),
+            accounts: Vec::new(),
+            duplicates: Vec::new(),
+            hygiene: Vec::new(),
+            dry_run: DryRunPlan::default(),
+            backups: Vec::new(),
+            trash: Vec::new(),
+            activity: Vec::new(),
+            filter_match_ids: None,
+        }
+    }
+}
+
+/// Format a contact name according to the active `NameFormat`.
+#[must_use]
+pub fn format_contact_name(c: &CanonicalContact, format: NameFormat) -> String {
+    let first = c.first_name.trim();
+    let last = c.last_name.trim();
+    let formatted = match format {
+        NameFormat::FirstLast => format!("{first} {last}").trim().to_owned(),
+        NameFormat::LastFirst => {
+            if !last.is_empty() && !first.is_empty() {
+                format!("{last}, {first}")
+            } else {
+                format!("{first}{last}")
+            }
+        }
+    };
+    if formatted.is_empty() {
+        contactscraft_core::contact_display_name(c)
+    } else {
+        formatted
+    }
+}

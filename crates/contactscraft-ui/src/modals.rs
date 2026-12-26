@@ -1,0 +1,638 @@
+//! Modal dialogs: Merge & Fix, Sync Dry-Run Preview, Smart Fill, Bulk Edit,
+//! Command Palette, Create Group, Smart Filter Editor, and Add Sync Source.
+
+use contactscraft_core::{
+    AccountConfig, AccountProfile, ContactProfile, GroupProviderKind, MatchMode, ProviderKind,
+    SmartFilter, SmartFilterField, SmartFilterOperator, SmartFilterRule, SyncDirection,
+    contact_display_name,
+};
+use contactscraft_engine::Command;
+use egui::{ComboBox, Context, RichText, ScrollArea, TextEdit, Ui, Window};
+use uuid::Uuid;
+
+use crate::i18n::Catalog;
+use crate::state::{ActiveModal, ContactDraft, HostAction, MergeTab, NavSection, UiState};
+use crate::theme::ThemePalette;
+
+/// Actions emitted from active modals.
+#[derive(Default)]
+pub struct ModalOutput {
+    pub commands: Vec<Command>,
+    pub host_actions: Vec<HostAction>,
+    pub close: bool,
+    pub open_inspector: Option<ContactDraft>,
+    pub navigate: Option<NavSection>,
+    pub open_modal: Option<ActiveModal>,
+}
+
+/// Render whichever modal dialog is currently active.
+pub fn render_modals(
+    ctx: &Context,
+    state: &mut UiState,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+) -> ModalOutput {
+    let mut out = ModalOutput::default();
+    match state.active_modal.clone() {
+        ActiveModal::None => {}
+        ActiveModal::MergeAndFix => render_merge_modal(ctx, state, catalog, palette, &mut out),
+        ActiveModal::DryRunPreview => render_dry_run_modal(ctx, state, catalog, palette, &mut out),
+        ActiveModal::SmartFill => render_smart_fill_modal(ctx, state, catalog, &mut out),
+        ActiveModal::BulkEdit => render_bulk_edit_modal(ctx, state, catalog, &mut out),
+        ActiveModal::CreateGroup => render_create_group_modal(ctx, state, catalog, &mut out),
+        ActiveModal::SmartFilterEditor => {
+            render_smart_filter_modal(ctx, state, catalog, &mut out);
+        }
+        ActiveModal::CommandPalette => render_command_palette(ctx, state, catalog, &mut out),
+        ActiveModal::AddAccount => render_add_account_modal(ctx, state, catalog, &mut out),
+    }
+    out
+}
+
+fn render_merge_modal(
+    ctx: &Context,
+    state: &mut UiState,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+    out: &mut ModalOutput,
+) {
+    Window::new(catalog.tr("Merge & Fix"))
+        .collapsible(false)
+        .default_width(640.0)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(
+                    &mut state.merge_tab,
+                    MergeTab::Duplicates,
+                    format!("{} ({})", catalog.tr("Duplicates"), state.duplicates.len()),
+                );
+                ui.selectable_value(
+                    &mut state.merge_tab,
+                    MergeTab::Hygiene,
+                    format!("{} ({})", catalog.tr("Hygiene Fixes"), state.hygiene.len()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        out.close = true;
+                    }
+                    if ui.button(catalog.tr("Merge All Exact Matches")).clicked() {
+                        out.commands.push(Command::MergeAllExact);
+                    }
+                });
+            });
+            ui.separator();
+
+            ScrollArea::vertical()
+                .max_height(380.0)
+                .show(ui, |ui| match state.merge_tab {
+                    MergeTab::Duplicates => render_duplicates_tab(ui, state, palette, out),
+                    MergeTab::Hygiene => render_hygiene_tab(ui, state, out),
+                });
+        });
+}
+
+fn render_duplicates_tab(
+    ui: &mut Ui,
+    state: &mut UiState,
+    palette: &ThemePalette,
+    out: &mut ModalOutput,
+) {
+    if state.duplicates.is_empty() {
+        ui.label("No duplicate clusters detected.");
+        return;
+    }
+    for cluster in &state.duplicates {
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} ({:.0}%)",
+                        cluster.reason,
+                        cluster.confidence * 100.0
+                    ))
+                    .strong()
+                    .color(if cluster.confidence >= 1.0 {
+                        palette.good
+                    } else {
+                        palette.warn
+                    }),
+                );
+            });
+            let selected_primary = state
+                .primary_merge_selection
+                .entry(cluster.cluster_id)
+                .or_insert_with(|| cluster.contacts.first().copied().unwrap_or_else(Uuid::nil));
+            for &cid in &cluster.contacts {
+                if let Some(c) = state.contacts.iter().find(|x| x.id == cid) {
+                    let email = c.emails.first().map(|e| e.email.as_str()).unwrap_or("");
+                    ui.radio_value(
+                        selected_primary,
+                        cid,
+                        format!("{} — {email}", contact_display_name(c)),
+                    );
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Merge").clicked() {
+                    out.commands.push(Command::MergeContacts {
+                        contact_ids: cluster.contacts.clone(),
+                        primary_id: Some(*selected_primary),
+                        overrides: None,
+                    });
+                }
+                if cluster.contacts.len() >= 2 && ui.button("Ignore").clicked() {
+                    out.commands.push(Command::IgnoreDuplicatePair {
+                        a: cluster.contacts[0],
+                        b: cluster.contacts[1],
+                    });
+                }
+            });
+        });
+    }
+}
+
+fn render_hygiene_tab(ui: &mut Ui, state: &UiState, out: &mut ModalOutput) {
+    if state.hygiene.is_empty() {
+        ui.label("No hygiene issues found.");
+        return;
+    }
+    for issue in &state.hygiene {
+        ui.group(|ui| {
+            ui.label(RichText::new(&issue.contact_name).strong());
+            ui.label(&issue.summary);
+            ui.label(RichText::new(&issue.details).small());
+            if ui.button("Apply Fix").clicked() {
+                out.commands.push(Command::ApplyHygieneFix {
+                    contact_id: issue.contact_id,
+                    issue_type: issue.issue_type,
+                });
+            }
+        });
+    }
+}
+
+fn render_dry_run_modal(
+    ctx: &Context,
+    state: &mut UiState,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+    out: &mut ModalOutput,
+) {
+    Window::new(catalog.tr("Sync Dry-Run Preview"))
+        .collapsible(false)
+        .default_width(540.0)
+        .show(ctx, |ui| {
+            ui.label(format!(
+                "Pending changes: {} ({} contacts, {} deleted contacts, {} deleted groups)",
+                state.dry_run.total,
+                state.dry_run.unsynced_contacts,
+                state.dry_run.pending_deleted_contacts,
+                state.dry_run.pending_deleted_groups
+            ));
+            ui.separator();
+
+            ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                if state.dry_run.items.is_empty() {
+                    ui.label(RichText::new("Everything is up to date.").color(palette.good));
+                }
+                for item in &state.dry_run.items {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&item.name).strong());
+                        ui.label(format!("→ {}", item.provider));
+                        ui.label(RichText::new(item.reason.label()).color(palette.text_muted));
+                    });
+                }
+            });
+
+            ui.separator();
+            ui.checkbox(
+                &mut state.force_sync_checked,
+                catalog.tr("Force sync (override mass-deletion guard)"),
+            );
+            ui.horizontal(|ui| {
+                if ui.button(catalog.tr("Run Sync Now")).clicked() {
+                    out.host_actions.push(HostAction::TriggerSync {
+                        provider: None,
+                        force: state.force_sync_checked,
+                    });
+                    out.close = true;
+                }
+                if ui.button("Close").clicked() {
+                    out.close = true;
+                }
+            });
+        });
+}
+
+fn render_smart_fill_modal(
+    ctx: &Context,
+    state: &mut UiState,
+    catalog: &Catalog,
+    out: &mut ModalOutput,
+) {
+    Window::new(catalog.tr("Smart Fill"))
+        .collapsible(false)
+        .default_width(480.0)
+        .show(ctx, |ui| {
+            ui.label("Paste an email signature or block of contact text:");
+            ui.add(
+                TextEdit::multiline(&mut state.smart_fill_input)
+                    .desired_rows(6)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Parse").clicked() {
+                    out.commands.push(Command::ParseSignature {
+                        text: state.smart_fill_input.clone(),
+                    });
+                }
+                if ui.button("Close").clicked() {
+                    out.close = true;
+                }
+            });
+
+            if let Some(parsed) = &state.smart_fill_result {
+                ui.separator();
+                ui.label(format!(
+                    "Name: {} {}",
+                    parsed.first_name.as_deref().unwrap_or(""),
+                    parsed.last_name.as_deref().unwrap_or("")
+                ));
+                ui.label(format!(
+                    "Role: {} / {}",
+                    parsed.title.as_deref().unwrap_or("-"),
+                    parsed.company.as_deref().unwrap_or("-")
+                ));
+                if ui.button("Create Contact from Parsed").clicked() {
+                    let mut draft = ContactDraft::new_empty();
+                    draft.first_name = parsed.first_name.clone().unwrap_or_default();
+                    draft.last_name = parsed.last_name.clone().unwrap_or_default();
+                    draft.title = parsed.title.clone().unwrap_or_default();
+                    draft.company = parsed.company.clone().unwrap_or_default();
+                    draft.emails = parsed.emails.clone();
+                    draft.phones = parsed.phones.clone();
+                    out.open_inspector = Some(draft);
+                    out.close = true;
+                }
+            }
+        });
+}
+
+fn render_bulk_edit_modal(
+    ctx: &Context,
+    state: &mut UiState,
+    catalog: &Catalog,
+    out: &mut ModalOutput,
+) {
+    Window::new(format!(
+        "{} ({} selected)",
+        catalog.tr("Bulk Edit"),
+        state.selected_ids.len()
+    ))
+    .collapsible(false)
+    .show(ctx, |ui| {
+        ui.checkbox(&mut state.bulk_draft.apply_company, "Set Company");
+        if state.bulk_draft.apply_company {
+            ui.text_edit_singleline(&mut state.bulk_draft.company);
+        }
+        ui.checkbox(&mut state.bulk_draft.apply_title, "Set Job Title");
+        if state.bulk_draft.apply_title {
+            ui.text_edit_singleline(&mut state.bulk_draft.title);
+        }
+        ComboBox::from_id_salt("bulk_profile")
+            .selected_text(format!("Profile: {:?}", state.bulk_draft.profile))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.bulk_draft.profile, None, "Unchanged");
+                ui.selectable_value(
+                    &mut state.bulk_draft.profile,
+                    Some(ContactProfile::Shared),
+                    "Shared",
+                );
+                ui.selectable_value(
+                    &mut state.bulk_draft.profile,
+                    Some(ContactProfile::Work),
+                    "Work",
+                );
+                ui.selectable_value(
+                    &mut state.bulk_draft.profile,
+                    Some(ContactProfile::Personal),
+                    "Personal",
+                );
+            });
+        ui.checkbox(&mut state.bulk_draft.clear_notes, "Clear Notes");
+
+        ui.horizontal(|ui| {
+            if ui.button("Apply").clicked() {
+                let ids: Vec<Uuid> = state.selected_ids.iter().copied().collect();
+                out.commands.push(Command::BulkUpdateContacts {
+                    contact_ids: ids,
+                    company: state
+                        .bulk_draft
+                        .apply_company
+                        .then(|| state.bulk_draft.company.clone()),
+                    title: state
+                        .bulk_draft
+                        .apply_title
+                        .then(|| state.bulk_draft.title.clone()),
+                    profile: state.bulk_draft.profile,
+                    pinned: state.bulk_draft.pinned,
+                    add_group_ids: state.bulk_draft.add_group_id.into_iter().collect(),
+                    remove_group_ids: state.bulk_draft.remove_group_id.into_iter().collect(),
+                    clear_notes: state.bulk_draft.clear_notes,
+                });
+                out.close = true;
+            }
+            if ui.button("Cancel").clicked() {
+                out.close = true;
+            }
+        });
+    });
+}
+
+fn render_create_group_modal(
+    ctx: &Context,
+    state: &mut UiState,
+    catalog: &Catalog,
+    out: &mut ModalOutput,
+) {
+    Window::new(catalog.tr("+ New Group"))
+        .collapsible(false)
+        .show(ctx, |ui| {
+            ui.label("Group Name");
+            ui.text_edit_singleline(&mut state.new_group_name);
+            ui.horizontal(|ui| {
+                if ui.button("Create").clicked() && !state.new_group_name.trim().is_empty() {
+                    out.commands.push(Command::CreateGroup {
+                        name: state.new_group_name.trim().to_owned(),
+                        provider: GroupProviderKind::All,
+                        member_ids: Vec::new(),
+                    });
+                    state.new_group_name.clear();
+                    out.close = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    out.close = true;
+                }
+            });
+        });
+}
+
+fn render_smart_filter_modal(
+    ctx: &Context,
+    state: &mut UiState,
+    catalog: &Catalog,
+    out: &mut ModalOutput,
+) {
+    Window::new(catalog.tr("+ New Filter"))
+        .collapsible(false)
+        .show(ctx, |ui| {
+            ui.label("Filter Name");
+            ui.text_edit_singleline(&mut state.smart_filter_draft.name);
+            ComboBox::from_id_salt("sf_field")
+                .selected_text(format!("Field: {:?}", state.smart_filter_draft.field))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut state.smart_filter_draft.field,
+                        SmartFilterField::Company,
+                        "Company",
+                    );
+                    ui.selectable_value(
+                        &mut state.smart_filter_draft.field,
+                        SmartFilterField::Email,
+                        "Email",
+                    );
+                    ui.selectable_value(
+                        &mut state.smart_filter_draft.field,
+                        SmartFilterField::Phone,
+                        "Phone",
+                    );
+                    ui.selectable_value(
+                        &mut state.smart_filter_draft.field,
+                        SmartFilterField::City,
+                        "City",
+                    );
+                    ui.selectable_value(
+                        &mut state.smart_filter_draft.field,
+                        SmartFilterField::Pinned,
+                        "Pinned",
+                    );
+                });
+            ComboBox::from_id_salt("sf_op")
+                .selected_text(format!("Operator: {:?}", state.smart_filter_draft.operator))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut state.smart_filter_draft.operator,
+                        SmartFilterOperator::Contains,
+                        "Contains",
+                    );
+                    ui.selectable_value(
+                        &mut state.smart_filter_draft.operator,
+                        SmartFilterOperator::Is,
+                        "Is",
+                    );
+                    ui.selectable_value(
+                        &mut state.smart_filter_draft.operator,
+                        SmartFilterOperator::IsEmpty,
+                        "Is Empty",
+                    );
+                    ui.selectable_value(
+                        &mut state.smart_filter_draft.operator,
+                        SmartFilterOperator::IsNotEmpty,
+                        "Is Present",
+                    );
+                });
+            ui.label("Value");
+            ui.text_edit_singleline(&mut state.smart_filter_draft.value);
+
+            ui.horizontal(|ui| {
+                if ui.button(catalog.tr("Save")).clicked()
+                    && !state.smart_filter_draft.name.trim().is_empty()
+                {
+                    out.commands.push(Command::SaveSmartFilter {
+                        filter: SmartFilter {
+                            id: Uuid::new_v4().to_string(),
+                            name: state.smart_filter_draft.name.trim().to_owned(),
+                            match_mode: MatchMode::All,
+                            rules: vec![SmartFilterRule {
+                                field: state.smart_filter_draft.field,
+                                operator: state.smart_filter_draft.operator,
+                                value: state.smart_filter_draft.value.clone(),
+                            }],
+                        },
+                    });
+                    state.smart_filter_draft.name.clear();
+                    state.smart_filter_draft.value.clear();
+                    out.close = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    out.close = true;
+                }
+            });
+        });
+}
+
+fn render_command_palette(
+    ctx: &Context,
+    state: &mut UiState,
+    catalog: &Catalog,
+    out: &mut ModalOutput,
+) {
+    Window::new(catalog.tr("Command Palette"))
+        .collapsible(false)
+        .default_width(400.0)
+        .show(ctx, |ui| {
+            let input = ui.add(
+                TextEdit::singleline(&mut state.palette_query)
+                    .id(egui::Id::unique("cc_palette_input"))
+                    .hint_text("Type a command...")
+                    .desired_width(f32::INFINITY),
+            );
+            if state.focus_palette {
+                input.request_focus();
+                state.focus_palette = false;
+            }
+            let q = state.palette_query.trim().to_ascii_lowercase();
+            let items: &[(&str, &str)] = &[
+                ("new", "New Contact"),
+                ("sync", "Sync Now"),
+                ("dry_run", "Open Sync Dry-Run Preview"),
+                ("merge", "Open Merge & Fix"),
+                ("smart_fill", "Open Smart Fill"),
+                ("trash", "Open 90-Day Trash"),
+                ("backups", "Open Backups"),
+                ("sources", "Open Sync Sources"),
+            ];
+            for (id, label) in items {
+                if !q.is_empty() && !label.to_ascii_lowercase().contains(&q) {
+                    continue;
+                }
+                if ui.button(*label).clicked() {
+                    match *id {
+                        "new" => out.open_inspector = Some(ContactDraft::new_empty()),
+                        "sync" => out.host_actions.push(HostAction::TriggerSync {
+                            provider: None,
+                            force: false,
+                        }),
+                        "dry_run" => out.open_modal = Some(ActiveModal::DryRunPreview),
+                        "merge" => out.open_modal = Some(ActiveModal::MergeAndFix),
+                        "smart_fill" => out.open_modal = Some(ActiveModal::SmartFill),
+                        "trash" => out.navigate = Some(NavSection::Trash),
+                        "backups" => out.navigate = Some(NavSection::Backups),
+                        "sources" => out.navigate = Some(NavSection::SyncSources),
+                        _ => {}
+                    }
+                    if !matches!(*id, "dry_run" | "merge" | "smart_fill") {
+                        out.close = true;
+                    }
+                }
+            }
+            if ui.button("Close (Esc)").clicked() {
+                out.close = true;
+            }
+        });
+}
+
+fn render_add_account_modal(
+    ctx: &Context,
+    state: &mut UiState,
+    catalog: &Catalog,
+    out: &mut ModalOutput,
+) {
+    Window::new("Add Sync Source")
+        .collapsible(false)
+        .show(ctx, |ui| {
+            ComboBox::from_id_salt("add_acc_provider")
+                .selected_text(format!("{:?}", state.account_draft.provider))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut state.account_draft.provider,
+                        ProviderKind::Google,
+                        catalog.tr("Google Contacts"),
+                    );
+                    ui.selectable_value(
+                        &mut state.account_draft.provider,
+                        ProviderKind::ICloud,
+                        catalog.tr("Apple iCloud CardDAV"),
+                    );
+                    ui.selectable_value(
+                        &mut state.account_draft.provider,
+                        ProviderKind::M365,
+                        catalog.tr("Microsoft 365"),
+                    );
+                });
+            ui.label("Account Name");
+            ui.text_edit_singleline(&mut state.account_draft.name);
+            ComboBox::from_id_salt("add_acc_dir")
+                .selected_text(format!(
+                    "Direction: {:?}",
+                    state.account_draft.sync_direction
+                ))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut state.account_draft.sync_direction,
+                        SyncDirection::TwoWay,
+                        catalog.tr("Two-Way Sync"),
+                    );
+                    ui.selectable_value(
+                        &mut state.account_draft.sync_direction,
+                        SyncDirection::PullOnly,
+                        catalog.tr("Download Only"),
+                    );
+                    ui.selectable_value(
+                        &mut state.account_draft.sync_direction,
+                        SyncDirection::PushOnly,
+                        catalog.tr("Upload Only"),
+                    );
+                });
+            ComboBox::from_id_salt("add_acc_prof")
+                .selected_text(format!(
+                    "Profile: {:?}",
+                    state.account_draft.account_profile
+                ))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut state.account_draft.account_profile,
+                        AccountProfile::All,
+                        "All",
+                    );
+                    ui.selectable_value(
+                        &mut state.account_draft.account_profile,
+                        AccountProfile::Work,
+                        "Work",
+                    );
+                    ui.selectable_value(
+                        &mut state.account_draft.account_profile,
+                        AccountProfile::Personal,
+                        "Personal",
+                    );
+                });
+
+            ui.horizontal(|ui| {
+                if ui.button("Add").clicked() && !state.account_draft.name.trim().is_empty() {
+                    let id = format!(
+                        "{}-{}",
+                        state.account_draft.provider.as_key(),
+                        &Uuid::new_v4().to_string()[..8]
+                    );
+                    out.commands.push(Command::AddAccount {
+                        account: AccountConfig {
+                            id,
+                            name: state.account_draft.name.trim().to_owned(),
+                            provider: state.account_draft.provider,
+                            enabled: true,
+                            sync_direction: state.account_draft.sync_direction,
+                            auto_sync_minutes: state.account_draft.auto_sync_minutes,
+                            account_profile: state.account_draft.account_profile,
+                            scoped_groups: Vec::new(),
+                            last_error: None,
+                        },
+                    });
+                    state.account_draft.name.clear();
+                    out.close = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    out.close = true;
+                }
+            });
+        });
+}

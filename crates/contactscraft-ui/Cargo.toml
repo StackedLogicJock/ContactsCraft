@@ -1,0 +1,26 @@
+[package]
+name = "contactscraft-ui"
+description = "Native egui / craft-ui desktop interface for ContactsCraft."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+autotests = false
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+contactscraft-core.workspace = true
+contactscraft-engine.workspace = true
+craft-i18n.workspace = true
+craft-theme.workspace = true
+craft-ui.workspace = true
+egui.workspace = true
+uuid.workspace = true

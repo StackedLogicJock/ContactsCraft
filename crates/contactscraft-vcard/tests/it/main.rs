@@ -1,0 +1,226 @@
+use std::fs;
+use std::path::PathBuf;
+
+use contactscraft_vcard::{
+    ParsedVcardEntry, VcardVersion, embed_vcard_photo, extract_addressbook_home_href,
+    extract_principal_href, extract_vcard_photo, is_group_vcard, normalize_icloud_uid,
+    parse_carddav_multistatus, parse_csv, parse_signature, parse_vcard_entries, parse_vcards,
+    serialize_contact_vcard, serialize_group_vcard, stable_group_uuid, write_contacts_csv,
+};
+
+fn fixture_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures")
+        .join(name)
+}
+
+#[test]
+fn parses_sample_contacts_and_group_vcards() -> Result<(), Box<dyn std::error::Error>> {
+    let raw = fs::read_to_string(fixture_path("sample_contacts.vcf"))?;
+    let entries = parse_vcard_entries(&raw)?;
+
+    let mut contacts = Vec::new();
+    let mut groups = Vec::new();
+    for entry in entries {
+        match entry {
+            ParsedVcardEntry::Contact(c) => contacts.push(*c),
+            ParsedVcardEntry::Group(g) => groups.push(g),
+        }
+    }
+
+    assert_eq!(contacts.len(), 2);
+    assert_eq!(groups.len(), 1);
+
+    let ada = &contacts[0];
+    assert_eq!(ada.first_name, "Ada");
+    assert_eq!(ada.last_name, "Lovelace");
+    assert_eq!(ada.company.as_deref(), Some("Analytical Engines Ltd"));
+    assert_eq!(ada.title.as_deref(), Some("Chief Mathematician"));
+    assert_eq!(ada.emails.len(), 1);
+    assert_eq!(ada.emails[0].label, "Work");
+    assert_eq!(ada.emails[0].email, "ada@example.org");
+    assert_eq!(ada.phones.len(), 1);
+    assert_eq!(ada.addresses.len(), 1);
+    assert_eq!(ada.addresses[0].city.as_deref(), Some("London"));
+    assert!(
+        ada.notes
+            .as_deref()
+            .is_some_and(|n| n.contains("folded continuation") && n.contains(", with comma"))
+    );
+    assert!(ada.photo.is_some());
+
+    let grace = &contacts[1];
+    assert_eq!(grace.first_name, "Grace");
+    assert_eq!(grace.last_name, "Hopper");
+    assert!(
+        grace
+            .photo
+            .as_ref()
+            .is_some_and(|p| p.media_type == "image/png")
+    );
+
+    let group = &groups[0];
+    assert_eq!(group.name, "Engineering Team");
+    assert_eq!(group.member_uids.len(), 2);
+    assert!(is_group_vcard(&group.raw_vcard));
+    Ok(())
+}
+
+#[test]
+fn vcard_round_trip_and_photo_embed() -> Result<(), Box<dyn std::error::Error>> {
+    let raw = fs::read_to_string(fixture_path("sample_contacts.vcf"))?;
+    let contacts = parse_vcards(&raw)?;
+    let ada = &contacts[0];
+
+    let v3 = serialize_contact_vcard(ada, VcardVersion::V3_0);
+    let reparsed_v3 = parse_vcards(&v3)?;
+    assert_eq!(reparsed_v3.len(), 1);
+    assert_eq!(reparsed_v3[0].first_name, ada.first_name);
+    assert_eq!(reparsed_v3[0].emails[0].email, ada.emails[0].email);
+    assert_eq!(reparsed_v3[0].notes, ada.notes);
+
+    let v4 = serialize_contact_vcard(ada, VcardVersion::V4_0);
+    assert!(v4.contains("VERSION:4.0"));
+    assert!(v4.contains("PHOTO:data:"));
+
+    let with_new_photo = embed_vcard_photo(&v3, b"fake-jpeg-bytes");
+    let extracted =
+        extract_vcard_photo(&with_new_photo).ok_or("expected embedded photo to round-trip")?;
+    assert_eq!(extracted.bytes, b"fake-jpeg-bytes");
+
+    let group_vcard = serialize_group_vcard(
+        "33333333-3333-4333-8333-333333333333",
+        "Core Team",
+        &["11111111-1111-4111-8111-111111111111".to_owned()],
+    );
+    assert!(is_group_vcard(&group_vcard));
+    let parsed_group = parse_vcard_entries(&group_vcard)?;
+    assert!(matches!(
+        parsed_group.first(),
+        Some(ParsedVcardEntry::Group(g)) if g.name == "Core Team" && g.member_uids.len() == 1
+    ));
+    Ok(())
+}
+
+#[test]
+fn icloud_uid_normalization_is_deterministic_uuidv4() -> Result<(), Box<dyn std::error::Error>> {
+    let existing_v4 = "11111111-1111-4111-8111-111111111111";
+    assert_eq!(normalize_icloud_uid(Some(existing_v4)), existing_v4);
+
+    let normalized_a = normalize_icloud_uid(Some("legacy-uid-42"));
+    let normalized_b = normalize_icloud_uid(Some("legacy-uid-42"));
+    assert_eq!(normalized_a, normalized_b);
+    let parsed = uuid::Uuid::parse_str(&normalized_a)?;
+    assert_eq!(parsed.get_version_num(), 4);
+
+    assert_eq!(
+        stable_group_uuid(Some("team-alpha"), "Team Alpha"),
+        stable_group_uuid(Some("team-alpha"), "Different Name")
+    );
+    Ok(())
+}
+
+#[test]
+fn duplicate_uids_in_single_vcf_are_reassigned() -> Result<(), Box<dyn std::error::Error>> {
+    let vcf = "\
+BEGIN:VCARD
+VERSION:3.0
+UID:11111111-1111-4111-8111-111111111111
+FN:One Example
+EMAIL:one@example.com
+END:VCARD
+BEGIN:VCARD
+VERSION:3.0
+UID:11111111-1111-4111-8111-111111111111
+FN:Two Example
+EMAIL:two@example.com
+END:VCARD
+";
+    let parsed = parse_vcards(vcf)?;
+    assert_eq!(parsed.len(), 2);
+    assert_ne!(parsed[0].uid, parsed[1].uid);
+    Ok(())
+}
+
+#[test]
+fn carddav_multistatus_and_hostile_dtd_rejection() -> Result<(), Box<dyn std::error::Error>> {
+    let xml = fs::read(fixture_path("sample_carddav_multistatus.xml"))?;
+    let resources = parse_carddav_multistatus(&xml)?;
+    assert_eq!(resources.len(), 2);
+    assert!(resources[0].is_addressbook);
+    assert_eq!(resources[0].ctag.as_deref(), Some("ctag-synthetic-42"));
+    assert_eq!(resources[1].etag.as_deref(), Some("etag-abc-123"));
+    assert!(resources[1].address_data.is_some());
+    // 404 propstat displayname must be ignored.
+    assert!(resources[1].display_name.is_none());
+
+    let discovery_xml = br#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">
+  <d:response>
+    <d:href>/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:current-user-principal><d:href>/123/principal/</d:href></d:current-user-principal>
+        <card:addressbook-home-set><d:href>/123/carddavhome/</d:href></card:addressbook-home-set>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+    assert_eq!(
+        extract_principal_href(discovery_xml)?.as_deref(),
+        Some("/123/principal/")
+    );
+    assert_eq!(
+        extract_addressbook_home_href(discovery_xml)?.as_deref(),
+        Some("/123/carddavhome/")
+    );
+
+    let hostile = br#"<!DOCTYPE foo [<!ENTITY xxe "boom">]><d:multistatus xmlns:d="DAV:"/>"#;
+    assert!(parse_carddav_multistatus(hostile).is_err());
+    Ok(())
+}
+
+#[test]
+fn linkedin_csv_import_and_csv_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+    let raw = fs::read_to_string(fixture_path("sample_linkedin_connections.csv"))?;
+    let contacts = parse_csv(&raw)?;
+    assert_eq!(contacts.len(), 3);
+    assert_eq!(contacts[0].first_name, "Elena");
+    assert_eq!(contacts[0].last_name, "Rostova");
+    assert_eq!(contacts[0].company.as_deref(), Some("Northstar Systems"));
+    assert!(contacts[0].groups.contains(&"LinkedIn".to_owned()));
+    assert!(
+        contacts[0]
+            .notes
+            .as_deref()
+            .is_some_and(|n| n.contains("Connected on LinkedIn: 15 Nov 2024"))
+    );
+    assert!(contacts[2].emails.is_empty());
+
+    let exported = write_contacts_csv(&contacts);
+    let reparsed = parse_csv(&exported)?;
+    assert_eq!(reparsed.len(), 3);
+    assert_eq!(reparsed[0].emails[0].email, contacts[0].emails[0].email);
+    Ok(())
+}
+
+#[test]
+fn smart_fill_signature_parser_extracts_fields() -> Result<(), Box<dyn std::error::Error>> {
+    let sig = "\
+Best regards,
+Jordan Mercer
+VP of Operations | Northwind Dynamics
+jordan.mercer@example.com
++1 (415) 555-0192
+";
+    let parsed = parse_signature(sig);
+    assert_eq!(parsed.first_name.as_deref(), Some("Jordan"));
+    assert_eq!(parsed.last_name.as_deref(), Some("Mercer"));
+    assert_eq!(parsed.title.as_deref(), Some("VP of Operations"));
+    assert_eq!(parsed.company.as_deref(), Some("Northwind Dynamics"));
+    assert_eq!(parsed.emails.len(), 1);
+    assert_eq!(parsed.phones.len(), 1);
+    assert_eq!(parsed.phones[0].number, "+14155550192");
+    Ok(())
+}

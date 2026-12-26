@@ -1,8 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=ContactsCraft
-Comment=Local-first contact manager, multi-provider sync bridge, and backup hub
-Exec=contactscraft
-Terminal=false
-Categories=Office;ContactManagement;
-StartupNotify=true

@@ -1,3 +1,0 @@
-# ShellCheck configuration for ContactsCraft packaging scripts
-shell=bash
-disable=SC1091

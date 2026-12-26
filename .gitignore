@@ -1,4 +1,9 @@
-# Python / Bridge
+# Rust / Cargo
+target/
+dist/
+**/*.rs.bk
+
+# Legacy Python / Bridge (preserve local state & venv untouched)
 bridge/.venv/
 bridge/.state/
 bridge/.state/avatars/
@@ -7,7 +12,7 @@ __pycache__/
 *.sqlite*
 *.db
 
-# Frontend / Node
+# Frontend / Node (legacy)
 app/node_modules/
 app/dist/
 app/.vite/
@@ -19,10 +24,13 @@ app/.vite/
 bridge/.env
 bridge/credentials.json
 bridge/token.json
+m365_token_cache.json
 
 # Contact Exports, Backups & Diagnostics
 *.vcf
 *.csv
+!tests/fixtures/*.csv
+!tests/fixtures/*.vcf
 !bridge/tests/fixtures/*.csv
 *diagnostics*.txt
 

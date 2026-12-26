@@ -1,0 +1,180 @@
+//! Desktop GUI entrypoint for ContactsCraft with background sync and optional system tray.
+
+mod background;
+mod tray;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::Parser;
+use contactscraft_engine::{Command, Engine, ExportFormat, FileCredentialStore};
+use contactscraft_ui::{ContactsCraftApp, HostAction};
+use eframe::egui::ViewportCommand;
+
+use crate::background::{BackgroundSyncEvent, BackgroundSyncHandle};
+use crate::tray::{DesktopTray, TrayAction};
+
+#[derive(Debug, Parser)]
+#[command(name = "contactscraft", version, about = "ContactsCraft desktop app")]
+struct Cli {
+    /// Path to SQLite hub database (defaults to OS app data directory).
+    #[arg(long)]
+    db: Option<PathBuf>,
+    /// Directory for partitioned `.vcf` backup snapshots.
+    #[arg(long = "backup-dir")]
+    backup_dir: Option<PathBuf>,
+}
+
+struct DesktopShell {
+    app: ContactsCraftApp,
+    bg_sync: BackgroundSyncHandle,
+    tray: Option<DesktopTray>,
+}
+
+impl DesktopShell {
+    fn handle_host_actions(&mut self) {
+        for action in self.app.take_host_actions() {
+            match action {
+                HostAction::TriggerSync { provider, force } => {
+                    self.bg_sync.trigger_sync(provider, force);
+                }
+                HostAction::PickImportFile => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Contacts", &["vcf", "csv"])
+                        .pick_file()
+                    {
+                        match self.app.dispatch(Command::ImportFile { path }) {
+                            Ok(_) => self.app.notify("Imported contacts file"),
+                            Err(err) => self.app.notify(err.to_string()),
+                        }
+                    }
+                }
+                HostAction::PickExportFile(format) => {
+                    let (label, ext) = match format {
+                        ExportFormat::Vcf => ("vCard", "vcf"),
+                        ExportFormat::Csv => ("CSV", "csv"),
+                    };
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter(label, &[ext])
+                        .set_file_name(format!("contactscraft-export.{ext}"))
+                        .save_file()
+                    {
+                        match self.app.dispatch(Command::ExportFile { path, format }) {
+                            Ok(_) => self.app.notify("Exported contacts file"),
+                            Err(err) => self.app.notify(err.to_string()),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_background_events(&mut self) {
+        for evt in self.bg_sync.poll_events() {
+            match evt {
+                BackgroundSyncEvent::Started => {
+                    self.app.set_sync_running(true);
+                    self.app.notify("Syncing accounts...");
+                }
+                BackgroundSyncEvent::Completed(msg) => {
+                    self.app.set_sync_running(false);
+                    self.app.refresh();
+                    self.app.notify(msg);
+                }
+                BackgroundSyncEvent::Error(err) => {
+                    self.app.set_sync_running(false);
+                    self.app.notify(err);
+                }
+            }
+        }
+    }
+
+    fn poll_tray(&mut self, ctx: &eframe::egui::Context) {
+        let Some(tray) = &self.tray else {
+            return;
+        };
+        for action in tray.poll_actions() {
+            match action {
+                TrayAction::ShowWindow => {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                TrayAction::SyncNow => {
+                    self.bg_sync.trigger_sync(None, false);
+                }
+                TrayAction::Quit => {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for DesktopShell {
+    fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_tray(&ctx);
+        self.poll_background_events();
+        self.app.render(ui);
+        self.handle_host_actions();
+    }
+}
+
+fn default_data_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("ContactsCraft")
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let base = default_data_dir();
+    let db_path = cli.db.unwrap_or_else(|| base.join("hub.db"));
+    let backup_dir = cli.backup_dir.unwrap_or_else(|| base.join("backups"));
+    let creds_path = db_path.parent().map_or_else(
+        || base.join("credentials.json"),
+        |p| p.join("credentials.json"),
+    );
+
+    let engine = match Engine::open(
+        &db_path,
+        backup_dir.clone(),
+        None,
+        Box::new(FileCredentialStore::new(creds_path.clone())),
+    ) {
+        Ok(e) => e,
+        Err(err) => {
+            eprintln!("contactscraft failed to open store: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("ContactsCraft")
+            .with_min_inner_size([960.0, 620.0])
+            .with_inner_size([1240.0, 780.0]),
+        ..eframe::NativeOptions::default()
+    };
+
+    let result = eframe::run_native(
+        "ContactsCraft",
+        options,
+        Box::new(move |_cc| {
+            let bg_sync = BackgroundSyncHandle::spawn(db_path, backup_dir, creds_path);
+            let tray = DesktopTray::try_new();
+            Ok(Box::new(DesktopShell {
+                app: ContactsCraftApp::new(engine),
+                bg_sync,
+                tray,
+            }))
+        }),
+    );
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("contactscraft failed to start: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}

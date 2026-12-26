@@ -1,0 +1,28 @@
+[package]
+name = "contactscraft-core"
+description = "Canonical contact schema, isolation policy, deduplication, hygiene, dry-run diff planner, trash retention, and snapshot primitives for ContactsCraft."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+autotests = false
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+contactscraft-vcard.workspace = true
+craft-atomic.workspace = true
+hex.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

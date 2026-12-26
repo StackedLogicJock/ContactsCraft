@@ -1,0 +1,32 @@
+[package]
+name = "contactscraft-sync"
+description = "Async provider connectors (Google People API, Apple iCloud CardDAV, Microsoft 365 Graph API) and 3-way baseline sync engine for ContactsCraft."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+autotests = false
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+contactscraft-core.workspace = true
+contactscraft-vcard.workspace = true
+hex.workspace = true
+image.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true

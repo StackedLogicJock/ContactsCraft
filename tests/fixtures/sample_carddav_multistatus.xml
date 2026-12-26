@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav" xmlns:cs="http://calendarserver.org/ns/">
+  <d:response>
+    <d:href>/carddav/addressbooks/user/card/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype>
+          <d:collection/>
+          <card:addressbook/>
+        </d:resourcetype>
+        <d:displayname>Primary</d:displayname>
+        <cs:getctag>ctag-synthetic-42</cs:getctag>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/carddav/addressbooks/user/card/11111111-1111-4111-8111-111111111111.vcf</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:getetag>"etag-abc-123"</d:getetag>
+        <card:address-data>BEGIN:VCARD
+VERSION:3.0
+UID:11111111-1111-4111-8111-111111111111
+N:Lovelace;Ada;;;
+FN:Ada Lovelace
+EMAIL;TYPE=INTERNET,WORK:ada@example.org
+END:VCARD</card:address-data>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+    <d:propstat>
+      <d:prop>
+        <d:displayname/>
+      </d:prop>
+      <d:status>HTTP/1.1 404 Not Found</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>

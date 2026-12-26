@@ -1,0 +1,31 @@
+[package]
+name = "contactscraft-engine"
+description = "Command-first application engine, SQLite storage, automation root sandboxing, and credential store for ContactsCraft."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+autotests = false
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+contactscraft-core.workspace = true
+contactscraft-sync.workspace = true
+contactscraft-vcard.workspace = true
+craft-atomic.workspace = true
+craft-settings.workspace = true
+dirs.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true

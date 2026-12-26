@@ -1,0 +1,175 @@
+use contactscraft_core::{
+    AccountConfig, AccountProfile, BackupProvider, BackupReason, CanonicalContact, EmailEntry,
+    GroupProviderKind, PhoneEntry, ProviderKind, SyncDirection,
+};
+use contactscraft_engine::{Command, CommandOutput, Engine};
+use contactscraft_ui::{
+    ActiveModal, Catalog, ContactDraft, ContactsCraftApp, NavSection, RowDensity, resolve_palette,
+};
+use craft_theme::Mode;
+use egui::{Context, RawInput, Rect, pos2, vec2};
+use uuid::Uuid;
+
+fn seeded_app() -> Result<ContactsCraftApp, Box<dyn std::error::Error>> {
+    let mut app = ContactsCraftApp::new(Engine::new());
+    let c1 = CanonicalContact {
+        id: Uuid::new_v4(),
+        first_name: "Ada".to_owned(),
+        last_name: "Lovelace".to_owned(),
+        company: Some("Analytical Engines".to_owned()),
+        title: Some("Chief Mathematician".to_owned()),
+        emails: vec![EmailEntry {
+            label: "Work".to_owned(),
+            email: "ada@example.org".to_owned(),
+        }],
+        phones: vec![PhoneEntry {
+            label: "Mobile".to_owned(),
+            number: "(415) 555-0101".to_owned(),
+            country_code: None,
+        }],
+        pinned: true,
+        ..CanonicalContact::default()
+    };
+    let c2 = CanonicalContact {
+        id: Uuid::new_v4(),
+        first_name: "Ada".to_owned(),
+        last_name: "Lovelace".to_owned(),
+        emails: vec![EmailEntry {
+            label: "Other".to_owned(),
+            email: "ada@example.org".to_owned(),
+        }],
+        ..CanonicalContact::default()
+    };
+    let c3 = CanonicalContact {
+        id: Uuid::new_v4(),
+        first_name: "Grace".to_owned(),
+        last_name: "Hopper".to_owned(),
+        company: Some("Compiler Systems".to_owned()),
+        ..CanonicalContact::default()
+    };
+
+    app.dispatch(Command::CreateContact {
+        contact: Box::new(c1),
+    })?;
+    app.dispatch(Command::CreateContact {
+        contact: Box::new(c2),
+    })?;
+    app.dispatch(Command::CreateContact {
+        contact: Box::new(c3.clone()),
+    })?;
+    app.dispatch(Command::DeleteContact { id: c3.id })?;
+    app.dispatch(Command::CreateGroup {
+        name: "Core".to_owned(),
+        provider: GroupProviderKind::All,
+        member_ids: Vec::new(),
+    })?;
+    app.dispatch(Command::CreateBackup {
+        provider: BackupProvider::Unified,
+        reason: BackupReason::Manual,
+    })?;
+    app.dispatch(Command::AddAccount {
+        account: AccountConfig {
+            id: "google-main".to_owned(),
+            name: "Main Google".to_owned(),
+            provider: ProviderKind::Google,
+            enabled: true,
+            sync_direction: SyncDirection::TwoWay,
+            auto_sync_minutes: 15,
+            account_profile: AccountProfile::All,
+            scoped_groups: Vec::new(),
+            last_error: None,
+        },
+    })?;
+    Ok(app)
+}
+
+fn render_once(ctx: &Context, app: &mut ContactsCraftApp) {
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+        ..RawInput::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| {
+        app.render(ui);
+    });
+    output.textures_delta.clear();
+}
+
+#[test]
+fn app_shell_initializes_from_engine() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = ContactsCraftApp::new(Engine::new());
+    assert!(app.status_line().contains("ContactsCraft"));
+    let out = app.dispatch(Command::SyncPreview)?;
+    assert!(matches!(out, CommandOutput::SyncPreview(plan) if plan.total == 0));
+    Ok(())
+}
+
+#[test]
+fn english_catalog_parses_cleanly_via_craft_i18n() -> Result<(), Box<dyn std::error::Error>> {
+    let catalog = Catalog::english();
+    assert!(
+        catalog.parse_problems().is_empty(),
+        "catalog parse problems: {:?}",
+        catalog.parse_problems()
+    );
+    assert_eq!(catalog.tr("All Contacts"), "All Contacts");
+    assert_eq!(catalog.tr("Untranslated Fallback"), "Untranslated Fallback");
+    Ok(())
+}
+
+#[test]
+fn craft_theme_resolves_light_and_dark_palettes() -> Result<(), Box<dyn std::error::Error>> {
+    let light = resolve_palette(Mode::Light, RowDensity::Comfy);
+    let dark = resolve_palette(Mode::Dark, RowDensity::Compact);
+    assert_ne!(light.bg, dark.bg);
+    assert_ne!(light.text, dark.text);
+    Ok(())
+}
+
+#[test]
+fn headless_egui_renders_all_views_and_modals() -> Result<(), Box<dyn std::error::Error>> {
+    let ctx = Context::default();
+    let mut app = seeded_app()?;
+
+    // Contacts table (Comfy & Compact, A–Z filter, Inspector open)
+    render_once(&ctx, &mut app);
+    app.ui_state_mut().density = RowDensity::Compact;
+    app.ui_state_mut().letter_filter = Some('A');
+    app.ui_state_mut().inspector = Some(ContactDraft::new_empty());
+    render_once(&ctx, &mut app);
+    app.ui_state_mut().inspector = None;
+    app.ui_state_mut().letter_filter = None;
+
+    // All primary views
+    for nav in [
+        NavSection::Pinned,
+        NavSection::SyncSources,
+        NavSection::Backups,
+        NavSection::Trash,
+        NavSection::Activity,
+        NavSection::AllContacts,
+    ] {
+        app.set_nav(nav);
+        render_once(&ctx, &mut app);
+    }
+
+    // All modals
+    for modal in [
+        ActiveModal::MergeAndFix,
+        ActiveModal::DryRunPreview,
+        ActiveModal::SmartFill,
+        ActiveModal::BulkEdit,
+        ActiveModal::CreateGroup,
+        ActiveModal::SmartFilterEditor,
+        ActiveModal::CommandPalette,
+        ActiveModal::AddAccount,
+        ActiveModal::None,
+    ] {
+        app.open_modal(modal);
+        render_once(&ctx, &mut app);
+    }
+
+    assert!(!app.ui_state().duplicates.is_empty());
+    assert!(!app.ui_state().trash.is_empty());
+    assert!(!app.ui_state().backups.is_empty());
+    Ok(())
+}

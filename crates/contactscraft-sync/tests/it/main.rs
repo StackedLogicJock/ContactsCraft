@@ -1,0 +1,613 @@
+use std::collections::{BTreeMap, HashMap};
+use std::io::Cursor;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::Utc;
+use contactscraft_core::{
+    AccountConfig, AccountProfile, CanonicalContact, ContactProfile, EmailEntry,
+    MASS_DELETE_THRESHOLD, PhoneEntry, ProviderKind, ProviderLink, SyncDirection,
+};
+use contactscraft_sync::{
+    BoxFuture, GoogleConnector, HubState, HubSyncEngine, ICloudConnector, LoopbackOAuthListener,
+    M365Connector, PkcePair, ProviderClient, ProviderCredentials, PullResult, PushResult,
+    RemoteContactRecord, SyncError, SyncRunParams, V1Provider, build_google_auth_url,
+    build_m365_auth_url, extract_google_contact_source_etag, find_existing_google_match,
+    graph_json_to_record, is_system_group_resource, prepare_icloud_photo_jpeg,
+    prepare_m365_photo_jpeg,
+};
+use image::{ImageFormat, Rgb, RgbImage};
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+fn tiny_png_bytes(width: u32, height: u32) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut img = RgbImage::new(width, height);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        *px = Rgb([(x % 255) as u8, (y % 255) as u8, 128]);
+    }
+    let mut buf = Vec::new();
+    img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)?;
+    Ok(buf)
+}
+
+async fn spawn_mock_server(
+    handler: impl Fn(String, String) -> (u16, String, String, Vec<(String, String)>)
+    + Send
+    + Sync
+    + 'static,
+) -> Result<(String, Arc<Mutex<Vec<String>>>), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen);
+    let handler = Arc::new(handler);
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 65_536];
+            let Ok(n) = sock.read(&mut buf).await else {
+                continue;
+            };
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let first_line = req.lines().next().unwrap_or("").to_owned();
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("").to_owned();
+            let path = parts.next().unwrap_or("").to_owned();
+            if let Ok(mut guard) = seen_clone.lock() {
+                guard.push(format!("{method} {path}"));
+            }
+            let (status, content_type, body, extra_headers) = handler(method, path);
+            let mut resp = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            for (k, v) in extra_headers {
+                resp.push_str(&format!("{k}: {v}\r\n"));
+            }
+            resp.push_str("\r\n");
+            resp.push_str(&body);
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    Ok((format!("http://127.0.0.1:{port}"), seen))
+}
+
+fn oauth_creds() -> ProviderCredentials {
+    ProviderCredentials::OAuth2 {
+        client_id: "synthetic-client".to_owned(),
+        client_secret: None,
+        tenant_id: Some("common".to_owned()),
+        access_token: "synthetic-token".to_owned(),
+        refresh_token: Some("synthetic-refresh".to_owned()),
+        expires_at: Some(Utc::now() + chrono::Duration::hours(1)),
+        email: Some("user@example.com".to_owned()),
+    }
+}
+
+#[test]
+fn v1_providers_and_photo_sizing() -> Result<(), Box<dyn std::error::Error>> {
+    let kinds: Vec<ProviderKind> = V1Provider::all()
+        .into_iter()
+        .map(V1Provider::as_provider_kind)
+        .collect();
+    assert!(kinds.contains(&ProviderKind::Google));
+    assert!(kinds.contains(&ProviderKind::ICloud));
+    assert!(kinds.contains(&ProviderKind::M365));
+
+    let png = tiny_png_bytes(800, 600)?;
+    let icloud_jpeg = prepare_icloud_photo_jpeg(&png)?;
+    assert!(icloud_jpeg.len() <= 135_000);
+
+    let m365_jpeg = prepare_m365_photo_jpeg(&png)?;
+    let decoded = image::load_from_memory(&m365_jpeg)?;
+    assert!(decoded.width() <= 512 && decoded.height() <= 512);
+    Ok(())
+}
+
+#[test]
+fn google_etag_and_system_group_rules() -> Result<(), Box<dyn std::error::Error>> {
+    let person = json!({
+        "metadata": {
+            "sources": [
+                { "type": "PROFILE", "etag": "profile-etag-wrong" },
+                { "type": "CONTACT", "etag": "contact-etag-right" }
+            ]
+        }
+    });
+    assert_eq!(
+        extract_google_contact_source_etag(&person).as_deref(),
+        Some("contact-etag-right")
+    );
+    assert!(is_system_group_resource("contactGroups/myContacts"));
+    assert!(!is_system_group_resource("contactGroups/user123"));
+
+    let existing = vec![RemoteContactRecord {
+        remote_id: "people/42".to_owned(),
+        phones: vec![PhoneEntry {
+            label: "Mobile".to_owned(),
+            number: "+14155550199".to_owned(),
+            country_code: None,
+        }],
+        ..RemoteContactRecord::default()
+    }];
+    let cand = CanonicalContact {
+        first_name: "Casey".to_owned(),
+        last_name: "Example".to_owned(),
+        phones: vec![PhoneEntry {
+            label: "Mobile".to_owned(),
+            number: "(415) 555-0199".to_owned(),
+            country_code: None,
+        }],
+        ..CanonicalContact::default()
+    };
+    assert_eq!(
+        find_existing_google_match(&cand, &existing).as_deref(),
+        Some("people/42")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn google_connector_pull_update_delete_and_photo() -> Result<(), Box<dyn std::error::Error>> {
+    let (base, seen) = spawn_mock_server(|method, path| {
+        if method == "GET" && path.starts_with("/people/me/connections") {
+            let body = json!({
+                "connections": [{
+                    "resourceName": "people/101",
+                    "metadata": { "sources": [{ "type": "CONTACT", "etag": "etag-101" }] },
+                    "names": [{ "givenName": "Ada", "familyName": "Lovelace" }],
+                    "emailAddresses": [{ "value": "ada@example.org", "type": "work" }]
+                }],
+                "nextSyncToken": "tok-1"
+            })
+            .to_string();
+            return (200, "application/json".to_owned(), body, Vec::new());
+        }
+        if method == "GET" && path.starts_with("/contactGroups") {
+            let body = json!({
+                "contactGroups": [
+                    { "resourceName": "contactGroups/myContacts", "groupType": "SYSTEM_CONTACT_GROUP", "name": "My Contacts" },
+                    { "resourceName": "contactGroups/vip", "groupType": "USER_CONTACT_GROUP", "name": "VIP" }
+                ]
+            })
+            .to_string();
+            return (200, "application/json".to_owned(), body, Vec::new());
+        }
+        if method == "POST" && path == "/people:batchUpdateContacts" {
+            let body = json!({
+                "updateResult": {
+                    "people/101": { "person": { "metadata": { "sources": [{ "type": "CONTACT", "etag": "etag-102" }] } } }
+                }
+            })
+            .to_string();
+            return (200, "application/json".to_owned(), body, Vec::new());
+        }
+        if method == "POST" && path == "/people:batchDeleteContacts" {
+            return (500, "application/json".to_owned(), "{}".to_owned(), Vec::new());
+        }
+        if method == "PATCH" && path.ends_with(":updateContactPhoto") {
+            return (200, "application/json".to_owned(), "{}".to_owned(), Vec::new());
+        }
+        (404, "text/plain".to_owned(), "not found".to_owned(), Vec::new())
+    })
+    .await?;
+
+    let creds = oauth_creds();
+    let conn = GoogleConnector::new(&base).with_backoff_ms(vec![1]);
+
+    let pulled = conn.pull_connections(&creds, None).await?;
+    assert_eq!(pulled.records.len(), 1);
+    assert_eq!(pulled.records[0].etag.as_deref(), Some("etag-101"));
+    assert_eq!(pulled.groups.len(), 1);
+    assert_eq!(pulled.groups[0].name, "VIP");
+
+    // Non-2xx on batchDeleteContacts MUST surface an error.
+    let del_res = conn
+        .batch_delete_contacts(&creds, &["people/101".to_owned()])
+        .await;
+    assert!(del_res.is_err());
+
+    // Photo upload returns local hash to prevent re-encoding loops.
+    let av_hash = conn
+        .update_contact_photo(&creds, "people/101", b"fake-jpeg", Some("local-sha-1"))
+        .await?;
+    assert_eq!(av_hash.as_deref(), Some("local-sha-1"));
+
+    // Duplicate update keys are deduplicated before hitting batchUpdateContacts.
+    let etags = conn
+        .batch_update_contacts(
+            &creds,
+            &[
+                ("people/101".to_owned(), json!({"names": []})),
+                (
+                    "people/101".to_owned(),
+                    json!({"names": [{"givenName": "Ada"}]}),
+                ),
+            ],
+        )
+        .await?;
+    assert_eq!(
+        etags.get("people/101").and_then(|v| v.as_deref()),
+        Some("etag-102")
+    );
+    assert!(seen.lock().ok().is_some_and(|v| v.len() >= 4));
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_carddav_pull_403_skip_and_404_recreate() -> Result<(), Box<dyn std::error::Error>> {
+    let calls = Arc::new(Mutex::new(0usize));
+    let calls_clone = Arc::clone(&calls);
+    let (base, _seen) = spawn_mock_server(move |method, path| {
+        if method == "REPORT" {
+            let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">
+  <d:response>
+    <d:href>/book/11111111-1111-4111-8111-111111111111.vcf</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:getetag>"etag-ic-1"</d:getetag>
+        <card:address-data>BEGIN:VCARD
+VERSION:3.0
+UID:11111111-1111-4111-8111-111111111111
+FN:Grace Hopper
+EMAIL:grace@example.net
+END:VCARD</card:address-data>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+            return (
+                207,
+                "application/xml".to_owned(),
+                xml.to_owned(),
+                Vec::new(),
+            );
+        }
+        if method == "PUT" && path.contains("forbidden") {
+            return (
+                403,
+                "text/plain".to_owned(),
+                "forbidden".to_owned(),
+                Vec::new(),
+            );
+        }
+        if method == "PUT" {
+            let mut count = 0usize;
+            if let Ok(mut g) = calls_clone.lock() {
+                *g += 1;
+                count = *g;
+            }
+            if path.contains("stale-missing") && count == 1 {
+                return (
+                    404,
+                    "text/plain".to_owned(),
+                    "missing".to_owned(),
+                    Vec::new(),
+                );
+            }
+            return (
+                201,
+                "text/plain".to_owned(),
+                String::new(),
+                vec![("ETag".to_owned(), "\"etag-ic-new\"".to_owned())],
+            );
+        }
+        (404, "text/plain".to_owned(), "nope".to_owned(), Vec::new())
+    })
+    .await?;
+
+    let creds = ProviderCredentials::AppPassword {
+        apple_id: "user@example.com".to_owned(),
+        app_password: "abcd-efgh-ijkl-mnop".to_owned(),
+    };
+    let conn = ICloudConnector::new(&base).with_addressbook_url(&format!("{base}/book"));
+
+    let pulled = conn.pull_addressbook(&creds).await?;
+    assert_eq!(pulled.records.len(), 1);
+    assert_eq!(pulled.records[0].first_name, "Grace");
+
+    let contact = CanonicalContact {
+        first_name: "Grace".to_owned(),
+        last_name: "Hopper".to_owned(),
+        avatar_bytes: Some(tiny_png_bytes(300, 300)?),
+        avatar_hash: Some("av-ic".to_owned()),
+        ..CanonicalContact::default()
+    };
+
+    // 403 skips cleanly without error.
+    let forbidden_link = ProviderLink {
+        provider: ProviderKind::ICloud,
+        remote_id: "/book/forbidden.vcf".to_owned(),
+        etag: None,
+        last_synced_hash: None,
+        last_synced_avatar_hash: None,
+        last_pushed_photo_hash: None,
+        last_pushed_at: None,
+        raw_vcard: None,
+        read_only: false,
+        read_only_reason: None,
+        metadata: BTreeMap::new(),
+    };
+    let skipped = conn
+        .push_contact(&creds, &contact, Some(&forbidden_link))
+        .await?;
+    assert!(skipped.skipped);
+
+    // 404 falls back to canonical UUIDv4 PUT.
+    let missing_link = ProviderLink {
+        remote_id: "/book/stale-missing.vcf".to_owned(),
+        ..forbidden_link
+    };
+    let recreated = conn
+        .push_contact(&creds, &contact, Some(&missing_link))
+        .await?;
+    assert!(!recreated.skipped);
+    assert_eq!(recreated.etag.as_deref(), Some("etag-ic-new"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn m365_graph_pull_categories_push_and_photo() -> Result<(), Box<dyn std::error::Error>> {
+    let (base, seen) = spawn_mock_server(|method, path| {
+        if method == "GET" && path.starts_with("/me/contacts") {
+            let body = json!({
+                "value": [{
+                    "id": "m365-1",
+                    "@odata.etag": "W/\"etag-m1\"",
+                    "givenName": "Elena",
+                    "surname": "Rostova",
+                    "emailAddresses": [{ "address": "elena@example.io" }],
+                    "categories": ["Partners"]
+                }]
+            })
+            .to_string();
+            return (200, "application/json".to_owned(), body, Vec::new());
+        }
+        if method == "PATCH" && path == "/me/contacts/m365-1" {
+            let body = json!({ "@odata.etag": "W/\"etag-m2\"" }).to_string();
+            return (200, "application/json".to_owned(), body, Vec::new());
+        }
+        if method == "PUT" && path == "/me/contacts/m365-1/photo/$value" {
+            return (200, "text/plain".to_owned(), String::new(), Vec::new());
+        }
+        (404, "text/plain".to_owned(), "nope".to_owned(), Vec::new())
+    })
+    .await?;
+
+    let creds = oauth_creds();
+    let conn = M365Connector::new(&base);
+
+    let pulled = conn.pull_contacts(&creds).await?;
+    assert_eq!(pulled.records.len(), 1);
+    assert_eq!(pulled.groups.len(), 1);
+    assert_eq!(pulled.groups[0].name, "Partners");
+    assert!(
+        graph_json_to_record(&json!({"id": "x", "givenName": "Test"}))
+            .is_some_and(|r| r.remote_id == "x")
+    );
+
+    let contact = CanonicalContact {
+        first_name: "Elena".to_owned(),
+        last_name: "Rostova".to_owned(),
+        emails: vec![EmailEntry {
+            label: "Work".to_owned(),
+            email: "elena@example.io".to_owned(),
+        }],
+        avatar_bytes: Some(tiny_png_bytes(600, 600)?),
+        avatar_hash: Some("av-m365".to_owned()),
+        ..CanonicalContact::default()
+    };
+
+    // Pre-matches existing Graph record by email instead of calling POST.
+    let pushed = conn
+        .push_contact(
+            &creds,
+            &contact,
+            None,
+            &pulled.records,
+            &["Partners".to_owned()],
+        )
+        .await?;
+    assert_eq!(pushed.remote_id, "m365-1");
+    assert_eq!(pushed.synced_avatar_hash.as_deref(), Some("av-m365"));
+    assert!(seen.lock().ok().is_some_and(|v| {
+        v.iter()
+            .any(|r| r == "PUT /me/contacts/m365-1/photo/$value")
+    }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn oauth_pkce_loopback_validates_state() -> Result<(), Box<dyn std::error::Error>> {
+    let pkce = PkcePair::generate();
+    assert!(
+        build_google_auth_url("cid", "http://localhost:8080/callback", &pkce)?.contains("S256")
+    );
+    assert!(
+        build_m365_auth_url("cid", "common", "http://localhost:8080/callback", &pkce)?
+            .contains("Contacts.ReadWrite")
+    );
+
+    let listener = LoopbackOAuthListener::bind().await?;
+    let redirect = listener.redirect_uri().to_owned();
+    let expected_state = pkce.state.clone();
+    let server = tokio::spawn(async move {
+        listener
+            .wait_for_code(&expected_state, Duration::from_secs(5))
+            .await
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("{redirect}?code=auth-code-99&state={}", pkce.state))
+        .send()
+        .await?;
+    assert_eq!(resp.status().as_u16(), 200);
+    let code = server.await??;
+    assert_eq!(code, "auth-code-99");
+    Ok(())
+}
+
+struct FakeProvider {
+    pull_result: PullResult,
+    pushed: Arc<Mutex<Vec<String>>>,
+}
+
+impl ProviderClient for FakeProvider {
+    fn provider(&self) -> ProviderKind {
+        ProviderKind::Google
+    }
+
+    fn pull<'a>(
+        &'a self,
+        _creds: &'a ProviderCredentials,
+        _sync_token: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PullResult, SyncError>> {
+        let res = self.pull_result.clone();
+        Box::pin(async move { Ok(res) })
+    }
+
+    fn push<'a>(
+        &'a self,
+        _creds: &'a ProviderCredentials,
+        contact: &'a CanonicalContact,
+        existing_link: Option<&'a ProviderLink>,
+        _existing_remote: &'a [RemoteContactRecord],
+        _group_names: &'a [String],
+    ) -> BoxFuture<'a, Result<PushResult, SyncError>> {
+        if let Ok(mut g) = self.pushed.lock() {
+            g.push(contact.first_name.clone());
+        }
+        let remote_id = existing_link
+            .map(|l| l.remote_id.clone())
+            .unwrap_or_else(|| format!("people/{}", contact.id));
+        let av_hash = contact.avatar_hash.clone();
+        Box::pin(async move {
+            Ok(PushResult {
+                remote_id,
+                etag: Some("etag-next".to_owned()),
+                raw_vcard: None,
+                conflict: false,
+                synced_avatar_hash: av_hash,
+                skipped: false,
+                skip_reason: None,
+                metadata: BTreeMap::new(),
+            })
+        })
+    }
+
+    fn delete_contact<'a>(
+        &'a self,
+        _creds: &'a ProviderCredentials,
+        _remote_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, SyncError>> {
+        Box::pin(async { Ok(true) })
+    }
+}
+
+#[tokio::test]
+async fn hub_sync_enforces_mass_delete_guard_and_isolation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let engine = HubSyncEngine::new();
+    let acc = AccountConfig {
+        id: "google-work".to_owned(),
+        name: "Work Google".to_owned(),
+        provider: ProviderKind::Google,
+        enabled: true,
+        sync_direction: SyncDirection::TwoWay,
+        auto_sync_minutes: 15,
+        account_profile: AccountProfile::Work,
+        scoped_groups: Vec::new(),
+        last_error: None,
+    };
+
+    let mut contacts = Vec::new();
+    let mut deleted_ids = Vec::new();
+    for i in 0..=MASS_DELETE_THRESHOLD {
+        let rid = format!("people/{i}");
+        let mut c = CanonicalContact {
+            id: Uuid::new_v4(),
+            first_name: format!("User{i}"),
+            profile: ContactProfile::Work,
+            ..CanonicalContact::default()
+        };
+        c.links.insert(
+            "google-work".to_owned(),
+            ProviderLink {
+                provider: ProviderKind::Google,
+                remote_id: rid.clone(),
+                etag: None,
+                last_synced_hash: None,
+                last_synced_avatar_hash: None,
+                last_pushed_photo_hash: None,
+                last_pushed_at: None,
+                raw_vcard: None,
+                read_only: false,
+                read_only_reason: None,
+                metadata: BTreeMap::new(),
+            },
+        );
+        contacts.push(c);
+        deleted_ids.push(rid);
+    }
+
+    let mut state = HubState {
+        contacts,
+        accounts: vec![acc],
+        ..HubState::default()
+    };
+    let pushed = Arc::new(Mutex::new(Vec::new()));
+    let mut connectors: HashMap<String, Arc<dyn ProviderClient>> = HashMap::new();
+    connectors.insert(
+        "google-work".to_owned(),
+        Arc::new(FakeProvider {
+            pull_result: PullResult {
+                deleted_remote_ids: deleted_ids,
+                ..PullResult::default()
+            },
+            pushed,
+        }),
+    );
+    let mut creds = HashMap::new();
+    creds.insert("google-work".to_owned(), oauth_creds());
+
+    let blocked = engine
+        .sync_with_connectors(
+            &mut state,
+            &connectors,
+            &creds,
+            SyncRunParams {
+                provider_filter: None,
+                force: false,
+                now: Utc::now(),
+            },
+        )
+        .await;
+    assert!(matches!(
+        blocked,
+        Err(SyncError::MassDeletionBlocked { .. })
+    ));
+    assert_eq!(state.contacts.len(), MASS_DELETE_THRESHOLD + 1);
+
+    let forced = engine
+        .sync_with_connectors(
+            &mut state,
+            &connectors,
+            &creds,
+            SyncRunParams {
+                provider_filter: None,
+                force: true,
+                now: Utc::now(),
+            },
+        )
+        .await?;
+    assert_eq!(forced.deleted, MASS_DELETE_THRESHOLD + 1);
+    assert!(state.contacts.is_empty());
+    Ok(())
+}
