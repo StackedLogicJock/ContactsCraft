@@ -1,5 +1,5 @@
-//! Toolbar, A–Z jump bar, per-column filter popovers, active filters bar, selection bar,
-//! inline cell editing, quick pin toggle, avatars, and virtualized sortable/resizable contact table.
+//! Sleek contact table with uppercase headers, per-column filter popovers, inline editing,
+//! provider/group pill badges, right-edge vertical A–Z index rail, and virtualized scrolling.
 
 use std::collections::HashMap;
 
@@ -7,20 +7,26 @@ use contactscraft_core::{
     AddressEntry, CanonicalContact, EmailEntry, MatchMode, PhoneEntry, SmartFilterField,
     SmartFilterOperator, SmartFilterRule,
 };
-use contactscraft_engine::{Command, ExportFormat};
-use egui::{ComboBox, CursorIcon, RichText, ScrollArea, Sense, TextEdit, Ui, Vec2};
+use contactscraft_engine::Command;
+use egui::{
+    Color32, CornerRadius, CursorIcon, Margin, Panel, RichText, ScrollArea, Sense, Stroke,
+    TextEdit, Ui, Vec2,
+};
 use uuid::Uuid;
 
 use crate::avatar::{AvatarCache, paint_avatar};
 use crate::i18n::Catalog;
 use crate::sidebar::contact_source_keys;
 use crate::state::{
-    ALL_COLUMNS, ActiveModal, ColumnFilterMode, ColumnId, ContactDraft, HostAction,
-    InlineEditState, NavSection, SortColumn, SortDir, UiState, format_contact_name,
+    ActiveModal, ColumnFilterMode, ColumnId, ContactDraft, HostAction, InlineEditState, NavSection,
+    SortColumn, SortDir, UiState, format_contact_name,
 };
-use crate::theme::{NameFormat, RowDensity, ThemeMode, ThemePalette};
+use crate::theme::{
+    NameFormat, RowDensity, ThemePalette, pill_badge, primary_button, provider_badge_style,
+    semibold_font,
+};
 
-/// Output emitted by the contact table / toolbar each frame.
+/// Output emitted by the contact table view each frame.
 #[derive(Default)]
 pub struct TableOutput {
     pub commands: Vec<Command>,
@@ -157,29 +163,23 @@ pub struct TableCtx<'a> {
     pub palette: &'a ThemePalette,
 }
 
-/// Render the top toolbar, A–Z jump bar, active filters, selection bar, and contact table.
+/// Render the sleek contact table with active filters, bulk selection bar, and right A–Z rail.
 pub fn render_contacts_view(
     ui: &mut Ui,
     state: &mut UiState,
     table_ctx: &mut TableCtx<'_>,
 ) -> TableOutput {
     let mut out = TableOutput::default();
-    render_toolbar(ui, state, table_ctx.catalog, table_ctx.palette, &mut out);
-    ui.add_space(4.0);
-    render_az_bar(ui, state);
+    let palette = *table_ctx.palette;
 
     if has_active_filters(state) {
-        ui.add_space(2.0);
-        render_active_filters_bar(ui, state, table_ctx.catalog, table_ctx.palette, &mut out);
+        render_active_filters_bar(ui, state, table_ctx.catalog, &palette, &mut out);
     }
     if !state.selected_ids.is_empty() {
-        ui.add_space(2.0);
-        render_selection_bar(ui, state, table_ctx.catalog, table_ctx.palette, &mut out);
+        render_selection_bar(ui, state, table_ctx.catalog, &palette, &mut out);
     }
 
-    ui.separator();
-    render_header_row(ui, state, table_ctx.palette);
-    ui.separator();
+    render_az_rail(ui, state, &palette);
 
     let rows: Vec<CanonicalContact> = filtered_contacts(state).into_iter().cloned().collect();
     let group_names: HashMap<Uuid, String> = state
@@ -188,27 +188,52 @@ pub fn render_contacts_view(
         .map(|g| (g.id, g.name.clone()))
         .collect();
 
-    let row_height = state.density.row_height();
-    let total_rows = rows.len();
-    if total_rows == 0 {
-        ui.add_space(24.0);
-        ui.centered_and_justified(|ui| {
-            ui.label(
-                RichText::new("No contacts match the current filter.")
-                    .color(table_ctx.palette.text_muted),
-            );
-        });
-        return out;
-    }
-
-    let ctx = ui.ctx().clone();
-    ScrollArea::vertical()
+    ScrollArea::horizontal()
         .auto_shrink([false, false])
-        .show_rows(ui, row_height, total_rows, |ui, range| {
-            for idx in range {
-                let contact = &rows[idx];
-                render_data_row(ui, &ctx, state, contact, &group_names, table_ctx, &mut out);
+        .show(ui, |ui| {
+            render_header_row(ui, state, &rows, &palette);
+
+            let row_height = state.density.row_height();
+            let total_rows = rows.len();
+            if total_rows == 0 {
+                ui.add_space(48.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("No contacts match the current view.")
+                            .font(semibold_font(14.0))
+                            .color(palette.text),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Clear active filters, adjust search, or add a new contact.")
+                            .small()
+                            .color(palette.text_muted),
+                    );
+                    ui.add_space(10.0);
+                    if primary_button(ui, table_ctx.catalog.tr("+ New"), &palette).clicked() {
+                        out.open_inspector = Some(ContactDraft::new_empty());
+                    }
+                });
+                return;
             }
+
+            let ctx = ui.ctx().clone();
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show_rows(ui, row_height, total_rows, |ui, range| {
+                    for idx in range {
+                        let contact = &rows[idx];
+                        render_data_row(
+                            ui,
+                            &ctx,
+                            state,
+                            contact,
+                            &group_names,
+                            table_ctx,
+                            &mut out,
+                        );
+                    }
+                });
         });
 
     out
@@ -246,71 +271,85 @@ fn render_active_filters_bar(
     palette: &ThemePalette,
     out: &mut TableOutput,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Filters:").small().color(palette.text_muted));
-        if !state.search_query.trim().is_empty() {
-            let label = format!("Search: {} ×", state.search_query.trim());
-            if ui.small_button(label).clicked() {
-                state.search_query.clear();
+    let bar = egui::Frame::NONE
+        .fill(palette.panel)
+        .stroke(Stroke::new(1.0, palette.divider))
+        .inner_margin(Margin::symmetric(14, 6));
+    bar.show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("ACTIVE FILTERS")
+                    .font(semibold_font(10.0))
+                    .color(palette.text_muted),
+            );
+            if !state.search_query.trim().is_empty() {
+                let label = format!("Search: {} ×", state.search_query.trim());
+                if ui.small_button(label).clicked() {
+                    state.search_query.clear();
+                }
             }
-        }
-        if let Some(letter) = state.letter_filter
-            && ui.small_button(format!("Letter: {letter} ×")).clicked()
-        {
-            state.letter_filter = None;
-        }
-        let mut remove_col = None;
-        for (&col, mode) in &state.column_filters {
-            let desc = match mode {
-                ColumnFilterMode::Present => "Present".to_owned(),
-                ColumnFilterMode::Missing => "Missing".to_owned(),
-                ColumnFilterMode::Contains(s) => format!("~\"{s}\""),
-            };
-            if ui
-                .small_button(format!("{}: {desc} ×", col.label()))
-                .clicked()
+            if let Some(letter) = state.letter_filter
+                && ui.small_button(format!("Letter: {letter} ×")).clicked()
             {
-                remove_col = Some(col);
+                state.letter_filter = None;
             }
-        }
-        if let Some(col) = remove_col {
-            state.column_filters.remove(&col);
-        }
-        if ui.small_button(catalog.tr("Clear All")).clicked() {
-            state.search_query.clear();
-            state.letter_filter = None;
-            state.column_filters.clear();
-        }
-        if !state.column_filters.is_empty()
-            && ui
-                .small_button(catalog.tr("Save as Smart Filter"))
-                .clicked()
-        {
-            let rules = state
-                .column_filters
-                .iter()
-                .map(|(&col, mode)| {
-                    let (operator, value) = match mode {
-                        ColumnFilterMode::Present => {
-                            (SmartFilterOperator::IsNotEmpty, String::new())
+            let mut remove_col = None;
+            for (&col, mode) in &state.column_filters {
+                let desc = match mode {
+                    ColumnFilterMode::Present => "Present".to_owned(),
+                    ColumnFilterMode::Missing => "Missing".to_owned(),
+                    ColumnFilterMode::Contains(s) => format!("~\"{s}\""),
+                };
+                if ui
+                    .small_button(format!("{}: {desc} ×", col.label()))
+                    .clicked()
+                {
+                    remove_col = Some(col);
+                }
+            }
+            if let Some(col) = remove_col {
+                state.column_filters.remove(&col);
+            }
+            if ui.small_button(catalog.tr("Clear All")).clicked() {
+                state.search_query.clear();
+                state.letter_filter = None;
+                state.column_filters.clear();
+            }
+            if !state.column_filters.is_empty()
+                && ui
+                    .small_button(catalog.tr("Save as Smart Filter"))
+                    .clicked()
+            {
+                let rules = state
+                    .column_filters
+                    .iter()
+                    .map(|(&col, mode)| {
+                        let (operator, value) = match mode {
+                            ColumnFilterMode::Present => {
+                                (SmartFilterOperator::IsNotEmpty, String::new())
+                            }
+                            ColumnFilterMode::Missing => {
+                                (SmartFilterOperator::IsEmpty, String::new())
+                            }
+                            ColumnFilterMode::Contains(s) => {
+                                (SmartFilterOperator::Contains, s.clone())
+                            }
+                        };
+                        SmartFilterRule {
+                            field: column_to_smart_field(col),
+                            operator,
+                            value,
                         }
-                        ColumnFilterMode::Missing => (SmartFilterOperator::IsEmpty, String::new()),
-                        ColumnFilterMode::Contains(s) => (SmartFilterOperator::Contains, s.clone()),
-                    };
-                    SmartFilterRule {
-                        field: column_to_smart_field(col),
-                        operator,
-                        value,
-                    }
-                })
-                .collect();
-            state.smart_filter_draft = crate::state::SmartFilterDraft {
-                name: String::new(),
-                match_mode: MatchMode::All,
-                rules,
-            };
-            out.open_modal = Some(ActiveModal::SmartFilterEditor);
-        }
+                    })
+                    .collect();
+                state.smart_filter_draft = crate::state::SmartFilterDraft {
+                    name: String::new(),
+                    match_mode: MatchMode::All,
+                    rules,
+                };
+                out.open_modal = Some(ActiveModal::SmartFilterEditor);
+            }
+        });
     });
 }
 
@@ -322,264 +361,213 @@ fn render_selection_bar(
     out: &mut TableOutput,
 ) {
     let count = state.selected_ids.len();
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(format!("{count} selected"))
-                .strong()
-                .color(palette.accent_text),
-        );
-        if ui.button(catalog.tr("Bulk Edit")).clicked() {
-            out.open_modal = Some(ActiveModal::BulkEdit);
-        }
-        if ui
-            .add_enabled(count >= 2, egui::Button::new(catalog.tr("Merge Selected")))
-            .clicked()
-        {
-            let ids: Vec<Uuid> = state.selected_ids.iter().copied().collect();
-            out.commands.push(Command::MergeContacts {
-                contact_ids: ids,
-                primary_id: None,
-                overrides: None,
-            });
-            state.selected_ids.clear();
-        }
-        if ui.button(catalog.tr("Delete Selected")).clicked() {
-            let ids: Vec<Uuid> = state.selected_ids.iter().copied().collect();
-            out.commands.push(Command::BulkDeleteContacts {
-                contact_ids: ids,
-                force: false,
-            });
-            state.selected_ids.clear();
-        }
-        if ui.small_button(catalog.tr("Clear Selection")).clicked() {
-            state.selected_ids.clear();
-        }
+    let bar = egui::Frame::NONE
+        .fill(palette.accent_soft)
+        .stroke(Stroke::new(1.0, palette.border))
+        .inner_margin(Margin::symmetric(14, 6));
+    bar.show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("{count} selected"))
+                    .font(semibold_font(12.5))
+                    .color(palette.accent_text),
+            );
+            if ui.button(catalog.tr("Bulk Edit")).clicked() {
+                out.open_modal = Some(ActiveModal::BulkEdit);
+            }
+            if count >= 2 && primary_button(ui, catalog.tr("Merge Selected"), palette).clicked() {
+                let ids: Vec<Uuid> = state.selected_ids.iter().copied().collect();
+                out.commands.push(Command::MergeContacts {
+                    contact_ids: ids,
+                    primary_id: None,
+                    overrides: None,
+                });
+                state.selected_ids.clear();
+            }
+            if ui.button(catalog.tr("Delete Selected")).clicked() {
+                let ids: Vec<Uuid> = state.selected_ids.iter().copied().collect();
+                out.commands.push(Command::BulkDeleteContacts {
+                    contact_ids: ids,
+                    force: false,
+                });
+                state.selected_ids.clear();
+            }
+            if ui.small_button(catalog.tr("Clear Selection")).clicked() {
+                state.selected_ids.clear();
+            }
+        });
     });
 }
 
-fn render_toolbar(
-    ui: &mut Ui,
-    state: &mut UiState,
-    catalog: &Catalog,
-    palette: &ThemePalette,
-    out: &mut TableOutput,
-) {
-    ui.horizontal_wrapped(|ui| {
-        let search_resp = ui.add(
-            TextEdit::singleline(&mut state.search_query)
-                .id(egui::Id::unique("cc_search_input"))
-                .hint_text(catalog.tr("Search contacts..."))
-                .desired_width(190.0),
-        );
-        if state.focus_search {
-            search_resp.request_focus();
-            state.focus_search = false;
-        }
-
-        if ui.button(catalog.tr("+ New")).clicked() {
-            out.open_inspector = Some(ContactDraft::new_empty());
-        }
-        if ui.button(catalog.tr("Smart Fill")).clicked() {
-            out.open_modal = Some(ActiveModal::SmartFill);
-        }
-        if ui.button(catalog.tr("Merge & Fix")).clicked() {
-            out.open_modal = Some(ActiveModal::MergeAndFix);
-        }
-
-        if ui.button(catalog.tr("Import")).clicked() {
-            out.host_actions.push(HostAction::PickImportFile);
-        }
-        ui.menu_button(catalog.tr("Export"), |ui| {
-            if ui.button("Export vCard (.vcf)").clicked() {
-                out.host_actions
-                    .push(HostAction::PickExportFile(ExportFormat::Vcf));
-                ui.close();
-            }
-            if ui.button("Export CSV (.csv)").clicked() {
-                out.host_actions
-                    .push(HostAction::PickExportFile(ExportFormat::Csv));
-                ui.close();
-            }
-        });
-
-        ui.separator();
-
-        if ui
-            .button(catalog.tr(state.density.label()))
-            .on_hover_text("Toggle row spacing")
-            .clicked()
-        {
-            state.density = match state.density {
-                RowDensity::Comfy => RowDensity::Compact,
-                RowDensity::Compact => RowDensity::Comfy,
-            };
-        }
-        if ui
-            .button(catalog.tr(state.name_format.label()))
-            .on_hover_text("Toggle name format")
-            .clicked()
-        {
-            state.name_format = match state.name_format {
-                NameFormat::FirstLast => NameFormat::LastFirst,
-                NameFormat::LastFirst => NameFormat::FirstLast,
-            };
-        }
-
-        ComboBox::from_id_salt("toolbar_theme")
-            .width(68.0)
-            .selected_text(catalog.tr(state.theme_mode.label()))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut state.theme_mode, ThemeMode::Auto, catalog.tr("Auto"));
-                ui.selectable_value(&mut state.theme_mode, ThemeMode::Light, catalog.tr("Light"));
-                ui.selectable_value(&mut state.theme_mode, ThemeMode::Dark, catalog.tr("Dark"));
-            });
-
-        ui.menu_button(catalog.tr("Columns"), |ui| {
-            for &col in ALL_COLUMNS {
-                if col == ColumnId::Name {
-                    let mut locked = true;
-                    ui.add_enabled(false, egui::Checkbox::new(&mut locked, col.label()));
-                    continue;
-                }
-                let mut visible = state.visible_columns.contains(&col);
-                if ui.checkbox(&mut visible, col.label()).changed() {
-                    if visible {
-                        state.visible_columns.push(col);
-                        state
-                            .visible_columns
-                            .sort_by_key(|c| ALL_COLUMNS.iter().position(|x| x == c));
-                    } else {
-                        state.visible_columns.retain(|c| *c != col);
-                    }
-                }
-            }
-        });
-
-        let pending_label = format!("{} ({})", catalog.tr("Dry-Run"), state.dry_run.total);
-        if ui
-            .button(
-                RichText::new(pending_label).color(if state.dry_run.total > 0 {
-                    palette.warn
+fn render_az_rail(ui: &mut Ui, state: &mut UiState, palette: &ThemePalette) {
+    let frame = egui::Frame::NONE
+        .fill(palette.panel)
+        .stroke(Stroke::new(1.0, palette.divider))
+        .inner_margin(Margin::symmetric(2, 6));
+    Panel::right("cc_az_rail")
+        .frame(frame)
+        .resizable(false)
+        .exact_size(24.0)
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                let all_active = state.letter_filter.is_none();
+                let all_color = if all_active {
+                    palette.accent_text
                 } else {
-                    palette.text
-                }),
-            )
-            .clicked()
-        {
-            out.open_modal = Some(ActiveModal::DryRunPreview);
-        }
-        if ui.button(catalog.tr("Sync Now")).clicked() {
-            out.host_actions.push(HostAction::TriggerSync {
-                provider: None,
-                force: false,
-            });
-        }
-    });
-}
-
-fn render_az_bar(ui: &mut Ui, state: &mut UiState) {
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .selectable_label(state.letter_filter.is_none(), "All")
-            .clicked()
-        {
-            state.letter_filter = None;
-        }
-        for ch in 'A'..='Z' {
-            if ui
-                .selectable_label(state.letter_filter == Some(ch), ch.to_string())
-                .clicked()
-            {
-                state.letter_filter = Some(ch);
-            }
-        }
-        if ui
-            .selectable_label(state.letter_filter == Some('#'), "#")
-            .clicked()
-        {
-            state.letter_filter = Some('#');
-        }
-    });
-}
-
-fn render_header_row(ui: &mut Ui, state: &mut UiState, palette: &ThemePalette) {
-    let visible = state.visible_columns.clone();
-    ui.horizontal(|ui| {
-        ui.add_space(28.0);
-        for col in visible {
-            let width = state
-                .column_widths
-                .get(&col)
-                .copied()
-                .unwrap_or_else(|| col.default_width());
-            let sort_target = match col {
-                ColumnId::Name => Some(SortColumn::Name),
-                ColumnId::Company => Some(SortColumn::Company),
-                ColumnId::Updated => Some(SortColumn::Updated),
-                _ => None,
-            };
-            let arrow = match (sort_target, state.sort_column, state.sort_dir) {
-                (Some(t), active, SortDir::Asc) if t == active => " ▲",
-                (Some(t), active, SortDir::Desc) if t == active => " ▼",
-                _ => "",
-            };
-            let filter_active = state.column_filters.contains_key(&col);
-            let title_width = (width - 24.0).max(46.0);
-
-            ui.allocate_ui(Vec2::new(width, 22.0), |ui| {
-                ui.horizontal(|ui| {
-                    let text = RichText::new(format!("{}{arrow}", col.label()))
-                        .strong()
-                        .color(palette.text_muted);
-                    let resp =
-                        ui.add_sized([title_width, 20.0], egui::Button::new(text).frame(false));
-                    if resp.clicked()
-                        && let Some(target) = sort_target
-                    {
-                        if state.sort_column == target {
-                            state.sort_dir = match state.sort_dir {
-                                SortDir::Asc => SortDir::Desc,
-                                SortDir::Desc => SortDir::Asc,
-                            };
-                        } else {
-                            state.sort_column = target;
-                            state.sort_dir = SortDir::Asc;
-                        }
-                    }
-
-                    let filter_glyph = if filter_active { "▼" } else { "▽" };
-                    let filter_color = if filter_active {
-                        palette.accent_text
+                    palette.text_muted
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("•")
+                                .font(semibold_font(11.0))
+                                .color(all_color),
+                        )
+                        .frame(false)
+                        .min_size(Vec2::new(18.0, 14.0)),
+                    )
+                    .on_hover_text("Show all letters")
+                    .clicked()
+                {
+                    state.letter_filter = None;
+                }
+                for ch in ('A'..='Z').chain(std::iter::once('#')) {
+                    let active = state.letter_filter == Some(ch);
+                    let fg = if active {
+                        palette.on_accent
                     } else {
                         palette.text_muted
                     };
-                    ui.menu_button(
-                        RichText::new(filter_glyph).small().color(filter_color),
-                        |ui| {
-                            render_column_filter_menu(ui, state, col);
-                        },
-                    )
-                    .response
-                    .on_hover_text(format!("Filter {}", col.label()));
-                });
+                    let fill = if active {
+                        palette.accent
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(ch.to_string()).size(9.5).color(fg))
+                                .fill(fill)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(Vec2::new(18.0, 13.0)),
+                        )
+                        .clicked()
+                    {
+                        state.letter_filter = if active { None } else { Some(ch) };
+                    }
+                }
             });
+        });
+}
 
-            // Draggable column-resize handle.
-            let (handle_rect, handle_resp) =
-                ui.allocate_exact_size(Vec2::new(6.0, 22.0), Sense::drag());
-            if handle_resp.hovered() || handle_resp.dragged() {
-                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+fn render_header_row(
+    ui: &mut Ui,
+    state: &mut UiState,
+    rows: &[CanonicalContact],
+    palette: &ThemePalette,
+) {
+    let visible = state.visible_columns.clone();
+    let header_frame = egui::Frame::NONE
+        .fill(palette.panel)
+        .stroke(Stroke::new(1.0, palette.divider))
+        .inner_margin(Margin::symmetric(12, 4));
+    let mut select_all =
+        !rows.is_empty() && rows.iter().all(|c| state.selected_ids.contains(&c.id));
+
+    header_frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut select_all, "")
+                .on_hover_text("Select all visible contacts")
+                .changed()
+            {
+                if select_all {
+                    for c in rows {
+                        state.selected_ids.insert(c.id);
+                    }
+                } else {
+                    for c in rows {
+                        state.selected_ids.remove(&c.id);
+                    }
+                }
             }
-            if handle_resp.dragged() {
-                let next = (width + handle_resp.drag_delta().x).clamp(70.0, 460.0);
-                state.column_widths.insert(col, next);
+            ui.add_space(4.0);
+
+            for col in visible {
+                let width = state
+                    .column_widths
+                    .get(&col)
+                    .copied()
+                    .unwrap_or_else(|| col.default_width());
+                let sort_target = match col {
+                    ColumnId::Name => Some(SortColumn::Name),
+                    ColumnId::Company => Some(SortColumn::Company),
+                    ColumnId::Updated => Some(SortColumn::Updated),
+                    _ => None,
+                };
+                let arrow = match (sort_target, state.sort_column, state.sort_dir) {
+                    (Some(t), active, SortDir::Asc) if t == active => " ↑",
+                    (Some(t), active, SortDir::Desc) if t == active => " ↓",
+                    _ => "",
+                };
+                let filter_active = state.column_filters.contains_key(&col);
+                let title_width = (width - 24.0).max(46.0);
+
+                ui.allocate_ui(Vec2::new(width, 20.0), |ui| {
+                    ui.horizontal(|ui| {
+                        let text =
+                            RichText::new(format!("{}{arrow}", col.label().to_ascii_uppercase()))
+                                .font(semibold_font(10.0))
+                                .color(palette.text_muted);
+                        let resp =
+                            ui.add_sized([title_width, 18.0], egui::Button::new(text).frame(false));
+                        if resp.clicked()
+                            && let Some(target) = sort_target
+                        {
+                            if state.sort_column == target {
+                                state.sort_dir = match state.sort_dir {
+                                    SortDir::Asc => SortDir::Desc,
+                                    SortDir::Desc => SortDir::Asc,
+                                };
+                            } else {
+                                state.sort_column = target;
+                                state.sort_dir = SortDir::Asc;
+                            }
+                        }
+
+                        let filter_glyph = if filter_active { "●" } else { "⌄" };
+                        let filter_color = if filter_active {
+                            palette.accent_text
+                        } else {
+                            palette.text_muted
+                        };
+                        ui.menu_button(
+                            RichText::new(filter_glyph).size(11.0).color(filter_color),
+                            |ui| {
+                                render_column_filter_menu(ui, state, col);
+                            },
+                        )
+                        .response
+                        .on_hover_text(format!("Filter {}", col.label()));
+                    });
+                });
+
+                let (handle_rect, handle_resp) =
+                    ui.allocate_exact_size(Vec2::new(6.0, 20.0), Sense::drag());
+                if handle_resp.hovered() || handle_resp.dragged() {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                    ui.painter().vline(
+                        handle_rect.center().x,
+                        handle_rect.y_range(),
+                        Stroke::new(2.0, palette.accent),
+                    );
+                }
+                if handle_resp.dragged() {
+                    let next = (width + handle_resp.drag_delta().x).clamp(70.0, 460.0);
+                    state.column_widths.insert(col, next);
+                }
             }
-            ui.painter().vline(
-                handle_rect.center().x,
-                handle_rect.y_range(),
-                egui::Stroke::new(1.0, palette.divider),
-            );
-        }
+        });
     });
 }
 
@@ -764,13 +752,8 @@ fn cell_text(
             .map(|dt| dt.format("%Y-%m-%d").to_string())
             .unwrap_or_default(),
         ColumnId::Sources => {
-            let mut src: Vec<&str> = contact.links.keys().map(String::as_str).collect();
-            for s in contact.source_accounts.keys() {
-                if !src.contains(&s.as_str()) {
-                    src.push(s.as_str());
-                }
-            }
-            src.join(", ")
+            let keys: Vec<String> = contact_source_keys(contact).into_iter().collect();
+            keys.join(", ")
         }
     }
 }
@@ -786,49 +769,73 @@ fn render_data_row(
 ) {
     let row_h = state.density.row_height();
     let palette = table_ctx.palette;
-    let is_focused = state.focused_contact_id == Some(contact.id);
+    let is_selected_inspector = state
+        .inspector
+        .as_ref()
+        .is_some_and(|d| !d.is_new && d.id == contact.id);
+    let is_focused = state.focused_contact_id == Some(contact.id) || is_selected_inspector;
     let mut checked = state.selected_ids.contains(&contact.id);
     let visible_cols = state.visible_columns.clone();
     let display_name = format_contact_name(contact, state.name_format);
 
-    let frame = if is_focused {
-        egui::Frame::NONE.fill(palette.raised)
+    let row_bg = if is_focused {
+        palette.accent_soft
+    } else if checked {
+        palette.panel
     } else {
-        egui::Frame::NONE
+        palette.bg
     };
-    frame.show(ui, |ui| {
-        ui.horizontal(|ui| {
-            let cb_resp = ui
-                .checkbox(&mut checked, "")
-                .on_hover_text(format!("Select {display_name}"));
-            if cb_resp.changed() {
-                if checked {
-                    state.selected_ids.insert(contact.id);
-                } else {
-                    state.selected_ids.remove(&contact.id);
-                }
-            }
 
-            for col in visible_cols {
-                let width = state
-                    .column_widths
-                    .get(&col)
-                    .copied()
-                    .unwrap_or_else(|| col.default_width());
-                let val = cell_text(contact, col, state.name_format, group_names);
-                let cell = CellSpec {
-                    ctx,
-                    contact,
-                    col,
-                    val: &val,
-                    width,
-                    row_h,
-                };
-                render_cell(ui, state, &cell, table_ctx, out);
-            }
-        });
-    });
-    ui.separator();
+    let inner_resp = egui::Frame::NONE
+        .fill(row_bg)
+        .inner_margin(Margin::symmetric(12, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let cb_resp = ui
+                    .checkbox(&mut checked, "")
+                    .on_hover_text(format!("Select {display_name}"));
+                if cb_resp.changed() {
+                    if checked {
+                        state.selected_ids.insert(contact.id);
+                    } else {
+                        state.selected_ids.remove(&contact.id);
+                    }
+                }
+                ui.add_space(4.0);
+
+                for col in visible_cols {
+                    let width = state
+                        .column_widths
+                        .get(&col)
+                        .copied()
+                        .unwrap_or_else(|| col.default_width());
+                    let val = cell_text(contact, col, state.name_format, group_names);
+                    let cell = CellSpec {
+                        ctx,
+                        contact,
+                        col,
+                        val: &val,
+                        width,
+                        row_h: row_h - 8.0,
+                        group_names,
+                    };
+                    render_cell(ui, state, &cell, table_ctx, out);
+                }
+            });
+        })
+        .response;
+
+    let rect = inner_resp.rect;
+    if is_focused {
+        let bar = egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + 2.5, rect.max.y));
+        ui.painter()
+            .rect_filled(bar, CornerRadius::ZERO, palette.accent);
+    }
+    ui.painter().hline(
+        rect.x_range(),
+        rect.max.y,
+        Stroke::new(1.0, palette.divider),
+    );
 }
 
 struct CellSpec<'a> {
@@ -838,6 +845,7 @@ struct CellSpec<'a> {
     val: &'a str,
     width: f32,
     row_h: f32,
+    group_names: &'a HashMap<Uuid, String>,
 }
 
 fn render_cell(
@@ -854,6 +862,7 @@ fn render_cell(
     let width = cell.width;
     let row_h = cell.row_h;
     let palette = table_ctx.palette;
+
     let editing_this = state
         .inline_edit
         .as_ref()
@@ -862,7 +871,7 @@ fn render_cell(
     if editing_this {
         if let Some(ref mut edit) = state.inline_edit {
             let te = ui.add_sized(
-                [width, 22.0],
+                [width, 24.0],
                 TextEdit::singleline(&mut edit.value).id(egui::Id::unique("cc_inline_edit")),
             );
             if edit.focus_requested {
@@ -885,58 +894,26 @@ fn render_cell(
     }
 
     let resp = ui
-        .allocate_ui(Vec2::new(width + 6.0, row_h), |ui| {
-            if col == ColumnId::Name {
-                let avatar_size = if state.density == RowDensity::Comfy {
-                    24.0
-                } else {
-                    20.0
-                };
-                ui.horizontal(|ui| {
-                    paint_avatar(
-                        ui,
-                        ctx,
-                        table_ctx.avatar_cache,
-                        contact,
-                        avatar_size,
-                        palette,
-                    );
-                    let star = if contact.pinned { "★" } else { "☆" };
-                    let star_color = if contact.pinned {
-                        palette.warn
-                    } else {
-                        palette.text_muted
-                    };
-                    if ui
-                        .add(egui::Button::new(RichText::new(star).color(star_color)).frame(false))
-                        .on_hover_text("Toggle pin")
-                        .clicked()
-                    {
-                        let mut toggled = contact.clone();
-                        toggled.pinned = !toggled.pinned;
-                        out.commands.push(Command::UpdateContact {
-                            contact: Box::new(toggled),
-                        });
-                    }
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(val).color(palette.text));
-                        if state.density == RowDensity::Comfy {
-                            let subtitle = [
-                                contact.title.as_deref().unwrap_or(""),
-                                contact.company.as_deref().unwrap_or(""),
-                            ]
-                            .into_iter()
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" · ");
-                            if !subtitle.is_empty() {
-                                ui.label(RichText::new(subtitle).small().color(palette.text_muted));
-                            }
-                        }
+        .allocate_ui(Vec2::new(width + 6.0, row_h), |ui| match col {
+            ColumnId::Name => render_name_cell(ui, state, cell, table_ctx, out),
+            ColumnId::Sources => render_sources_cell(ui, contact, palette),
+            ColumnId::Groups => render_groups_cell(ui, contact, cell.group_names, palette),
+            _ => {
+                ui.centered_and_justified(|ui| {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let color = if val.is_empty() {
+                            palette.text_muted
+                        } else {
+                            palette.text
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(if val.is_empty() { "—" } else { val }).color(color),
+                            )
+                            .truncate(),
+                        );
                     });
                 });
-            } else {
-                ui.label(RichText::new(val).color(palette.text));
             }
         })
         .response;
@@ -953,4 +930,113 @@ fn render_cell(
         state.focused_contact_id = Some(contact.id);
         out.open_inspector = Some(ContactDraft::from_contact(contact));
     }
+}
+
+fn render_name_cell(
+    ui: &mut Ui,
+    state: &UiState,
+    cell: &CellSpec<'_>,
+    table_ctx: &mut TableCtx<'_>,
+    out: &mut TableOutput,
+) {
+    let contact = cell.contact;
+    let palette = table_ctx.palette;
+    let avatar_size = if state.density == RowDensity::Comfy {
+        28.0
+    } else {
+        22.0
+    };
+    let text_width = (cell.width - avatar_size - 34.0).max(60.0);
+    ui.horizontal(|ui| {
+        paint_avatar(
+            ui,
+            cell.ctx,
+            table_ctx.avatar_cache,
+            contact,
+            avatar_size,
+            palette,
+        );
+        ui.allocate_ui(Vec2::new(text_width, cell.row_h), |ui| {
+            ui.vertical(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(cell.val)
+                            .font(semibold_font(13.0))
+                            .color(palette.text),
+                    )
+                    .truncate(),
+                );
+                if state.density == RowDensity::Comfy {
+                    let subtitle = [
+                        contact.title.as_deref().unwrap_or(""),
+                        contact.company.as_deref().unwrap_or(""),
+                    ]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                    if !subtitle.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(subtitle).small().color(palette.text_muted),
+                            )
+                            .truncate(),
+                        );
+                    }
+                }
+            });
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let star = if contact.pinned { "★" } else { "☆" };
+            let star_color = if contact.pinned {
+                palette.warn
+            } else {
+                palette.text_muted
+            };
+            if ui
+                .add(egui::Button::new(RichText::new(star).color(star_color)).frame(false))
+                .on_hover_text("Toggle pin")
+                .clicked()
+            {
+                let mut toggled = contact.clone();
+                toggled.pinned = !toggled.pinned;
+                out.commands.push(Command::UpdateContact {
+                    contact: Box::new(toggled),
+                });
+            }
+        });
+    });
+}
+
+fn render_sources_cell(ui: &mut Ui, contact: &CanonicalContact, palette: &ThemePalette) {
+    let keys = contact_source_keys(contact);
+    if keys.is_empty() {
+        ui.label(RichText::new("Local").small().color(palette.text_muted));
+        return;
+    }
+    ui.horizontal(|ui| {
+        for key in keys.into_iter().take(3) {
+            let (label, fg, bg) = provider_badge_style(&key, palette);
+            pill_badge(ui, label, fg, bg, palette.border);
+        }
+    });
+}
+
+fn render_groups_cell(
+    ui: &mut Ui,
+    contact: &CanonicalContact,
+    group_names: &HashMap<Uuid, String>,
+    palette: &ThemePalette,
+) {
+    if contact.groups.is_empty() {
+        ui.label(RichText::new("—").small().color(palette.text_muted));
+        return;
+    }
+    ui.horizontal(|ui| {
+        for gid in contact.groups.iter().take(2) {
+            if let Some(name) = group_names.get(gid) {
+                pill_badge(ui, name, palette.text, palette.control, palette.border);
+            }
+        }
+    });
 }

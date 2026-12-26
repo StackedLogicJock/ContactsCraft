@@ -1,14 +1,17 @@
-//! Right-hand contact Inspector panel dispatching edits through `Command`.
+//! Sleek card-grouped right-hand contact Inspector drawer dispatching edits through `Command`.
 
 use contactscraft_core::{CanonicalContact, ContactProfile};
 use contactscraft_engine::Command;
-use egui::{ComboBox, Panel, RichText, ScrollArea, TextEdit, Ui};
+use egui::{ComboBox, Margin, Panel, RichText, ScrollArea, Stroke, TextEdit, Ui};
 use uuid::Uuid;
 
 use crate::avatar::{AvatarCache, paint_avatar};
 use crate::i18n::Catalog;
-use crate::state::{ActiveModal, ContactDraft, UiState};
-use crate::theme::ThemePalette;
+use crate::state::{ActiveModal, ContactDraft, UiState, format_contact_name};
+use crate::theme::{
+    NameFormat, ThemePalette, danger_button, pill_badge, primary_button, provider_badge_style,
+    semibold_font, subtle_card_frame,
+};
 
 /// Actions emitted by the Inspector panel.
 pub enum InspectorAction {
@@ -40,28 +43,23 @@ pub fn render_inspector(
     let ctx = ui.ctx().clone();
     let existing_contacts = &state.contacts;
     let groups = &state.groups;
+    let name_format = state.name_format;
     let draft = state.inspector.as_mut()?;
 
-    Panel::right("cc_inspector")
-        .default_size(300.0)
-        .min_size(250.0)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let heading = if draft.is_new {
-                    "New Contact"
-                } else {
-                    "Contact Details"
-                };
-                ui.heading(heading);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("×").on_hover_text("Close (Esc)").clicked() {
-                        action = Some(InspectorAction::Close);
-                    }
-                });
-            });
-            ui.separator();
+    let frame = egui::Frame::NONE
+        .fill(palette.raised)
+        .stroke(Stroke::new(1.0, palette.divider))
+        .inner_margin(Margin::same(14));
 
+    Panel::right("cc_inspector")
+        .frame(frame)
+        .default_size(340.0)
+        .min_size(280.0)
+        .show(ui, |ui| {
             let base_contact = existing_contacts.iter().find(|c| c.id == draft.id);
+            render_drawer_header(ui, draft, base_contact, name_format, palette, &mut action);
+            ui.add_space(6.0);
+
             ScrollArea::vertical().show(ui, |ui| {
                 if !draft.is_new {
                     let mut avatar_ctx = AvatarSectionCtx {
@@ -72,54 +70,94 @@ pub fn render_inspector(
                         catalog,
                         palette,
                     };
-                    render_avatar_section(ui, &mut avatar_ctx, &mut action);
-                    ui.add_space(6.0);
+                    subtle_card_frame(palette).show(ui, |ui| {
+                        render_avatar_section(ui, &mut avatar_ctx, &mut action);
+                    });
+                    ui.add_space(8.0);
                 }
 
-                render_identity_fields(ui, draft, catalog);
-                ui.add_space(6.0);
-                render_list_fields(ui, catalog.tr("Emails"), &mut draft.emails, "Work");
-                ui.add_space(6.0);
-                render_list_fields(ui, catalog.tr("Phones"), &mut draft.phones, "Mobile");
-                ui.add_space(6.0);
-                render_address_fields(ui, draft, catalog);
+                subtle_card_frame(palette).show(ui, |ui| {
+                    render_identity_fields(ui, draft, catalog, palette);
+                });
+                ui.add_space(8.0);
+
+                subtle_card_frame(palette).show(ui, |ui| {
+                    render_list_fields(
+                        ui,
+                        catalog.tr("Emails"),
+                        &mut draft.emails,
+                        "Work",
+                        palette,
+                    );
+                    ui.add_space(6.0);
+                    render_list_fields(
+                        ui,
+                        catalog.tr("Phones"),
+                        &mut draft.phones,
+                        "Mobile",
+                        palette,
+                    );
+                });
+                ui.add_space(8.0);
+
+                subtle_card_frame(palette).show(ui, |ui| {
+                    render_address_fields(ui, draft, catalog, palette);
+                });
 
                 if !groups.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("Groups").strong());
-                    for g in groups {
-                        let mut member = draft.groups.contains(&g.id);
-                        if ui.checkbox(&mut member, &g.name).changed() {
-                            if member {
-                                draft.groups.insert(g.id);
-                            } else {
-                                draft.groups.remove(&g.id);
+                    ui.add_space(8.0);
+                    subtle_card_frame(palette).show(ui, |ui| {
+                        ui.label(
+                            RichText::new("GROUPS & LISTS")
+                                .font(semibold_font(10.0))
+                                .color(palette.text_muted),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for g in groups {
+                                let mut member = draft.groups.contains(&g.id);
+                                if ui.checkbox(&mut member, &g.name).changed() {
+                                    if member {
+                                        draft.groups.insert(g.id);
+                                    } else {
+                                        draft.groups.remove(&g.id);
+                                    }
+                                }
                             }
-                        }
-                    }
+                        });
+                    });
                 }
 
-                ui.add_space(6.0);
-                ui.label(RichText::new(catalog.tr("Notes")).strong());
-                ui.add(
-                    TextEdit::multiline(&mut draft.notes)
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY),
-                );
-
-                if !draft.source_badges.is_empty() {
-                    ui.add_space(6.0);
+                ui.add_space(8.0);
+                subtle_card_frame(palette).show(ui, |ui| {
                     ui.label(
-                        RichText::new(format!("Sources: {}", draft.source_badges.join(", ")))
-                            .small()
+                        RichText::new(catalog.tr("Notes").to_ascii_uppercase())
+                            .font(semibold_font(10.0))
                             .color(palette.text_muted),
                     );
+                    ui.add_space(4.0);
+                    ui.add(
+                        TextEdit::multiline(&mut draft.notes)
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+
+                if !draft.source_badges.is_empty() {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Sources:").small().color(palette.text_muted));
+                        for src in &draft.source_badges {
+                            let (label, fg, bg) = provider_badge_style(src, palette);
+                            pill_badge(ui, label, fg, bg, palette.border);
+                        }
+                    });
                 }
             });
 
-            ui.separator();
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button(catalog.tr("Save")).clicked() {
+                if primary_button(ui, catalog.tr("Save"), palette).clicked() {
                     let contact = draft.to_contact(base_contact);
                     let cmd = if draft.is_new {
                         Command::CreateContact {
@@ -135,16 +173,59 @@ pub fn render_inspector(
                 if ui.button(catalog.tr("Smart Fill")).clicked() {
                     action = Some(InspectorAction::OpenSmartFill);
                 }
-                if !draft.is_new && ui.button(catalog.tr("Move to Trash")).clicked() {
-                    action = Some(InspectorAction::Delete(Command::DeleteContact {
-                        id: draft.id,
-                    }));
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !draft.is_new
+                        && danger_button(ui, catalog.tr("Move to Trash"), palette).clicked()
+                    {
+                        action = Some(InspectorAction::Delete(Command::DeleteContact {
+                            id: draft.id,
+                        }));
+                    }
+                });
             });
         });
 
     let _ = ActiveModal::None;
     action
+}
+
+fn render_drawer_header(
+    ui: &mut Ui,
+    draft: &mut ContactDraft,
+    base_contact: Option<&CanonicalContact>,
+    name_format: NameFormat,
+    palette: &ThemePalette,
+    action: &mut Option<InspectorAction>,
+) {
+    ui.horizontal(|ui| {
+        let title = if draft.is_new {
+            "New Contact".to_owned()
+        } else if let Some(c) = base_contact {
+            format_contact_name(c, name_format)
+        } else {
+            "Contact Details".to_owned()
+        };
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new(title)
+                    .font(semibold_font(16.0))
+                    .color(palette.text),
+            );
+            let sub = [draft.title.trim(), draft.company.trim()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if !sub.is_empty() {
+                ui.label(RichText::new(sub).small().color(palette.text_muted));
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("×").on_hover_text("Close (Esc)").clicked() {
+                *action = Some(InspectorAction::Close);
+            }
+        });
+    });
 }
 
 struct AvatarSectionCtx<'a> {
@@ -182,41 +263,72 @@ fn render_avatar_section(
             section.palette,
         );
         ui.vertical(|ui| {
-            if ui
-                .button(section.catalog.tr("Upload Photo"))
-                .on_hover_text("Choose a PNG or JPEG image for this contact")
-                .clicked()
-            {
-                *action = Some(InspectorAction::PickPhoto(section.contact_id));
-            }
-            if contact.avatar_bytes.is_some()
-                && ui
-                    .small_button(section.catalog.tr("Remove Photo"))
-                    .on_hover_text("Remove contact photo")
+            ui.horizontal(|ui| {
+                if ui
+                    .button(section.catalog.tr("Upload Photo"))
+                    .on_hover_text("Choose a PNG or JPEG image for this contact")
                     .clicked()
-            {
-                *action = Some(InspectorAction::RemovePhoto(section.contact_id));
-            }
+                {
+                    *action = Some(InspectorAction::PickPhoto(section.contact_id));
+                }
+                if contact.avatar_bytes.is_some()
+                    && ui
+                        .small_button(section.catalog.tr("Remove Photo"))
+                        .on_hover_text("Remove contact photo")
+                        .clicked()
+                {
+                    *action = Some(InspectorAction::RemovePhoto(section.contact_id));
+                }
+            });
+            ui.label(
+                RichText::new("PNG or JPEG photo (synced cleanly)")
+                    .small()
+                    .color(section.palette.text_muted),
+            );
         });
     });
 }
 
-fn render_identity_fields(ui: &mut Ui, draft: &mut ContactDraft, catalog: &Catalog) {
-    ui.label("First Name");
-    ui.text_edit_singleline(&mut draft.first_name);
-    ui.label("Last Name");
-    ui.text_edit_singleline(&mut draft.last_name);
-    ui.label("Nickname");
-    ui.text_edit_singleline(&mut draft.nick_name);
-    ui.label("Company");
-    ui.text_edit_singleline(&mut draft.company);
-    ui.label("Job Title");
-    ui.text_edit_singleline(&mut draft.title);
-    ui.label("Birthday");
-    ui.text_edit_singleline(&mut draft.birthday);
-
+fn render_identity_fields(
+    ui: &mut Ui,
+    draft: &mut ContactDraft,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+) {
+    ui.label(
+        RichText::new("IDENTITY")
+            .font(semibold_font(10.0))
+            .color(palette.text_muted),
+    );
+    ui.add_space(4.0);
+    ui.columns(2, |cols| {
+        cols[0].label(
+            RichText::new("First Name")
+                .small()
+                .color(palette.text_muted),
+        );
+        cols[0].add(TextEdit::singleline(&mut draft.first_name).desired_width(f32::INFINITY));
+        cols[1].label(RichText::new("Last Name").small().color(palette.text_muted));
+        cols[1].add(TextEdit::singleline(&mut draft.last_name).desired_width(f32::INFINITY));
+    });
+    ui.add_space(4.0);
+    ui.label(RichText::new("Company").small().color(palette.text_muted));
+    ui.add(TextEdit::singleline(&mut draft.company).desired_width(f32::INFINITY));
+    ui.label(RichText::new("Job Title").small().color(palette.text_muted));
+    ui.add(TextEdit::singleline(&mut draft.title).desired_width(f32::INFINITY));
+    ui.columns(2, |cols| {
+        cols[0].label(RichText::new("Nickname").small().color(palette.text_muted));
+        cols[0].add(TextEdit::singleline(&mut draft.nick_name).desired_width(f32::INFINITY));
+        cols[1].label(RichText::new("Birthday").small().color(palette.text_muted));
+        cols[1].add(TextEdit::singleline(&mut draft.birthday).desired_width(f32::INFINITY));
+    });
+    ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.label(catalog.tr("Profile"));
+        ui.label(
+            RichText::new(catalog.tr("Profile"))
+                .small()
+                .color(palette.text_muted),
+        );
         ComboBox::from_id_salt("inspector_profile")
             .selected_text(contact_profile_label(draft.profile, catalog))
             .show_ui(ui, |ui| {
@@ -241,22 +353,29 @@ fn render_list_fields(
     heading: &str,
     items: &mut Vec<(String, String)>,
     default_label: &str,
+    palette: &ThemePalette,
 ) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(heading).strong());
-        if ui
-            .small_button("+")
-            .on_hover_text(format!("Add {default_label} entry"))
-            .clicked()
-        {
-            items.push((default_label.to_owned(), String::new()));
-        }
+        ui.label(
+            RichText::new(heading.to_ascii_uppercase())
+                .font(semibold_font(10.0))
+                .color(palette.text_muted),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("+ Add")
+                .on_hover_text(format!("Add {default_label} entry"))
+                .clicked()
+            {
+                items.push((default_label.to_owned(), String::new()));
+            }
+        });
     });
     let mut remove_idx = None;
     for (idx, (label, val)) in items.iter_mut().enumerate() {
         ui.horizontal(|ui| {
             ui.add(TextEdit::singleline(label).desired_width(64.0));
-            ui.add(TextEdit::singleline(val).desired_width(170.0));
+            ui.add(TextEdit::singleline(val).desired_width(185.0));
             if ui
                 .small_button("×")
                 .on_hover_text(format!("Remove {heading} row"))
@@ -271,25 +390,43 @@ fn render_list_fields(
     }
 }
 
-fn render_address_fields(ui: &mut Ui, draft: &mut ContactDraft, catalog: &Catalog) {
-    ui.label(RichText::new(catalog.tr("Address")).strong());
-    ui.text_edit_singleline(&mut draft.street);
+fn render_address_fields(
+    ui: &mut Ui,
+    draft: &mut ContactDraft,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+) {
+    ui.label(
+        RichText::new(catalog.tr("Address").to_ascii_uppercase())
+            .font(semibold_font(10.0))
+            .color(palette.text_muted),
+    );
+    ui.add_space(4.0);
+    ui.add(
+        TextEdit::singleline(&mut draft.street)
+            .hint_text("Street")
+            .desired_width(f32::INFINITY),
+    );
     ui.horizontal(|ui| {
         ui.add(
             TextEdit::singleline(&mut draft.city)
                 .hint_text("City")
-                .desired_width(110.0),
+                .desired_width(120.0),
         );
         ui.add(
             TextEdit::singleline(&mut draft.state)
                 .hint_text("State")
-                .desired_width(60.0),
+                .desired_width(70.0),
         );
         ui.add(
             TextEdit::singleline(&mut draft.zip)
                 .hint_text("Postal")
-                .desired_width(70.0),
+                .desired_width(80.0),
         );
     });
-    ui.add(TextEdit::singleline(&mut draft.country).hint_text("Country"));
+    ui.add(
+        TextEdit::singleline(&mut draft.country)
+            .hint_text("Country")
+            .desired_width(f32::INFINITY),
+    );
 }

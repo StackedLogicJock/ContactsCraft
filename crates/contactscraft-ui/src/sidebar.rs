@@ -1,14 +1,17 @@
-//! Left navigation sidebar panel.
+//! Sleek branded left navigation sidebar with section kickers and right-aligned count pills.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use contactscraft_core::CanonicalContact;
-use egui::{Panel, RichText, ScrollArea, Ui};
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Margin, Panel, RichText, ScrollArea, Sense, Stroke, Ui,
+    Vec2,
+};
 use uuid::Uuid;
 
 use crate::i18n::Catalog;
 use crate::state::{ActiveModal, NavSection, UiState};
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, pill_badge, provider_badge_style, semibold_font};
 
 /// Actions triggered by sidebar navigation clicks.
 pub enum SidebarAction {
@@ -47,6 +50,161 @@ fn source_counts(state: &UiState) -> (BTreeMap<String, usize>, usize) {
     (counts, single_source)
 }
 
+fn render_brand_header(ui: &mut Ui, catalog: &Catalog, palette: &ThemePalette) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(7), palette.accent);
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "CC",
+            semibold_font(11.0),
+            palette.on_accent,
+        );
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new(catalog.tr("ContactsCraft"))
+                    .font(semibold_font(14.0))
+                    .color(palette.text),
+            );
+        });
+    });
+    ui.add_space(6.0);
+    let div_rect = ui.allocate_space(Vec2::new(ui.available_width(), 1.0)).1;
+    ui.painter()
+        .rect_filled(div_rect, CornerRadius::ZERO, palette.divider);
+    ui.add_space(8.0);
+}
+
+fn section_kicker(ui: &mut Ui, title: &str, palette: &ThemePalette) {
+    ui.label(
+        RichText::new(title.to_ascii_uppercase())
+            .font(semibold_font(10.0))
+            .color(palette.text_muted),
+    );
+    ui.add_space(2.0);
+}
+
+fn section_header_with_add(
+    ui: &mut Ui,
+    title: &str,
+    tooltip: &str,
+    palette: &ThemePalette,
+) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(title.to_ascii_uppercase())
+                .font(semibold_font(10.0))
+                .color(palette.text_muted),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("+").color(palette.text_muted))
+                        .frame(false)
+                        .min_size(Vec2::new(18.0, 18.0)),
+                )
+                .on_hover_text(tooltip)
+                .clicked()
+            {
+                clicked = true;
+            }
+        });
+    });
+    ui.add_space(2.0);
+    clicked
+}
+
+struct NavRowSpec<'a> {
+    active: &'a NavSection,
+    target: NavSection,
+    label: &'a str,
+    count: Option<usize>,
+    alert: bool,
+}
+
+fn nav_row(
+    ui: &mut Ui,
+    spec: NavRowSpec<'_>,
+    palette: &ThemePalette,
+    action: &mut Option<SidebarAction>,
+) {
+    let selected = spec.active == &spec.target;
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+
+    let bg = if selected {
+        palette.raised
+    } else if resp.hovered() {
+        palette.hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if selected {
+        Stroke::new(1.0, palette.border)
+    } else {
+        Stroke::NONE
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(7),
+        bg,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    let text_color = if selected || resp.hovered() {
+        palette.text
+    } else {
+        palette.text_muted
+    };
+    let font = if selected {
+        semibold_font(12.5)
+    } else {
+        FontId::proportional(12.5)
+    };
+    ui.painter().text(
+        egui::pos2(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        spec.label,
+        font,
+        text_color,
+    );
+
+    if let Some(n) = spec.count {
+        let count_text = n.to_string();
+        let (pill_bg, pill_fg) = if spec.alert && n > 0 {
+            (palette.bad_soft, palette.bad)
+        } else if selected {
+            (palette.control, palette.text)
+        } else {
+            (Color32::TRANSPARENT, palette.text_muted)
+        };
+        let pill_w = (count_text.len() as f32 * 6.5 + 10.0).max(20.0);
+        let pill_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 8.0 - pill_w * 0.5, rect.center().y),
+            Vec2::new(pill_w, 17.0),
+        );
+        if pill_bg != Color32::TRANSPARENT {
+            ui.painter()
+                .rect_filled(pill_rect, CornerRadius::same(5), pill_bg);
+        }
+        ui.painter().text(
+            pill_rect.center(),
+            Align2::CENTER_CENTER,
+            count_text,
+            semibold_font(10.0),
+            pill_fg,
+        );
+    }
+
+    if resp.clicked() {
+        *action = Some(SidebarAction::Navigate(spec.target));
+    }
+}
+
 /// Render the left sidebar and return any requested navigation/modal action.
 pub fn render_sidebar(
     ui: &mut Ui,
@@ -73,136 +231,176 @@ pub fn render_sidebar(
         .count();
     let (sources, single_source_count) = source_counts(state);
 
+    let frame = egui::Frame::NONE
+        .fill(palette.panel)
+        .stroke(Stroke::new(1.0, palette.divider))
+        .inner_margin(Margin::symmetric(10, 10));
+
     Panel::left("cc_sidebar")
-        .default_size(220.0)
-        .min_size(180.0)
+        .frame(frame)
+        .default_size(226.0)
+        .min_size(190.0)
         .show(ui, |ui| {
-            ui.add_space(6.0);
-            ui.heading(RichText::new(catalog.tr("ContactsCraft")).color(palette.text));
-            ui.separator();
+            render_brand_header(ui, catalog, palette);
 
             ScrollArea::vertical().show(ui, |ui| {
-                nav_item(
+                section_kicker(ui, "Workspace", palette);
+                nav_row(
                     ui,
-                    &state.nav,
-                    NavSection::Dashboard,
-                    catalog.tr("Dashboard"),
+                    NavRowSpec {
+                        active: &state.nav,
+                        target: NavSection::Dashboard,
+                        label: catalog.tr("Dashboard"),
+                        count: None,
+                        alert: false,
+                    },
+                    palette,
                     &mut action,
                 );
-                nav_item(
+                nav_row(
                     ui,
-                    &state.nav,
-                    NavSection::AllContacts,
-                    &format!("{} ({})", catalog.tr("All Contacts"), state.contacts.len()),
+                    NavRowSpec {
+                        active: &state.nav,
+                        target: NavSection::AllContacts,
+                        label: catalog.tr("All Contacts"),
+                        count: Some(state.contacts.len()),
+                        alert: false,
+                    },
+                    palette,
                     &mut action,
                 );
-                nav_item(
+                nav_row(
                     ui,
-                    &state.nav,
-                    NavSection::Pinned,
-                    &format!("{} ({pinned_count})", catalog.tr("Pinned")),
+                    NavRowSpec {
+                        active: &state.nav,
+                        target: NavSection::Pinned,
+                        label: catalog.tr("Pinned"),
+                        count: Some(pinned_count),
+                        alert: false,
+                    },
+                    palette,
                     &mut action,
                 );
-                nav_item(
+                nav_row(
                     ui,
-                    &state.nav,
-                    NavSection::Duplicates,
-                    &format!("{} ({})", catalog.tr("Duplicates"), state.duplicates.len()),
-                    &mut action,
-                );
-
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(catalog.tr("Hygiene"))
-                        .small()
-                        .color(palette.text_muted),
-                );
-                nav_item(
-                    ui,
-                    &state.nav,
-                    NavSection::MissingPhone,
-                    &format!("{} ({missing_phone})", catalog.tr("Missing Phone")),
-                    &mut action,
-                );
-                nav_item(
-                    ui,
-                    &state.nav,
-                    NavSection::MissingEmail,
-                    &format!("{} ({missing_email})", catalog.tr("Missing Email")),
-                    &mut action,
-                );
-                nav_item(
-                    ui,
-                    &state.nav,
-                    NavSection::NoCompany,
-                    &format!("{} ({no_company})", catalog.tr("No Company")),
+                    NavRowSpec {
+                        active: &state.nav,
+                        target: NavSection::Duplicates,
+                        label: catalog.tr("Duplicates"),
+                        count: Some(state.duplicates.len()),
+                        alert: true,
+                    },
+                    palette,
                     &mut action,
                 );
 
-                if !sources.is_empty() || single_source_count > 0 {
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(catalog.tr("Sources"))
-                            .small()
-                            .color(palette.text_muted),
-                    );
-                    for (src, count) in &sources {
-                        nav_item(
-                            ui,
-                            &state.nav,
-                            NavSection::Source(src.clone()),
-                            &format!("{src} ({count})"),
-                            &mut action,
-                        );
-                    }
-                    nav_item(
-                        ui,
-                        &state.nav,
-                        NavSection::SingleSource,
-                        &format!(
-                            "{} ({single_source_count})",
-                            catalog.tr("Single-Source Only")
-                        ),
-                        &mut action,
-                    );
-                }
+                ui.add_space(10.0);
+                section_kicker(ui, catalog.tr("Hygiene"), palette);
+                nav_row(
+                    ui,
+                    NavRowSpec {
+                        active: &state.nav,
+                        target: NavSection::MissingPhone,
+                        label: catalog.tr("Missing Phone"),
+                        count: Some(missing_phone),
+                        alert: false,
+                    },
+                    palette,
+                    &mut action,
+                );
+                nav_row(
+                    ui,
+                    NavRowSpec {
+                        active: &state.nav,
+                        target: NavSection::MissingEmail,
+                        label: catalog.tr("Missing Email"),
+                        count: Some(missing_email),
+                        alert: false,
+                    },
+                    palette,
+                    &mut action,
+                );
+                nav_row(
+                    ui,
+                    NavRowSpec {
+                        active: &state.nav,
+                        target: NavSection::NoCompany,
+                        label: catalog.tr("No Company"),
+                        count: Some(no_company),
+                        alert: false,
+                    },
+                    palette,
+                    &mut action,
+                );
 
+                render_sources_section(
+                    ui,
+                    state,
+                    &sources,
+                    single_source_count,
+                    catalog,
+                    palette,
+                    &mut action,
+                );
                 render_filters_section(ui, state, catalog, palette, &mut action);
                 render_groups_section(ui, state, catalog, palette, &mut action);
 
+                ui.add_space(10.0);
+                section_kicker(ui, "Management", palette);
+                nav_row(
+                    ui,
+                    NavRowSpec {
+                        active: &state.nav,
+                        target: NavSection::SyncSources,
+                        label: catalog.tr("Sync Sources"),
+                        count: Some(state.accounts.len()),
+                        alert: false,
+                    },
+                    palette,
+                    &mut action,
+                );
+                nav_row(
+                    ui,
+                    NavRowSpec {
+                        active: &state.nav,
+                        target: NavSection::Backups,
+                        label: catalog.tr("Backups"),
+                        count: Some(state.backups.len()),
+                        alert: false,
+                    },
+                    palette,
+                    &mut action,
+                );
+                nav_row(
+                    ui,
+                    NavRowSpec {
+                        active: &state.nav,
+                        target: NavSection::Trash,
+                        label: catalog.tr("90-Day Trash"),
+                        count: Some(state.trash.len()),
+                        alert: false,
+                    },
+                    palette,
+                    &mut action,
+                );
+                nav_row(
+                    ui,
+                    NavRowSpec {
+                        active: &state.nav,
+                        target: NavSection::Activity,
+                        label: catalog.tr("Activity Log"),
+                        count: None,
+                        alert: false,
+                    },
+                    palette,
+                    &mut action,
+                );
                 ui.add_space(8.0);
-                ui.separator();
-                nav_item(
-                    ui,
-                    &state.nav,
-                    NavSection::SyncSources,
-                    &format!("{} ({})", catalog.tr("Sync Sources"), state.accounts.len()),
-                    &mut action,
-                );
-                nav_item(
-                    ui,
-                    &state.nav,
-                    NavSection::Backups,
-                    &format!("{} ({})", catalog.tr("Backups"), state.backups.len()),
-                    &mut action,
-                );
-                nav_item(
-                    ui,
-                    &state.nav,
-                    NavSection::Trash,
-                    &format!("{} ({})", catalog.tr("90-Day Trash"), state.trash.len()),
-                    &mut action,
-                );
-                nav_item(
-                    ui,
-                    &state.nav,
-                    NavSection::Activity,
-                    catalog.tr("Activity Log"),
-                    &mut action,
-                );
-                ui.separator();
                 if ui
-                    .button(catalog.tr("Shortcuts (?)"))
+                    .add_sized(
+                        [ui.available_width(), 28.0],
+                        egui::Button::new(catalog.tr("Shortcuts (?)")),
+                    )
                     .on_hover_text("Open keyboard shortcuts and safety guide")
                     .clicked()
                 {
@@ -214,6 +412,52 @@ pub fn render_sidebar(
     action
 }
 
+fn render_sources_section(
+    ui: &mut Ui,
+    state: &UiState,
+    sources: &BTreeMap<String, usize>,
+    single_source_count: usize,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+    action: &mut Option<SidebarAction>,
+) {
+    if sources.is_empty() && single_source_count == 0 {
+        return;
+    }
+    ui.add_space(10.0);
+    section_kicker(ui, catalog.tr("Sources"), palette);
+    for (src, count) in sources {
+        let (badge, fg, bg) = provider_badge_style(src, palette);
+        ui.horizontal(|ui| {
+            let selected = state.nav == NavSection::Source(src.clone());
+            let row_btn = ui.selectable_label(selected, src);
+            if row_btn.clicked() {
+                *action = Some(SidebarAction::Navigate(NavSection::Source(src.clone())));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(count.to_string())
+                        .small()
+                        .color(palette.text_muted),
+                );
+                pill_badge(ui, badge, fg, bg, palette.border);
+            });
+        });
+    }
+    nav_row(
+        ui,
+        NavRowSpec {
+            active: &state.nav,
+            target: NavSection::SingleSource,
+            label: catalog.tr("Single-Source Only"),
+            count: Some(single_source_count),
+            alert: false,
+        },
+        palette,
+        action,
+    );
+}
+
 fn render_filters_section(
     ui: &mut Ui,
     state: &UiState,
@@ -221,37 +465,36 @@ fn render_filters_section(
     palette: &ThemePalette,
     action: &mut Option<SidebarAction>,
 ) {
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(catalog.tr("Smart Filters"))
-                .small()
-                .color(palette.text_muted),
-        );
-        if ui
-            .small_button("+")
-            .on_hover_text(catalog.tr("+ New Filter"))
-            .clicked()
-        {
-            *action = Some(SidebarAction::OpenModal(ActiveModal::SmartFilterEditor));
-        }
-    });
+    ui.add_space(10.0);
+    if section_header_with_add(
+        ui,
+        catalog.tr("Smart Filters"),
+        catalog.tr("+ New Filter"),
+        palette,
+    ) {
+        *action = Some(SidebarAction::OpenModal(ActiveModal::SmartFilterEditor));
+    }
     for filter in &state.smart_filters {
         ui.horizontal(|ui| {
-            nav_item(
-                ui,
-                &state.nav,
-                NavSection::SmartFilter(filter.id.clone()),
-                &filter.name,
-                action,
-            );
-            if ui
-                .small_button("×")
-                .on_hover_text(format!("Delete filter {}", filter.name))
-                .clicked()
-            {
-                *action = Some(SidebarAction::DeleteSmartFilter(filter.id.clone()));
+            let selected = state.nav == NavSection::SmartFilter(filter.id.clone());
+            if ui.selectable_label(selected, &filter.name).clicked() {
+                *action = Some(SidebarAction::Navigate(NavSection::SmartFilter(
+                    filter.id.clone(),
+                )));
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("×").color(palette.text_muted))
+                            .frame(false)
+                            .min_size(Vec2::new(16.0, 16.0)),
+                    )
+                    .on_hover_text(format!("Delete filter {}", filter.name))
+                    .clicked()
+                {
+                    *action = Some(SidebarAction::DeleteSmartFilter(filter.id.clone()));
+                }
+            });
         });
     }
 }
@@ -263,50 +506,40 @@ fn render_groups_section(
     palette: &ThemePalette,
     action: &mut Option<SidebarAction>,
 ) {
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(catalog.tr("Groups & Lists"))
-                .small()
-                .color(palette.text_muted),
-        );
-        if ui
-            .small_button("+")
-            .on_hover_text(catalog.tr("+ New Group"))
-            .clicked()
-        {
-            *action = Some(SidebarAction::OpenModal(ActiveModal::CreateGroup));
-        }
-    });
+    ui.add_space(10.0);
+    if section_header_with_add(
+        ui,
+        catalog.tr("Groups & Lists"),
+        catalog.tr("+ New Group"),
+        palette,
+    ) {
+        *action = Some(SidebarAction::OpenModal(ActiveModal::CreateGroup));
+    }
     for group in &state.groups {
         ui.horizontal(|ui| {
-            nav_item(
-                ui,
-                &state.nav,
-                NavSection::Group(group.id),
-                &format!("{} ({})", group.name, group.members.len()),
-                action,
-            );
+            let selected = state.nav == NavSection::Group(group.id);
             if ui
-                .small_button("×")
-                .on_hover_text(format!("Delete group {}", group.name))
+                .selectable_label(
+                    selected,
+                    format!("{} ({})", group.name, group.members.len()),
+                )
                 .clicked()
             {
-                *action = Some(SidebarAction::DeleteGroup(group.id));
+                *action = Some(SidebarAction::Navigate(NavSection::Group(group.id)));
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("×").color(palette.text_muted))
+                            .frame(false)
+                            .min_size(Vec2::new(16.0, 16.0)),
+                    )
+                    .on_hover_text(format!("Delete group {}", group.name))
+                    .clicked()
+                {
+                    *action = Some(SidebarAction::DeleteGroup(group.id));
+                }
+            });
         });
-    }
-}
-
-fn nav_item(
-    ui: &mut Ui,
-    active: &NavSection,
-    target: NavSection,
-    label: &str,
-    action: &mut Option<SidebarAction>,
-) {
-    let selected = active == &target;
-    if ui.selectable_label(selected, label).clicked() {
-        *action = Some(SidebarAction::Navigate(target));
     }
 }

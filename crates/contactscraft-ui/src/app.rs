@@ -1,11 +1,12 @@
-//! Root `ContactsCraftApp` orchestrating keyboard shortcuts, theme tokens, localization,
-//! panels, modals, avatar decoding, preferences mapping, and command-first `Engine` dispatch.
+//! Root `ContactsCraftApp` orchestrating fonts, theme tokens, header bar, sidebar,
+//! shortcuts, panels, modals, avatar decoding, preferences mapping, and command-first dispatch.
 
 use contactscraft_engine::{AppPrefs, Command, CommandOutput, Engine, EngineError};
-use egui::{CentralPanel, Context, Event, Key, Panel, RichText, Ui};
+use egui::{CentralPanel, Context, Event, Key, Margin, Panel, RichText, Stroke, Ui};
 
 use crate::avatar::AvatarCache;
 use crate::dashboard::render_dashboard;
+use crate::header::render_header_bar;
 use crate::i18n::Catalog;
 use crate::inspector::{InspectorAction, render_inspector};
 use crate::modals::render_modals;
@@ -15,7 +16,7 @@ use crate::state::{
     UiState,
 };
 use crate::table::{TableCtx, filtered_contacts, render_contacts_view};
-use crate::theme::{NameFormat, RowDensity, ThemeMode, apply_theme};
+use crate::theme::{NameFormat, RowDensity, ThemeMode, apply_theme, install_fonts, pill_badge};
 use crate::views::{render_activity, render_backups, render_sync_sources, render_trash};
 
 /// Main desktop UI state holding the command-first `Engine`.
@@ -24,6 +25,7 @@ pub struct ContactsCraftApp {
     catalog: Catalog,
     state: UiState,
     avatar_cache: AvatarCache,
+    fonts_installed: bool,
     pending_host_actions: Vec<HostAction>,
 }
 
@@ -58,6 +60,7 @@ impl ContactsCraftApp {
             catalog,
             state,
             avatar_cache: AvatarCache::default(),
+            fonts_installed: false,
             pending_host_actions: Vec::new(),
         };
         app.refresh();
@@ -371,44 +374,64 @@ impl ContactsCraftApp {
     /// Render the complete desktop application frame.
     pub fn render(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        if !self.fonts_installed {
+            install_fonts(&ctx);
+            self.fonts_installed = true;
+        }
         let palette = apply_theme(&ctx, self.state.theme_mode, self.state.density);
         self.handle_shortcuts(&ctx);
 
         // Live-region bottom status bar.
-        Panel::bottom("cc_status_bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let sync_badge = if self.state.sync_running {
-                    "Syncing..."
-                } else {
-                    "Idle"
-                };
-                ui.label(RichText::new(sync_badge).small().color(palette.accent_text));
-                ui.separator();
-                let status_resp = ui.label(
-                    RichText::new(&self.state.live_status)
-                        .small()
-                        .color(palette.text),
-                );
-                status_resp.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::Role::Label,
-                        true,
-                        format!("Status: {}", self.state.live_status),
-                    )
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} contacts · {} pending",
-                            self.state.contacts.len(),
-                            self.state.dry_run.total
-                        ))
-                        .small()
-                        .color(palette.text_muted),
+        let status_frame = egui::Frame::NONE
+            .fill(palette.panel)
+            .stroke(Stroke::new(1.0, palette.divider))
+            .inner_margin(Margin::symmetric(14, 5));
+        Panel::bottom("cc_status_bar")
+            .frame(status_frame)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if self.state.sync_running {
+                        pill_badge(
+                            ui,
+                            "Syncing...",
+                            palette.warn,
+                            palette.warn_soft,
+                            palette.border,
+                        );
+                    } else {
+                        pill_badge(
+                            ui,
+                            "Idle",
+                            palette.accent_text,
+                            palette.accent_soft,
+                            palette.border,
+                        );
+                    }
+                    let status_resp = ui.label(
+                        RichText::new(&self.state.live_status)
+                            .small()
+                            .color(palette.text_muted),
                     );
+                    status_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::Label,
+                            true,
+                            format!("Status: {}", self.state.live_status),
+                        )
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} contacts · {} pending",
+                                self.state.contacts.len(),
+                                self.state.dry_run.total
+                            ))
+                            .small()
+                            .color(palette.text_muted),
+                        );
+                    });
                 });
             });
-        });
 
         // Left navigation sidebar.
         if let Some(sidebar_action) = render_sidebar(ui, &self.state, &self.catalog, &palette) {
@@ -434,6 +457,16 @@ impl ContactsCraftApp {
                 }
             }
         }
+
+        // Sleek top HeaderBar across the main workspace.
+        let header_out = render_header_bar(ui, &mut self.state, &self.catalog, &palette);
+        if let Some(draft) = header_out.open_inspector {
+            self.state.inspector = Some(draft);
+        }
+        if let Some(modal) = header_out.open_modal {
+            self.open_modal(modal);
+        }
+        self.pending_host_actions.extend(header_out.host_actions);
 
         // Right Inspector drawer.
         if let Some(inspector_action) = render_inspector(
@@ -481,60 +514,63 @@ impl ContactsCraftApp {
         }
 
         // Main central content area.
-        CentralPanel::default().show(ui, |ui| match self.state.nav {
-            NavSection::Dashboard => {
-                let out = render_dashboard(ui, &self.state, &self.catalog, &palette);
-                if let Some(nav) = out.navigate {
-                    self.set_nav(nav);
-                }
-                if let Some((modal, tab)) = out.open_modal {
-                    if let Some(t) = tab {
-                        self.state.merge_tab = t;
+        let central_frame = egui::Frame::NONE.fill(palette.bg);
+        CentralPanel::default()
+            .frame(central_frame)
+            .show(ui, |ui| match self.state.nav {
+                NavSection::Dashboard => {
+                    let out = render_dashboard(ui, &self.state, &self.catalog, &palette);
+                    if let Some(nav) = out.navigate {
+                        self.set_nav(nav);
                     }
-                    self.open_modal(modal);
+                    if let Some((modal, tab)) = out.open_modal {
+                        if let Some(t) = tab {
+                            self.state.merge_tab = t;
+                        }
+                        self.open_modal(modal);
+                    }
+                    if let Some(draft) = out.open_inspector {
+                        self.state.inspector = Some(draft);
+                    }
+                    self.pending_host_actions.extend(out.host_actions);
+                    self.run_command_list(out.commands);
                 }
-                if let Some(draft) = out.open_inspector {
-                    self.state.inspector = Some(draft);
+                NavSection::SyncSources => {
+                    let out = render_sync_sources(ui, &self.state, &self.catalog, &palette);
+                    if let Some(m) = out.open_modal {
+                        self.open_modal(m);
+                    }
+                    self.pending_host_actions.extend(out.host_actions);
+                    self.run_command_list(out.commands);
                 }
-                self.pending_host_actions.extend(out.host_actions);
-                self.run_command_list(out.commands);
-            }
-            NavSection::SyncSources => {
-                let out = render_sync_sources(ui, &self.state, &self.catalog, &palette);
-                if let Some(m) = out.open_modal {
-                    self.open_modal(m);
+                NavSection::Backups => {
+                    let out = render_backups(ui, &self.state, &self.catalog, &palette);
+                    self.run_command_list(out.commands);
                 }
-                self.pending_host_actions.extend(out.host_actions);
-                self.run_command_list(out.commands);
-            }
-            NavSection::Backups => {
-                let out = render_backups(ui, &self.state, &self.catalog, &palette);
-                self.run_command_list(out.commands);
-            }
-            NavSection::Trash => {
-                let out = render_trash(ui, &self.state, &self.catalog, &palette);
-                self.run_command_list(out.commands);
-            }
-            NavSection::Activity => {
-                let _ = render_activity(ui, &self.state, &self.catalog, &palette);
-            }
-            _ => {
-                let mut table_ctx = TableCtx {
-                    avatar_cache: &mut self.avatar_cache,
-                    catalog: &self.catalog,
-                    palette: &palette,
-                };
-                let out = render_contacts_view(ui, &mut self.state, &mut table_ctx);
-                if let Some(draft) = out.open_inspector {
-                    self.state.inspector = Some(draft);
+                NavSection::Trash => {
+                    let out = render_trash(ui, &self.state, &self.catalog, &palette);
+                    self.run_command_list(out.commands);
                 }
-                if let Some(modal) = out.open_modal {
-                    self.open_modal(modal);
+                NavSection::Activity => {
+                    let _ = render_activity(ui, &self.state, &self.catalog, &palette);
                 }
-                self.pending_host_actions.extend(out.host_actions);
-                self.run_command_list(out.commands);
-            }
-        });
+                _ => {
+                    let mut table_ctx = TableCtx {
+                        avatar_cache: &mut self.avatar_cache,
+                        catalog: &self.catalog,
+                        palette: &palette,
+                    };
+                    let out = render_contacts_view(ui, &mut self.state, &mut table_ctx);
+                    if let Some(draft) = out.open_inspector {
+                        self.state.inspector = Some(draft);
+                    }
+                    if let Some(modal) = out.open_modal {
+                        self.open_modal(modal);
+                    }
+                    self.pending_host_actions.extend(out.host_actions);
+                    self.run_command_list(out.commands);
+                }
+            });
 
         // Active modal overlays.
         let modal_out = render_modals(&ctx, &mut self.state, &self.catalog, &palette);

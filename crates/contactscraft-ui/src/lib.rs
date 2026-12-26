@@ -5,6 +5,7 @@
 pub mod app;
 pub mod avatar;
 pub mod dashboard;
+pub mod header;
 pub mod i18n;
 pub mod inspector;
 pub mod modals;

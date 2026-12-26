@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::i18n::Catalog;
 use crate::state::{ActiveModal, ContactDraft, HostAction, MergeTab, NavSection, UiState};
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, primary_button};
 
 /// Actions emitted from active modals.
 #[derive(Default)]
@@ -211,7 +211,7 @@ fn render_dry_run_modal(
                 catalog.tr("Force sync (override mass-deletion guard)"),
             );
             ui.horizontal(|ui| {
-                if ui.button(catalog.tr("Run Sync Now")).clicked() {
+                if primary_button(ui, catalog.tr("Run Sync Now"), palette).clicked() {
                     out.host_actions.push(HostAction::TriggerSync {
                         provider: None,
                         force: state.force_sync_checked,

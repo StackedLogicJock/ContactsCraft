@@ -1,12 +1,15 @@
-//! Dashboard overview view with coverage KPIs, source summary, recent activity, and quick actions.
+//! Modern Dashboard overview with elevated coverage cards, progress bars, hygiene checklist, and connected sources.
 
 use contactscraft_core::{BackupProvider, BackupReason, ProviderKind, SyncDirection};
 use contactscraft_engine::Command;
-use egui::{Color32, RichText, ScrollArea, Sense, Ui, Vec2};
+use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Sense, Ui, Vec2};
 
 use crate::i18n::Catalog;
 use crate::state::{ActiveModal, ContactDraft, HostAction, MergeTab, NavSection, UiState};
-use crate::theme::ThemePalette;
+use crate::theme::{
+    ThemePalette, card_frame, pill_badge, primary_button, provider_badge_style, semibold_font,
+    subtle_card_frame,
+};
 
 /// Actions emitted by the Dashboard view.
 #[derive(Default)]
@@ -25,59 +28,95 @@ fn coverage_pct(with_field: usize, total: usize) -> usize {
     (with_field.saturating_mul(100) + total / 2) / total
 }
 
+fn progress_bar(ui: &mut Ui, pct: usize, fill: Color32, track: Color32) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 5.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(3), track);
+    let fill_w = (width * (pct as f32 / 100.0)).clamp(0.0, width);
+    if fill_w > 0.5 {
+        let fill_rect = egui::Rect::from_min_size(rect.min, Vec2::new(fill_w, 5.0));
+        ui.painter()
+            .rect_filled(fill_rect, CornerRadius::same(3), fill);
+    }
+}
+
 fn kpi_card(
     ui: &mut Ui,
     title: &str,
     value: &str,
     subtitle: &str,
+    pct: Option<usize>,
     accent: Color32,
     palette: &ThemePalette,
 ) -> bool {
-    let mut clicked = false;
-    let resp = egui::Frame::group(ui.style())
-        .fill(palette.raised)
+    let resp = card_frame(palette)
         .show(ui, |ui| {
-            ui.set_min_size(Vec2::new(158.0, 74.0));
+            ui.set_min_size(Vec2::new(190.0, 92.0));
             ui.vertical(|ui| {
-                ui.label(RichText::new(title).small().color(palette.text_muted));
-                ui.label(RichText::new(value).heading().strong().color(accent));
+                ui.label(
+                    RichText::new(title.to_ascii_uppercase())
+                        .font(semibold_font(10.0))
+                        .color(palette.text_muted),
+                );
+                ui.add_space(4.0);
+                ui.label(RichText::new(value).font(semibold_font(24.0)).color(accent));
+                ui.add_space(2.0);
                 ui.label(RichText::new(subtitle).small().color(palette.text_muted));
+                if let Some(p) = pct {
+                    ui.add_space(6.0);
+                    progress_bar(ui, p, accent, palette.control);
+                }
             });
         })
         .response;
-    if resp.interact(Sense::click()).clicked() {
-        clicked = true;
-    }
-    clicked
+    resp.interact(Sense::click()).clicked()
 }
 
-fn render_quick_actions(ui: &mut Ui, catalog: &Catalog, out: &mut DashboardOutput) {
-    ui.horizontal_wrapped(|ui| {
-        if ui.button(catalog.tr("+ New")).clicked() {
-            out.open_inspector = Some(ContactDraft::new_empty());
-        }
-        if ui.button(catalog.tr("Smart Fill")).clicked() {
-            out.open_modal = Some((ActiveModal::SmartFill, None));
-        }
-        if ui.button(catalog.tr("Merge & Fix")).clicked() {
-            out.open_modal = Some((ActiveModal::MergeAndFix, Some(MergeTab::Duplicates)));
-        }
-        if ui.button(catalog.tr("Sync Now")).clicked() {
-            out.host_actions.push(HostAction::TriggerSync {
-                provider: None,
-                force: false,
-            });
-        }
-        if ui.button(catalog.tr("Create Manual Backup")).clicked() {
-            out.commands.push(Command::CreateBackup {
-                provider: BackupProvider::Unified,
-                reason: BackupReason::Manual,
-            });
-        }
+fn render_header_actions(
+    ui: &mut Ui,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+    out: &mut DashboardOutput,
+) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new(catalog.tr("Dashboard"))
+                    .font(semibold_font(20.0))
+                    .color(palette.text),
+            );
+            ui.label(
+                RichText::new(
+                    "Workspace health, field coverage, cleanup queue, and connected providers",
+                )
+                .small()
+                .color(palette.text_muted),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if primary_button(ui, catalog.tr("+ New"), palette).clicked() {
+                out.open_inspector = Some(ContactDraft::new_empty());
+            }
+            if ui.button(catalog.tr("Sync Now")).clicked() {
+                out.host_actions.push(HostAction::TriggerSync {
+                    provider: None,
+                    force: false,
+                });
+            }
+            if ui.button(catalog.tr("Create Manual Backup")).clicked() {
+                out.commands.push(Command::CreateBackup {
+                    provider: BackupProvider::Unified,
+                    reason: BackupReason::Manual,
+                });
+            }
+            if ui.button(catalog.tr("Smart Fill")).clicked() {
+                out.open_modal = Some((ActiveModal::SmartFill, None));
+            }
+        });
     });
 }
 
-fn render_kpi_grid(
+fn render_kpi_row(
     ui: &mut Ui,
     state: &UiState,
     catalog: &Catalog,
@@ -104,17 +143,21 @@ fn render_kpi_grid(
     let missing_email = total.saturating_sub(with_email);
     let missing_phone = total.saturating_sub(with_phone);
     let missing_company = total.saturating_sub(with_company);
+    let email_pct = coverage_pct(with_email, total);
+    let phone_pct = coverage_pct(with_phone, total);
+    let company_pct = coverage_pct(with_company, total);
 
-    ui.label(RichText::new(catalog.tr("Coverage")).strong());
     ui.horizontal_wrapped(|ui| {
         if kpi_card(
             ui,
             catalog.tr("All Contacts"),
             &total.to_string(),
             &format!(
-                "{} pinned",
-                state.contacts.iter().filter(|c| c.pinned).count()
+                "{} pinned · {} groups",
+                state.contacts.iter().filter(|c| c.pinned).count(),
+                state.groups.len()
             ),
+            None,
             palette.accent_text,
             palette,
         ) {
@@ -123,12 +166,13 @@ fn render_kpi_grid(
         if kpi_card(
             ui,
             catalog.tr("Emails"),
-            &format!("{}%", coverage_pct(with_email, total)),
-            &format!("{missing_email} missing"),
+            &format!("{email_pct}%"),
+            &format!("{missing_email} missing email"),
+            Some(email_pct),
             if missing_email == 0 {
                 palette.good
             } else {
-                palette.warn
+                palette.accent
             },
             palette,
         ) {
@@ -137,8 +181,9 @@ fn render_kpi_grid(
         if kpi_card(
             ui,
             catalog.tr("Phones"),
-            &format!("{}%", coverage_pct(with_phone, total)),
-            &format!("{missing_phone} missing"),
+            &format!("{phone_pct}%"),
+            &format!("{missing_phone} missing phone"),
+            Some(phone_pct),
             if missing_phone == 0 {
                 palette.good
             } else {
@@ -151,56 +196,162 @@ fn render_kpi_grid(
         if kpi_card(
             ui,
             "Company",
-            &format!("{}%", coverage_pct(with_company, total)),
-            &format!("{missing_company} missing"),
+            &format!("{company_pct}%"),
+            &format!("{missing_company} missing company"),
+            Some(company_pct),
             if missing_company == 0 {
                 palette.good
             } else {
-                palette.warn
+                palette.text
             },
             palette,
         ) {
             out.navigate = Some(NavSection::NoCompany);
         }
-        if kpi_card(
+    });
+}
+
+fn hygiene_row(
+    ui: &mut Ui,
+    label: &str,
+    desc: &str,
+    count: usize,
+    alert_color: Color32,
+    alert_bg: Color32,
+    palette: &ThemePalette,
+) -> bool {
+    let mut clicked = false;
+    subtle_card_frame(palette).show(ui, |ui| {
+        let resp = ui
+            .horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(label)
+                            .font(semibold_font(12.5))
+                            .color(palette.text),
+                    );
+                    ui.label(RichText::new(desc).small().color(palette.text_muted));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if count > 0 {
+                        pill_badge(
+                            ui,
+                            &count.to_string(),
+                            alert_color,
+                            alert_bg,
+                            palette.border,
+                        );
+                    } else {
+                        pill_badge(ui, "0", palette.good, palette.good_soft, palette.border);
+                    }
+                });
+            })
+            .response;
+        if resp.interact(Sense::click()).clicked() {
+            clicked = true;
+        }
+    });
+    clicked
+}
+
+fn render_hygiene_card(
+    ui: &mut Ui,
+    state: &UiState,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+    out: &mut DashboardOutput,
+) {
+    let missing_email = state
+        .contacts
+        .iter()
+        .filter(|c| c.emails.is_empty())
+        .count();
+    let missing_phone = state
+        .contacts
+        .iter()
+        .filter(|c| c.phones.is_empty())
+        .count();
+    let no_company = state
+        .contacts
+        .iter()
+        .filter(|c| c.company.as_deref().is_none_or(|s| s.trim().is_empty()))
+        .count();
+
+    card_frame(palette).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Cleanup & Hygiene Queue")
+                    .font(semibold_font(14.0))
+                    .color(palette.text),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button(catalog.tr("Merge & Fix")).clicked() {
+                    out.open_modal = Some((ActiveModal::MergeAndFix, Some(MergeTab::Duplicates)));
+                }
+            });
+        });
+        ui.add_space(8.0);
+        if hygiene_row(
             ui,
-            catalog.tr("Duplicates"),
-            &state.duplicates.len().to_string(),
-            "clusters detected",
-            if state.duplicates.is_empty() {
-                palette.good
-            } else {
-                palette.warn
-            },
+            "Potential Duplicates",
+            "Clusters ready for merge review",
+            state.duplicates.len(),
+            palette.bad,
+            palette.bad_soft,
             palette,
         ) {
             out.open_modal = Some((ActiveModal::MergeAndFix, Some(MergeTab::Duplicates)));
         }
-        if kpi_card(
+        ui.add_space(6.0);
+        if hygiene_row(
             ui,
             catalog.tr("Hygiene Fixes"),
-            &state.hygiene.len().to_string(),
-            "actionable items",
-            if state.hygiene.is_empty() {
-                palette.good
-            } else {
-                palette.warn
-            },
+            "Duplicate fields, unformatted phones, or empty stubs",
+            state.hygiene.len(),
+            palette.accent_text,
+            palette.accent_soft,
             palette,
         ) {
             out.open_modal = Some((ActiveModal::MergeAndFix, Some(MergeTab::Hygiene)));
         }
+        ui.add_space(6.0);
+        if hygiene_row(
+            ui,
+            catalog.tr("Missing Email"),
+            "Contacts with no email address saved",
+            missing_email,
+            palette.warn,
+            palette.warn_soft,
+            palette,
+        ) {
+            out.navigate = Some(NavSection::MissingEmail);
+        }
+        ui.add_space(6.0);
+        if hygiene_row(
+            ui,
+            catalog.tr("Missing Phone"),
+            "Contacts with no phone number saved",
+            missing_phone,
+            palette.warn,
+            palette.warn_soft,
+            palette,
+        ) {
+            out.navigate = Some(NavSection::MissingPhone);
+        }
+        ui.add_space(6.0);
+        if hygiene_row(
+            ui,
+            catalog.tr("No Company"),
+            "Contacts without organization info",
+            no_company,
+            palette.text_muted,
+            palette.control,
+            palette,
+        ) {
+            out.navigate = Some(NavSection::NoCompany);
+        }
     });
-}
-
-fn provider_name(provider: ProviderKind, catalog: &Catalog) -> &str {
-    match provider {
-        ProviderKind::Google => catalog.tr("Google Contacts"),
-        ProviderKind::ICloud => catalog.tr("Apple iCloud CardDAV"),
-        ProviderKind::M365 => catalog.tr("Microsoft 365"),
-        ProviderKind::MacOs => catalog.tr("Local macOS Contacts"),
-        ProviderKind::Local => "Local",
-    }
 }
 
 fn direction_name(dir: SyncDirection, catalog: &Catalog) -> &str {
@@ -211,96 +362,120 @@ fn direction_name(dir: SyncDirection, catalog: &Catalog) -> &str {
     }
 }
 
-fn render_sources_overview(
+fn render_sources_and_activity(
     ui: &mut Ui,
     state: &UiState,
     catalog: &Catalog,
     palette: &ThemePalette,
     out: &mut DashboardOutput,
 ) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(catalog.tr("Connected Sources")).strong());
-        if ui.small_button(catalog.tr("Add Sync Source")).clicked() {
-            out.open_modal = Some((ActiveModal::AddAccount, None));
-        }
-        if ui.small_button(catalog.tr("View All")).clicked() {
-            out.navigate = Some(NavSection::SyncSources);
-        }
-    });
-    if state.accounts.is_empty() {
-        ui.label(
-            RichText::new("No sync accounts configured yet. Add Google, iCloud, Microsoft 365, or Local macOS Contacts.")
-                .small()
-                .color(palette.text_muted),
-        );
-        return;
-    }
-    ui.horizontal_wrapped(|ui| {
-        for acc in &state.accounts {
-            let connected = acc.provider == ProviderKind::MacOs
-                || state.configured_credential_ids.contains(&acc.id);
-            let status_color = if connected {
-                palette.good
-            } else {
-                palette.warn
-            };
-            let status_label = if connected {
-                catalog.tr("Connected")
-            } else {
-                catalog.tr("Not connected")
-            };
-            egui::Frame::group(ui.style())
-                .fill(palette.raised)
-                .show(ui, |ui| {
-                    ui.set_min_width(180.0);
-                    ui.label(RichText::new(&acc.name).strong());
-                    ui.label(
-                        RichText::new(format!(
-                            "{} · {}",
-                            provider_name(acc.provider, catalog),
-                            direction_name(acc.sync_direction, catalog)
-                        ))
-                        .small()
-                        .color(palette.text_muted),
-                    );
-                    ui.label(RichText::new(status_label).small().color(status_color));
-                });
-        }
-    });
-}
-
-fn render_recent_activity(
-    ui: &mut Ui,
-    state: &UiState,
-    catalog: &Catalog,
-    palette: &ThemePalette,
-    out: &mut DashboardOutput,
-) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(catalog.tr("Recent Activity")).strong());
-        if ui.small_button(catalog.tr("View All")).clicked() {
-            out.navigate = Some(NavSection::Activity);
-        }
-    });
-    if state.activity.is_empty() {
-        ui.label(
-            RichText::new("No recent activity recorded.")
-                .small()
-                .color(palette.text_muted),
-        );
-        return;
-    }
-    for evt in state.activity.iter().take(8) {
+    card_frame(palette).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(evt.timestamp.format("%Y-%m-%d %H:%M").to_string())
+                RichText::new(catalog.tr("Connected Sources"))
+                    .font(semibold_font(14.0))
+                    .color(palette.text),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button(catalog.tr("Add Sync Source")).clicked() {
+                    out.open_modal = Some((ActiveModal::AddAccount, None));
+                }
+                if ui.small_button(catalog.tr("View All")).clicked() {
+                    out.navigate = Some(NavSection::SyncSources);
+                }
+            });
+        });
+        ui.add_space(8.0);
+        if state.accounts.is_empty() {
+            ui.label(
+                RichText::new("No sync accounts configured yet.")
                     .small()
                     .color(palette.text_muted),
             );
-            ui.label(RichText::new(&evt.action).small().strong());
-            ui.label(RichText::new(&evt.detail).small());
+        } else {
+            for acc in &state.accounts {
+                let connected = acc.provider == ProviderKind::MacOs
+                    || state.configured_credential_ids.contains(&acc.id);
+                let (badge_label, badge_fg, badge_bg) =
+                    provider_badge_style(acc.provider.as_key(), palette);
+                subtle_card_frame(palette).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        pill_badge(ui, badge_label, badge_fg, badge_bg, palette.border);
+                        ui.label(RichText::new(&acc.name).font(semibold_font(12.5)));
+                        ui.label(
+                            RichText::new(direction_name(acc.sync_direction, catalog))
+                                .small()
+                                .color(palette.text_muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if connected {
+                                pill_badge(
+                                    ui,
+                                    catalog.tr("Connected"),
+                                    palette.good,
+                                    palette.good_soft,
+                                    palette.border,
+                                );
+                            } else {
+                                pill_badge(
+                                    ui,
+                                    catalog.tr("Not connected"),
+                                    palette.warn,
+                                    palette.warn_soft,
+                                    palette.border,
+                                );
+                            }
+                        });
+                    });
+                });
+                ui.add_space(4.0);
+            }
+        }
+    });
+
+    ui.add_space(12.0);
+    card_frame(palette).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(catalog.tr("Recent Activity"))
+                    .font(semibold_font(14.0))
+                    .color(palette.text),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button(catalog.tr("View All")).clicked() {
+                    out.navigate = Some(NavSection::Activity);
+                }
+            });
         });
-    }
+        ui.add_space(8.0);
+        if state.activity.is_empty() {
+            ui.label(
+                RichText::new("No recent activity recorded.")
+                    .small()
+                    .color(palette.text_muted),
+            );
+        } else {
+            for evt in state.activity.iter().take(6) {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(evt.timestamp.format("%m-%d %H:%M").to_string())
+                            .small()
+                            .color(palette.text_muted),
+                    );
+                    pill_badge(
+                        ui,
+                        &evt.category,
+                        palette.accent_text,
+                        palette.accent_soft,
+                        palette.border,
+                    );
+                    ui.add(egui::Label::new(RichText::new(&evt.detail).small()).truncate());
+                });
+            }
+        }
+    });
 }
 
 /// Render the Dashboard overview screen.
@@ -311,19 +486,29 @@ pub fn render_dashboard(
     palette: &ThemePalette,
 ) -> DashboardOutput {
     let mut out = DashboardOutput::default();
-    ui.heading(catalog.tr("Dashboard"));
-    ui.add_space(4.0);
-    render_quick_actions(ui, catalog, &mut out);
-    ui.separator();
-
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
+    egui::Frame::NONE
+        .fill(palette.panel)
+        .inner_margin(Margin::same(20))
         .show(ui, |ui| {
-            render_kpi_grid(ui, state, catalog, palette, &mut out);
-            ui.add_space(12.0);
-            render_sources_overview(ui, state, catalog, palette, &mut out);
-            ui.add_space(12.0);
-            render_recent_activity(ui, state, catalog, palette, &mut out);
+            render_header_actions(ui, catalog, palette, &mut out);
+            ui.add_space(14.0);
+
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    render_kpi_row(ui, state, catalog, palette, &mut out);
+                    ui.add_space(14.0);
+                    ui.columns(2, |cols| {
+                        render_hygiene_card(&mut cols[0], state, catalog, palette, &mut out);
+                        render_sources_and_activity(
+                            &mut cols[1],
+                            state,
+                            catalog,
+                            palette,
+                            &mut out,
+                        );
+                    });
+                });
         });
     out
 }

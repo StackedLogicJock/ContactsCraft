@@ -1,0 +1,357 @@
+//! Sleek top header bar matching V1: unified search + ⌘K, Display popover, Exports, Dry-Run/Sync pill, and primary + New CTA.
+
+use contactscraft_engine::ExportFormat;
+use egui::{CornerRadius, Margin, Panel, RichText, Stroke, TextEdit, Ui, Vec2};
+
+use crate::i18n::Catalog;
+use crate::state::{
+    ALL_COLUMNS, ActiveModal, ColumnId, ContactDraft, HostAction, NavSection, SortColumn, SortDir,
+    UiState,
+};
+use crate::theme::{
+    NameFormat, RowDensity, ThemeMode, ThemePalette, primary_button, semibold_font,
+};
+
+/// Output emitted by the top header bar each frame.
+#[derive(Default)]
+pub struct HeaderOutput {
+    pub host_actions: Vec<HostAction>,
+    pub open_modal: Option<ActiveModal>,
+    pub open_inspector: Option<ContactDraft>,
+}
+
+/// Render the sleek top application header bar.
+pub fn render_header_bar(
+    ui: &mut Ui,
+    state: &mut UiState,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+) -> HeaderOutput {
+    let mut out = HeaderOutput::default();
+    let frame = egui::Frame::NONE
+        .fill(palette.raised)
+        .stroke(Stroke::new(1.0, palette.divider))
+        .inner_margin(Margin::symmetric(16, 8));
+
+    Panel::top("cc_header")
+        .frame(frame)
+        .resizable(false)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                render_search_cluster(ui, state, catalog, palette, &mut out);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    render_right_actions(ui, state, catalog, palette, &mut out);
+                });
+            });
+        });
+
+    out
+}
+
+fn render_search_cluster(
+    ui: &mut Ui,
+    state: &mut UiState,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+    out: &mut HeaderOutput,
+) {
+    let search_frame = egui::Frame::NONE
+        .fill(palette.panel)
+        .stroke(Stroke::new(1.0, palette.border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 4));
+    search_frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("⌕").color(palette.text_muted));
+            let resp = ui.add(
+                TextEdit::singleline(&mut state.search_query)
+                    .id(egui::Id::unique("cc_search_input"))
+                    .hint_text(catalog.tr("Search contacts..."))
+                    .frame(egui::Frame::NONE)
+                    .desired_width(230.0),
+            );
+            if state.focus_search {
+                resp.request_focus();
+                state.focus_search = false;
+            }
+            if !state.search_query.is_empty()
+                && ui.small_button("×").on_hover_text("Clear search").clicked()
+            {
+                state.search_query.clear();
+            }
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("⌘K")
+                            .font(semibold_font(10.5))
+                            .color(palette.text_muted),
+                    )
+                    .fill(palette.raised)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(CornerRadius::same(5))
+                    .min_size(Vec2::new(28.0, 20.0)),
+                )
+                .on_hover_text("Command Palette (Cmd+K)")
+                .clicked()
+            {
+                out.open_modal = Some(ActiveModal::CommandPalette);
+            }
+        });
+    });
+
+    if !matches!(
+        state.nav,
+        NavSection::Dashboard
+            | NavSection::SyncSources
+            | NavSection::Backups
+            | NavSection::Trash
+            | NavSection::Activity
+    ) && ui
+        .button(catalog.tr("Save as Smart Filter"))
+        .on_hover_text("Save filters as a Smart Filter")
+        .clicked()
+    {
+        out.open_modal = Some(ActiveModal::SmartFilterEditor);
+    }
+}
+
+fn render_right_actions(
+    ui: &mut Ui,
+    state: &mut UiState,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+    out: &mut HeaderOutput,
+) {
+    if ui
+        .add_sized([28.0, 28.0], egui::Button::new("?"))
+        .on_hover_text(catalog.tr("Keyboard Shortcuts"))
+        .clicked()
+    {
+        out.open_modal = Some(ActiveModal::Help);
+    }
+
+    if primary_button(ui, catalog.tr("+ New"), palette)
+        .on_hover_text("New Contact (N)")
+        .clicked()
+    {
+        out.open_inspector = Some(ContactDraft::new_empty());
+    }
+
+    render_sync_buttons(ui, state, catalog, palette, out);
+    render_display_menu(ui, state, catalog, palette);
+    render_data_menus(ui, catalog, out);
+
+    if !state.duplicates.is_empty() {
+        let label = if state.duplicates.len() == 1 {
+            "1 Duplicate".to_owned()
+        } else {
+            format!("{} Duplicates", state.duplicates.len())
+        };
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(label)
+                        .font(semibold_font(12.0))
+                        .color(palette.bad),
+                )
+                .fill(palette.bad_soft)
+                .stroke(Stroke::new(1.0, palette.bad))
+                .corner_radius(CornerRadius::same(7))
+                .min_size(Vec2::new(0.0, 28.0)),
+            )
+            .on_hover_text("Review duplicate clusters")
+            .clicked()
+        {
+            out.open_modal = Some(ActiveModal::MergeAndFix);
+        }
+    }
+}
+
+fn render_sync_buttons(
+    ui: &mut Ui,
+    state: &UiState,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+    out: &mut HeaderOutput,
+) {
+    let pending = state.dry_run.total;
+    if pending > 0 && !state.sync_running {
+        let label = format!("↻ {} ({pending})", catalog.tr("Sync Now"));
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(label)
+                        .font(semibold_font(12.0))
+                        .color(palette.warn),
+                )
+                .fill(palette.warn_soft)
+                .stroke(Stroke::new(1.0, palette.warn))
+                .corner_radius(CornerRadius::same(7))
+                .min_size(Vec2::new(0.0, 28.0)),
+            )
+            .on_hover_text("Run sync now (S)")
+            .clicked()
+        {
+            out.host_actions.push(HostAction::TriggerSync {
+                provider: None,
+                force: false,
+            });
+        }
+        if ui
+            .button(catalog.tr("Dry-Run"))
+            .on_hover_text("Inspect pending outbound changes")
+            .clicked()
+        {
+            out.open_modal = Some(ActiveModal::DryRunPreview);
+        }
+    } else {
+        let label = if state.sync_running {
+            "Syncing..."
+        } else {
+            catalog.tr("Sync Now")
+        };
+        if ui
+            .add_enabled(!state.sync_running, egui::Button::new(label))
+            .on_hover_text("Sync connected sources (S)")
+            .clicked()
+        {
+            out.host_actions.push(HostAction::TriggerSync {
+                provider: None,
+                force: false,
+            });
+        }
+        if ui
+            .button(catalog.tr("Dry-Run"))
+            .on_hover_text("Inspect pending outbound changes")
+            .clicked()
+        {
+            out.open_modal = Some(ActiveModal::DryRunPreview);
+        }
+    }
+}
+
+fn render_data_menus(ui: &mut Ui, catalog: &Catalog, out: &mut HeaderOutput) {
+    ui.menu_button(catalog.tr("Export"), |ui| {
+        if ui.button("CSV spreadsheet (.csv)").clicked() {
+            out.host_actions
+                .push(HostAction::PickExportFile(ExportFormat::Csv));
+            ui.close();
+        }
+        if ui.button("vCard archive (.vcf)").clicked() {
+            out.host_actions
+                .push(HostAction::PickExportFile(ExportFormat::Vcf));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Import .vcf / .csv...").clicked() {
+            out.host_actions.push(HostAction::PickImportFile);
+            ui.close();
+        }
+    });
+
+    if ui
+        .button(catalog.tr("Smart Fill"))
+        .on_hover_text("Parse contact from email signature")
+        .clicked()
+    {
+        out.open_modal = Some(ActiveModal::SmartFill);
+    }
+}
+
+fn render_display_menu(
+    ui: &mut Ui,
+    state: &mut UiState,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+) {
+    ui.menu_button("Display", |ui| {
+        ui.set_min_width(220.0);
+        ui.label(
+            RichText::new("APPEARANCE")
+                .font(semibold_font(10.0))
+                .color(palette.text_muted),
+        );
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut state.theme_mode, ThemeMode::Light, catalog.tr("Light"));
+            ui.selectable_value(&mut state.theme_mode, ThemeMode::Dark, catalog.tr("Dark"));
+            ui.selectable_value(&mut state.theme_mode, ThemeMode::Auto, catalog.tr("Auto"));
+        });
+
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("ROW DENSITY")
+                .font(semibold_font(10.0))
+                .color(palette.text_muted),
+        );
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut state.density, RowDensity::Comfy, catalog.tr("Comfy"));
+            ui.selectable_value(
+                &mut state.density,
+                RowDensity::Compact,
+                catalog.tr("Compact"),
+            );
+        });
+
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("NAME FORMAT & SORT")
+                .font(semibold_font(10.0))
+                .color(palette.text_muted),
+        );
+        ui.horizontal(|ui| {
+            ui.selectable_value(
+                &mut state.name_format,
+                NameFormat::FirstLast,
+                catalog.tr("First Last"),
+            );
+            ui.selectable_value(
+                &mut state.name_format,
+                NameFormat::LastFirst,
+                catalog.tr("Last, First"),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut state.sort_column, SortColumn::Name, "Name");
+            ui.selectable_value(&mut state.sort_column, SortColumn::Company, "Company");
+            ui.selectable_value(&mut state.sort_column, SortColumn::Updated, "Updated");
+            if ui
+                .small_button(if state.sort_dir == SortDir::Asc {
+                    "↑"
+                } else {
+                    "↓"
+                })
+                .clicked()
+            {
+                state.sort_dir = match state.sort_dir {
+                    SortDir::Asc => SortDir::Desc,
+                    SortDir::Desc => SortDir::Asc,
+                };
+            }
+        });
+
+        ui.separator();
+        ui.label(
+            RichText::new("VISIBLE COLUMNS")
+                .font(semibold_font(10.0))
+                .color(palette.text_muted),
+        );
+        for &col in ALL_COLUMNS {
+            if col == ColumnId::Name {
+                let mut locked = true;
+                ui.add_enabled(false, egui::Checkbox::new(&mut locked, col.label()));
+                continue;
+            }
+            let mut visible = state.visible_columns.contains(&col);
+            if ui.checkbox(&mut visible, col.label()).changed() {
+                if visible {
+                    state.visible_columns.push(col);
+                    state
+                        .visible_columns
+                        .sort_by_key(|c| ALL_COLUMNS.iter().position(|x| x == c));
+                } else {
+                    state.visible_columns.retain(|c| *c != col);
+                }
+            }
+        }
+    });
+}
