@@ -109,7 +109,7 @@ impl Engine {
         let store = HubStore::open(db_path)?;
         let workspace = store.load_workspace()?;
         let last_data_version = store.data_version().unwrap_or(0);
-        Ok(Self {
+        let mut engine = Self {
             store,
             workspace,
             last_data_version,
@@ -122,7 +122,76 @@ impl Engine {
             credentials,
             connectors: HashMap::new(),
             sync_engine: HubSyncEngine::new(),
-        })
+        };
+        engine.dedup_singleton_accounts()?;
+        Ok(engine)
+    }
+
+    /// Consolidate any legacy duplicate singleton accounts (e.g., multiple `ProviderKind::MacOs`
+    /// connections created before the duplicate-account guard) into a single source and migrate
+    /// contact links cleanly.
+    fn dedup_singleton_accounts(&mut self) -> Result<(), EngineError> {
+        let mut changed = false;
+        for kind in [ProviderKind::MacOs, ProviderKind::Local] {
+            let matching: Vec<String> = self
+                .workspace
+                .hub
+                .accounts
+                .iter()
+                .filter(|a| a.provider == kind)
+                .map(|a| a.id.clone())
+                .collect();
+            if matching.len() <= 1 {
+                continue;
+            }
+            let keeper_id = self
+                .workspace
+                .hub
+                .accounts
+                .iter()
+                .find(|a| a.provider == kind && a.enabled)
+                .map_or_else(|| matching[0].clone(), |a| a.id.clone());
+            let dup_ids: HashSet<String> =
+                matching.into_iter().filter(|id| id != &keeper_id).collect();
+
+            self.workspace
+                .hub
+                .accounts
+                .retain(|a| !dup_ids.contains(&a.id));
+            for dup_id in &dup_ids {
+                self.workspace.hub.sync_tokens.remove(dup_id);
+                let _ = self.credentials.remove(dup_id);
+            }
+            for contact in &mut self.workspace.hub.contacts {
+                for dup_id in &dup_ids {
+                    if let Some(link) = contact.links.remove(dup_id) {
+                        contact.links.entry(keeper_id.clone()).or_insert(link);
+                    }
+                    if let Some(remote_id) = contact.source_accounts.remove(dup_id) {
+                        contact
+                            .source_accounts
+                            .entry(keeper_id.clone())
+                            .or_insert(remote_id);
+                    }
+                    contact.create_in_providers.retain(|p| p != dup_id);
+                }
+            }
+            for group in &mut self.workspace.hub.groups {
+                for dup_id in &dup_ids {
+                    if let Some(remote_id) = group.remote_ids.remove(dup_id) {
+                        group
+                            .remote_ids
+                            .entry(keeper_id.clone())
+                            .or_insert(remote_id);
+                    }
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            self.persist()?;
+        }
+        Ok(())
     }
 
     /// Reload workspace state from SQLite and update the tracked `PRAGMA data_version`.

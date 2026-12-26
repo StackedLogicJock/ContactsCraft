@@ -747,6 +747,61 @@ fn render_header_row(
         x += col_w;
     }
 
+    // Sticky right-pinned '+' column picker button on the table header bar (matches V1).
+    let visible_right = row_rect.right().min(ui.clip_rect().right());
+    let picker_rect = egui::Rect::from_min_size(
+        egui::pos2((visible_right - 30.0).max(row_rect.left()), row_rect.top()),
+        Vec2::new(30.0, HEADER_HEIGHT),
+    );
+    ui.painter()
+        .rect_filled(picker_rect, CornerRadius::ZERO, palette.panel);
+    ui.painter().vline(
+        picker_rect.left(),
+        picker_rect.y_range(),
+        Stroke::new(1.0, palette.border),
+    );
+    let mut picker_ui = ui.new_child(egui::UiBuilder::new().max_rect(picker_rect));
+    picker_ui.shrink_clip_rect(picker_rect);
+    picker_ui.centered_and_justified(|ui| {
+        ui.menu_button(
+            RichText::new("+")
+                .font(semibold_font(13.0))
+                .color(palette.text_muted),
+            |ui| {
+                ui.set_min_width(190.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("COLUMNS")
+                            .font(semibold_font(10.0))
+                            .color(palette.text_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Reset").clicked() {
+                            state.visible_columns = crate::state::DEFAULT_VISIBLE_COLUMNS.to_vec();
+                            state.column_widths.clear();
+                        }
+                    });
+                });
+                ui.separator();
+                for &col in crate::state::ALL_COLUMNS {
+                    if col == ColumnId::Name {
+                        continue;
+                    }
+                    let mut checked = state.visible_columns.contains(&col);
+                    if ui.checkbox(&mut checked, col.label()).changed() {
+                        if checked {
+                            state.visible_columns.push(col);
+                        } else {
+                            state.visible_columns.retain(|c| *c != col);
+                        }
+                    }
+                }
+            },
+        )
+        .response
+        .on_hover_text("Choose visible columns");
+    });
+
     ui.painter().hline(
         row_rect.x_range(),
         row_rect.bottom(),

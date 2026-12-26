@@ -252,13 +252,16 @@ fn render_data_menus(
                 .push(HostAction::PickExportFile(ExportFormat::Vcf));
             ui.close();
         }
-        ui.separator();
-        if ui.button("Import .vcf / .csv...").clicked() {
-            out.host_actions.push(HostAction::PickImportFile);
-            ui.close();
-        }
         if compact_header {
             ui.separator();
+            if ui.button("Import CSV / vCard...").clicked() {
+                out.host_actions.push(HostAction::PickImportFile);
+                ui.close();
+            }
+            if ui.button("Import LinkedIn CSV...").clicked() {
+                out.open_modal = Some(ActiveModal::LinkedInImport);
+                ui.close();
+            }
             if ui.button(catalog.tr("Smart Fill")).clicked() {
                 out.open_modal = Some(ActiveModal::SmartFill);
                 ui.close();
@@ -269,6 +272,27 @@ fn render_data_menus(
             }
         }
     });
+
+    if !compact_header {
+        ui.menu_button(catalog.tr("Import"), |ui| {
+            ui.label(
+                RichText::new("IMPORT CONTACTS")
+                    .font(semibold_font(10.0))
+                    .color(palette.text_muted),
+            );
+            if ui.button("CSV or vCard (.csv, .vcf)...").clicked() {
+                out.host_actions.push(HostAction::PickImportFile);
+                ui.close();
+            }
+            if ui
+                .button("LinkedIn Connections (Connections.csv)...")
+                .clicked()
+            {
+                out.open_modal = Some(ActiveModal::LinkedInImport);
+                ui.close();
+            }
+        });
+    }
 
     if !compact_header
         && ui

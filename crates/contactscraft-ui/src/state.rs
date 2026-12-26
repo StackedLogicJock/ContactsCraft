@@ -295,6 +295,7 @@ pub enum ActiveModal {
     AddAccount,
     EditCredentials(String),
     Confirm(ConfirmAction),
+    LinkedInImport,
     Help,
 }
 
@@ -571,18 +572,51 @@ fn non_empty(s: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+/// Per-field edit mode for Bulk Edit modal (matches V1 `Keep | Set | Clear`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BulkFieldMode {
+    #[default]
+    Keep,
+    Set,
+    Clear,
+}
+
+/// Per-cluster field choices for side-by-side duplicate merging.
+#[derive(Debug, Clone, Default)]
+pub struct MergeClusterSelection {
+    pub primary_id: Uuid,
+    pub name_source_id: Option<Uuid>,
+    pub company_source_id: Option<Uuid>,
+    pub title_source_id: Option<Uuid>,
+    pub avatar_owner_id: Option<Uuid>,
+}
+
 /// Editable draft for Bulk Edit modal.
 #[derive(Debug, Clone, Default)]
 pub struct BulkEditDraft {
-    pub apply_company: bool,
+    pub company_mode: BulkFieldMode,
     pub company: String,
-    pub apply_title: bool,
+    pub title_mode: BulkFieldMode,
     pub title: String,
     pub profile: Option<ContactProfile>,
     pub pinned: Option<bool>,
     pub clear_notes: bool,
-    pub add_group_id: Option<Uuid>,
-    pub remove_group_id: Option<Uuid>,
+    pub add_group_ids: BTreeSet<Uuid>,
+    pub remove_group_ids: BTreeSet<Uuid>,
+}
+
+impl BulkEditDraft {
+    /// Whether at least one field or group mutation has been selected.
+    #[must_use]
+    pub fn has_changes(&self) -> bool {
+        self.company_mode != BulkFieldMode::Keep
+            || self.title_mode != BulkFieldMode::Keep
+            || self.profile.is_some()
+            || self.pinned.is_some()
+            || self.clear_notes
+            || !self.add_group_ids.is_empty()
+            || !self.remove_group_ids.is_empty()
+    }
 }
 
 /// Editable draft for creating a multi-rule Smart Filter.
@@ -716,7 +750,7 @@ pub struct UiState {
     pub account_draft: AccountDraft,
     pub palette_query: String,
     pub palette_selected_idx: usize,
-    pub primary_merge_selection: BTreeMap<Uuid, Uuid>,
+    pub merge_selections: BTreeMap<Uuid, MergeClusterSelection>,
     pub focus_search: bool,
     pub focus_palette: bool,
     pub scroll_to_focused: bool,
@@ -773,7 +807,7 @@ impl Default for UiState {
             account_draft: AccountDraft::default(),
             palette_query: String::new(),
             palette_selected_idx: 0,
-            primary_merge_selection: BTreeMap::new(),
+            merge_selections: BTreeMap::new(),
             focus_search: false,
             focus_palette: false,
             scroll_to_focused: false,

@@ -2,19 +2,20 @@
 //! Command Palette, Create Group, Smart Filter Editor, and Add Sync Source.
 
 use contactscraft_core::{
-    AccountConfig, AccountProfile, ContactProfile, GroupProviderKind, MASS_DELETE_THRESHOLD,
-    MatchMode, ProviderKind, SmartFilter, SmartFilterField, SmartFilterOperator, SmartFilterRule,
-    SyncDirection, contact_display_name,
+    AccountConfig, AccountProfile, CanonicalContact, ContactProfile, GroupProviderKind,
+    HygieneIssueType, MASS_DELETE_THRESHOLD, MatchMode, MergeFieldOverrides, ProviderKind,
+    SmartFilter, SmartFilterField, SmartFilterOperator, SmartFilterRule, SyncDirection,
+    contact_display_name,
 };
 use contactscraft_engine::{Command, ProviderCredentials};
 use egui::{Align2, ComboBox, Context, RichText, ScrollArea, TextEdit, Ui, Window};
 use uuid::Uuid;
 
 use crate::i18n::Catalog;
-use crate::icons::paint_provider_icon;
+use crate::icons::{paint_provider_icon, paint_provider_icon_in_rect};
 use crate::state::{
-    ActiveModal, BulkEditDraft, ConfirmAction, ContactDraft, HelpTab, HostAction, MergeTab,
-    NavSection, UiState,
+    ActiveModal, BulkEditDraft, BulkFieldMode, ConfirmAction, ContactDraft, HelpTab, HostAction,
+    MergeClusterSelection, MergeTab, NavSection, UiState,
 };
 use crate::theme::{
     ThemePalette, card_frame, danger_button, pill_badge, primary_button, semibold_font,
@@ -40,15 +41,17 @@ pub fn render_modals(
     palette: &ThemePalette,
 ) -> ModalOutput {
     let mut out = ModalOutput::default();
-    if state.active_modal != ActiveModal::None {
-        render_modal_scrim(ctx, palette);
-    }
+    let scrim_clicked = if state.active_modal != ActiveModal::None {
+        render_modal_scrim(ctx, palette)
+    } else {
+        false
+    };
     match state.active_modal.clone() {
         ActiveModal::None => {}
         ActiveModal::MergeAndFix => render_merge_modal(ctx, state, catalog, palette, &mut out),
         ActiveModal::DryRunPreview => render_dry_run_modal(ctx, state, catalog, palette, &mut out),
-        ActiveModal::SmartFill => render_smart_fill_modal(ctx, state, catalog, &mut out),
-        ActiveModal::BulkEdit => render_bulk_edit_modal(ctx, state, catalog, &mut out),
+        ActiveModal::SmartFill => render_smart_fill_modal(ctx, state, catalog, palette, &mut out),
+        ActiveModal::BulkEdit => render_bulk_edit_modal(ctx, state, catalog, palette, &mut out),
         ActiveModal::CreateGroup => render_create_group_modal(ctx, state, catalog, &mut out),
         ActiveModal::SmartFilterEditor => {
             render_smart_filter_modal(ctx, state, catalog, &mut out);
@@ -63,22 +66,43 @@ pub fn render_modals(
         ActiveModal::Confirm(action) => {
             render_confirm_modal(ctx, state, &action, palette, &mut out);
         }
+        ActiveModal::LinkedInImport => {
+            render_linkedin_import_modal(ctx, catalog, palette, &mut out);
+        }
         ActiveModal::Help => render_help_modal(ctx, state, catalog, palette, &mut out),
+    }
+    if scrim_clicked && !matches!(state.active_modal, ActiveModal::Confirm(_)) {
+        state.account_draft.clear_secrets();
+        out.close = true;
     }
     out
 }
 
-fn render_modal_scrim(ctx: &Context, palette: &ThemePalette) {
+fn render_modal_scrim(ctx: &Context, palette: &ThemePalette) -> bool {
     let screen = ctx.content_rect();
-    let scrim_color = egui::Color32::from_black_alpha(if palette.is_dark { 115 } else { 55 });
+    let scrim_color = egui::Color32::from_black_alpha(if palette.is_dark { 125 } else { 60 });
+    let mut clicked = false;
     egui::Area::new(egui::Id::unique("cc_modal_scrim"))
         .order(egui::Order::Middle)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
-            let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
             ui.painter()
                 .rect_filled(rect, egui::CornerRadius::ZERO, scrim_color);
+            if resp.clicked() {
+                clicked = true;
+            }
         });
+    clicked
+}
+
+fn modal_window<'a>(title: impl Into<egui::WidgetText>, width: f32) -> Window<'a> {
+    Window::new(title)
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .collapsible(false)
+        .resizable(false)
+        .default_width(width)
 }
 
 fn render_merge_modal(
@@ -88,40 +112,117 @@ fn render_merge_modal(
     palette: &ThemePalette,
     out: &mut ModalOutput,
 ) {
-    Window::new(catalog.tr("Merge & Fix"))
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .collapsible(false)
-        .default_width(640.0)
+    let mut open = true;
+    modal_window(catalog.tr("Merge & Fix"), 780.0)
+        .open(&mut open)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.selectable_value(
-                    &mut state.merge_tab,
-                    MergeTab::Duplicates,
-                    format!("{} ({})", catalog.tr("Duplicates"), state.duplicates.len()),
-                );
-                ui.selectable_value(
-                    &mut state.merge_tab,
-                    MergeTab::Hygiene,
-                    format!("{} ({})", catalog.tr("Hygiene Fixes"), state.hygiene.len()),
-                );
+                for (tab, label, count) in [
+                    (
+                        MergeTab::Duplicates,
+                        catalog.tr("Duplicates"),
+                        state.duplicates.len(),
+                    ),
+                    (
+                        MergeTab::Hygiene,
+                        catalog.tr("Hygiene Fixes"),
+                        state.hygiene.len(),
+                    ),
+                ] {
+                    let active = state.merge_tab == tab;
+                    let fill = if active {
+                        palette.accent_soft
+                    } else {
+                        palette.panel
+                    };
+                    let fg = if active {
+                        palette.accent_text
+                    } else {
+                        palette.text_muted
+                    };
+                    let stroke = if active {
+                        egui::Stroke::new(1.0, palette.accent)
+                    } else {
+                        egui::Stroke::new(1.0, palette.border)
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("{label} ({count})"))
+                                    .font(semibold_font(12.0))
+                                    .color(fg),
+                            )
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(egui::CornerRadius::same(7)),
+                        )
+                        .clicked()
+                    {
+                        state.merge_tab = tab;
+                    }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Close").clicked() {
                         out.close = true;
                     }
-                    if ui.button(catalog.tr("Merge All Exact Matches")).clicked() {
-                        out.commands.push(Command::MergeAllExact);
+                    if state.merge_tab == MergeTab::Duplicates && !state.duplicates.is_empty() {
+                        let exact_count = state
+                            .duplicates
+                            .iter()
+                            .filter(|c| c.confidence >= 1.0)
+                            .count();
+                        if exact_count > 0
+                            && primary_button(
+                                ui,
+                                &format!(
+                                    "{} ({exact_count})",
+                                    catalog.tr("Merge All Exact Matches")
+                                ),
+                                palette,
+                            )
+                            .clicked()
+                        {
+                            out.commands.push(Command::MergeAllExact);
+                        }
+                    } else if state.merge_tab == MergeTab::Hygiene {
+                        let safe_issues: Vec<_> = state
+                            .hygiene
+                            .iter()
+                            .filter(|h| h.issue_type != HygieneIssueType::EmptyStub)
+                            .cloned()
+                            .collect();
+                        if !safe_issues.is_empty()
+                            && primary_button(
+                                ui,
+                                &format!("Fix All Safe Issues ({})", safe_issues.len()),
+                                palette,
+                            )
+                            .clicked()
+                        {
+                            for issue in safe_issues {
+                                out.commands.push(Command::ApplyHygieneFix {
+                                    contact_id: issue.contact_id,
+                                    issue_type: issue.issue_type,
+                                });
+                            }
+                        }
                     }
                 });
             });
+            ui.add_space(4.0);
             ui.separator();
+            ui.add_space(4.0);
 
             ScrollArea::vertical()
-                .max_height(380.0)
+                .max_height(480.0)
                 .show(ui, |ui| match state.merge_tab {
                     MergeTab::Duplicates => render_duplicates_tab(ui, state, palette, out),
-                    MergeTab::Hygiene => render_hygiene_tab(ui, state, out),
+                    MergeTab::Hygiene => render_hygiene_tab(ui, state, palette, out),
                 });
         });
+    if !open {
+        out.close = true;
+    }
 }
 
 fn render_duplicates_tab(
@@ -131,91 +232,574 @@ fn render_duplicates_tab(
     out: &mut ModalOutput,
 ) {
     if state.duplicates.is_empty() {
-        ui.label("No duplicate clusters detected.");
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new("No duplicate clusters detected.")
+                    .font(semibold_font(13.5))
+                    .color(palette.good),
+            );
+            ui.label(
+                RichText::new("Your contact list is clean.")
+                    .small()
+                    .color(palette.text_muted),
+            );
+        });
+        ui.add_space(24.0);
         return;
     }
-    for cluster in &state.duplicates {
-        ui.group(|ui| {
+
+    let clusters = state.duplicates.clone();
+    for cluster in &clusters {
+        let members: Vec<CanonicalContact> = cluster
+            .contacts
+            .iter()
+            .filter_map(|cid| state.contacts.iter().find(|c| c.id == *cid).cloned())
+            .collect();
+        if members.len() < 2 {
+            continue;
+        }
+
+        let sel = state
+            .merge_selections
+            .entry(cluster.cluster_id)
+            .or_insert_with(|| MergeClusterSelection {
+                primary_id: members[0].id,
+                ..MergeClusterSelection::default()
+            });
+        if !members.iter().any(|m| m.id == sel.primary_id) {
+            sel.primary_id = members[0].id;
+        }
+
+        card_frame(palette).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            // Cluster header bar
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{} ({:.0}%)",
-                        cluster.reason,
-                        cluster.confidence * 100.0
-                    ))
-                    .strong()
-                    .color(if cluster.confidence >= 1.0 {
-                        palette.good
-                    } else {
-                        palette.warn
-                    }),
+                let (badge_fg, badge_bg) = if cluster.confidence >= 1.0 {
+                    (palette.good, palette.good_soft)
+                } else {
+                    (palette.warn, palette.warn_soft)
+                };
+                pill_badge(
+                    ui,
+                    &format!("{:.0}% Match", cluster.confidence * 100.0),
+                    badge_fg,
+                    badge_bg,
+                    palette.border,
                 );
-            });
-            let selected_primary = state
-                .primary_merge_selection
-                .entry(cluster.cluster_id)
-                .or_insert_with(|| cluster.contacts.first().copied().unwrap_or_else(Uuid::nil));
-            for &cid in &cluster.contacts {
-                if let Some(c) = state.contacts.iter().find(|x| x.id == cid) {
-                    let email = c.emails.first().map(|e| e.email.as_str()).unwrap_or("");
-                    let phone = c.phones.first().map(|p| p.number.as_str()).unwrap_or("");
-                    let company = c.company.as_deref().unwrap_or("");
-                    let details = [email, phone, company]
-                        .into_iter()
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    let label = if details.is_empty() {
-                        contact_display_name(c)
-                    } else {
-                        format!("{} — {details}", contact_display_name(c))
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        ui.radio_value(selected_primary, cid, label);
-                        for src in c.links.keys().take(2) {
-                            let (badge, fg, bg) = crate::theme::provider_badge_style(src, palette);
-                            pill_badge(ui, badge, fg, bg, palette.border);
-                        }
-                    });
-                }
-            }
-            ui.horizontal(|ui| {
-                if ui.button("Merge").clicked() {
-                    out.commands.push(Command::MergeContacts {
-                        contact_ids: cluster.contacts.clone(),
-                        primary_id: Some(*selected_primary),
-                        overrides: None,
-                    });
-                }
-                if cluster.contacts.len() >= 2 && ui.button("Ignore").clicked() {
-                    let first = cluster.contacts[0];
-                    for &other in &cluster.contacts[1..] {
-                        out.commands
-                            .push(Command::IgnoreDuplicatePair { a: first, b: other });
+                ui.label(
+                    RichText::new(&cluster.reason)
+                        .small()
+                        .color(palette.text_muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if primary_button(ui, "Merge", palette).clicked() {
+                        let overrides = build_merge_overrides(&members, sel);
+                        out.commands.push(Command::MergeContacts {
+                            contact_ids: cluster.contacts.clone(),
+                            primary_id: Some(sel.primary_id),
+                            overrides: Some(overrides),
+                        });
                     }
+                    if ui.button("Not a Duplicate").clicked() {
+                        let first = cluster.contacts[0];
+                        for &other in &cluster.contacts[1..] {
+                            out.commands
+                                .push(Command::IgnoreDuplicatePair { a: first, b: other });
+                        }
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            // Side-by-side comparison cards
+            let cols_count = members.len().min(3);
+            ui.columns(cols_count, |cols| {
+                for (idx, m) in members.iter().take(cols_count).enumerate() {
+                    let is_primary = sel.primary_id == m.id;
+                    let fill = if is_primary {
+                        palette.accent_soft
+                    } else {
+                        palette.panel
+                    };
+                    let stroke = if is_primary {
+                        egui::Stroke::new(1.5, palette.accent)
+                    } else {
+                        egui::Stroke::new(1.0, palette.border)
+                    };
+                    egui::Frame::NONE
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(egui::CornerRadius::same(9))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(&mut cols[idx], |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(contact_display_name(m))
+                                            .font(semibold_font(13.0))
+                                            .color(palette.text),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let btn_lbl =
+                                            if is_primary { "Primary" } else { "Set Primary" };
+                                        let btn_fill = if is_primary {
+                                            palette.accent
+                                        } else {
+                                            palette.control
+                                        };
+                                        let btn_fg = if is_primary {
+                                            palette.on_accent
+                                        } else {
+                                            palette.text_muted
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(btn_lbl).small().color(btn_fg),
+                                                )
+                                                .fill(btn_fill)
+                                                .stroke(egui::Stroke::NONE)
+                                                .corner_radius(egui::CornerRadius::same(5)),
+                                            )
+                                            .clicked()
+                                        {
+                                            sel.primary_id = m.id;
+                                        }
+                                    },
+                                );
+                            });
+
+                            ui.horizontal_wrapped(|ui| {
+                                for src in m.links.keys().take(3) {
+                                    let (badge, fg, bg) =
+                                        crate::theme::provider_badge_style(src, palette);
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(14.0, 14.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    paint_provider_icon_in_rect(
+                                        ui,
+                                        rect,
+                                        provider_kind_from_key(src),
+                                        palette,
+                                    );
+                                    pill_badge(ui, badge, fg, bg, palette.border);
+                                }
+                            });
+
+                            let role_line = [
+                                m.title.as_deref().unwrap_or(""),
+                                m.company.as_deref().unwrap_or(""),
+                            ]
+                            .into_iter()
+                            .filter(|s| !s.trim().is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                            ui.label(
+                                RichText::new(if role_line.is_empty() {
+                                    "No company / title"
+                                } else {
+                                    &role_line
+                                })
+                                .small()
+                                .color(palette.text_muted),
+                            );
+
+                            let emails = m
+                                .emails
+                                .iter()
+                                .map(|e| e.email.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let phones = m
+                                .phones
+                                .iter()
+                                .map(|p| p.number.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            ui.label(
+                                RichText::new(format!(
+                                    "Email: {}",
+                                    if emails.is_empty() { "—" } else { &emails }
+                                ))
+                                .small()
+                                .color(palette.text),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Phone: {}",
+                                    if phones.is_empty() { "—" } else { &phones }
+                                ))
+                                .small()
+                                .color(palette.text),
+                            );
+                            if !m.groups.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("Groups: {} assigned", m.groups.len()))
+                                        .small()
+                                        .color(palette.text_muted),
+                                );
+                            }
+                            if let Some(note) = m.notes.as_deref().filter(|s| !s.trim().is_empty())
+                            {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("“{}”", note.trim()))
+                                            .small()
+                                            .italics()
+                                            .color(palette.text_muted),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        });
                 }
             });
+
+            // Per-field "Choose what to keep" selector when members differ
+            render_merge_field_choices(ui, &members, sel, palette);
+
+            // Merged Result Preview bar
+            render_merged_preview_bar(ui, &members, sel, palette);
         });
+        ui.add_space(8.0);
     }
 }
 
-fn render_hygiene_tab(ui: &mut Ui, state: &UiState, out: &mut ModalOutput) {
+fn provider_kind_from_key(src: &str) -> ProviderKind {
+    let lower = src.to_ascii_lowercase();
+    if lower.contains("google") {
+        ProviderKind::Google
+    } else if lower.contains("icloud") {
+        ProviderKind::ICloud
+    } else if lower.contains("m365") || lower.contains("microsoft") {
+        ProviderKind::M365
+    } else if lower.contains("macos") {
+        ProviderKind::MacOs
+    } else {
+        ProviderKind::Local
+    }
+}
+
+fn render_merge_field_choices(
+    ui: &mut Ui,
+    members: &[CanonicalContact],
+    sel: &mut MergeClusterSelection,
+    palette: &ThemePalette,
+) {
+    let distinct_names: Vec<(Uuid, String)> = distinct_by_lower(members, |m| {
+        let n = contact_display_name(m);
+        (!n.is_empty() && n != "Unnamed").then_some(n)
+    });
+    let distinct_companies: Vec<(Uuid, String)> = distinct_by_lower(members, |m| {
+        m.company
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+    let distinct_titles: Vec<(Uuid, String)> = distinct_by_lower(members, |m| {
+        m.title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+    if distinct_names.len() <= 1 && distinct_companies.len() <= 1 && distinct_titles.len() <= 1 {
+        return;
+    }
+
+    ui.add_space(6.0);
+    subtle_card_frame(palette).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(
+            RichText::new("CHOOSE FIELDS TO KEEP")
+                .font(semibold_font(10.0))
+                .color(palette.text_muted),
+        );
+        if distinct_names.len() > 1 {
+            render_choice_chips(
+                ui,
+                "Name",
+                &distinct_names,
+                &mut sel.name_source_id,
+                sel.primary_id,
+                palette,
+            );
+        }
+        if distinct_companies.len() > 1 {
+            render_choice_chips(
+                ui,
+                "Company",
+                &distinct_companies,
+                &mut sel.company_source_id,
+                sel.primary_id,
+                palette,
+            );
+        }
+        if distinct_titles.len() > 1 {
+            render_choice_chips(
+                ui,
+                "Title",
+                &distinct_titles,
+                &mut sel.title_source_id,
+                sel.primary_id,
+                palette,
+            );
+        }
+    });
+}
+
+fn distinct_by_lower(
+    members: &[CanonicalContact],
+    extract: impl Fn(&CanonicalContact) -> Option<String>,
+) -> Vec<(Uuid, String)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for m in members {
+        if let Some(val) = extract(m) {
+            let key = val.to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push((m.id, val));
+            }
+        }
+    }
+    out
+}
+
+fn render_choice_chips(
+    ui: &mut Ui,
+    field_label: &str,
+    options: &[(Uuid, String)],
+    selected: &mut Option<Uuid>,
+    primary_id: Uuid,
+    palette: &ThemePalette,
+) {
+    let active_id = selected.unwrap_or(primary_id);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!("{field_label}:"))
+                .small()
+                .color(palette.text_muted),
+        );
+        for (id, label) in options {
+            let is_active = active_id == *id;
+            let fill = if is_active {
+                palette.accent
+            } else {
+                palette.control
+            };
+            let fg = if is_active {
+                palette.on_accent
+            } else {
+                palette.text
+            };
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(label).small().color(fg))
+                        .fill(fill)
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(egui::CornerRadius::same(6)),
+                )
+                .clicked()
+            {
+                *selected = Some(*id);
+            }
+        }
+    });
+}
+
+fn build_merge_overrides(
+    members: &[CanonicalContact],
+    sel: &MergeClusterSelection,
+) -> MergeFieldOverrides {
+    let by_id = |id: Option<Uuid>| id.and_then(|u| members.iter().find(|m| m.id == u));
+    let name_src = by_id(sel.name_source_id);
+    let company_src = by_id(sel.company_source_id);
+    let title_src = by_id(sel.title_source_id);
+    MergeFieldOverrides {
+        first_name: name_src.map(|m| m.first_name.clone()),
+        last_name: name_src.map(|m| m.last_name.clone()),
+        company: company_src.and_then(|m| m.company.clone()),
+        title: title_src.and_then(|m| m.title.clone()),
+        avatar_owner_id: sel.avatar_owner_id,
+        ..MergeFieldOverrides::default()
+    }
+}
+
+fn render_merged_preview_bar(
+    ui: &mut Ui,
+    members: &[CanonicalContact],
+    sel: &MergeClusterSelection,
+    palette: &ThemePalette,
+) {
+    let primary = members
+        .iter()
+        .find(|m| m.id == sel.primary_id)
+        .unwrap_or(&members[0]);
+    let name_src = sel
+        .name_source_id
+        .and_then(|id| members.iter().find(|m| m.id == id))
+        .unwrap_or(primary);
+    let company = sel
+        .company_source_id
+        .and_then(|id| members.iter().find(|m| m.id == id))
+        .and_then(|m| m.company.as_deref())
+        .or_else(|| members.iter().find_map(|m| m.company.as_deref()));
+    let title = sel
+        .title_source_id
+        .and_then(|id| members.iter().find(|m| m.id == id))
+        .and_then(|m| m.title.as_deref())
+        .or_else(|| members.iter().find_map(|m| m.title.as_deref()));
+    let total_emails: std::collections::HashSet<String> = members
+        .iter()
+        .flat_map(|m| m.emails.iter().map(|e| e.email.trim().to_ascii_lowercase()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let total_phones: std::collections::HashSet<String> = members
+        .iter()
+        .flat_map(|m| {
+            m.phones.iter().map(|p| {
+                p.number
+                    .chars()
+                    .filter(char::is_ascii_digit)
+                    .collect::<String>()
+            })
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    ui.add_space(6.0);
+    egui::Frame::NONE
+        .fill(palette.good_soft)
+        .stroke(egui::Stroke::new(1.0, palette.border))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("MERGED RESULT:")
+                        .font(semibold_font(10.5))
+                        .color(palette.good),
+                );
+                ui.label(
+                    RichText::new(contact_display_name(name_src))
+                        .font(semibold_font(12.0))
+                        .color(palette.text),
+                );
+                if let Some(c) = company.filter(|s| !s.trim().is_empty()) {
+                    ui.label(
+                        RichText::new(format!("· {c}"))
+                            .small()
+                            .color(palette.text_muted),
+                    );
+                }
+                if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+                    ui.label(
+                        RichText::new(format!("({t})"))
+                            .small()
+                            .color(palette.text_muted),
+                    );
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "· {} email(s) · {} phone(s) preserved",
+                        total_emails.len(),
+                        total_phones.len()
+                    ))
+                    .small()
+                    .color(palette.text_muted),
+                );
+            });
+        });
+}
+
+fn render_hygiene_tab(ui: &mut Ui, state: &UiState, palette: &ThemePalette, out: &mut ModalOutput) {
     if state.hygiene.is_empty() {
-        ui.label("No hygiene issues found.");
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new("No hygiene issues found.")
+                    .font(semibold_font(13.5))
+                    .color(palette.good),
+            );
+            ui.label(
+                RichText::new("All phone numbers, emails, and contact records look tidy.")
+                    .small()
+                    .color(palette.text_muted),
+            );
+        });
+        ui.add_space(24.0);
         return;
     }
     for issue in &state.hygiene {
-        ui.group(|ui| {
-            ui.label(RichText::new(&issue.contact_name).strong());
-            ui.label(&issue.summary);
-            ui.label(RichText::new(&issue.details).small());
-            if ui.button("Apply Fix").clicked() {
-                out.commands.push(Command::ApplyHygieneFix {
-                    contact_id: issue.contact_id,
-                    issue_type: issue.issue_type,
+        let (tag_label, tag_fg, tag_bg, cta_label, is_danger) = match issue.issue_type {
+            HygieneIssueType::DuplicateFields => (
+                "Duplicate Fields",
+                palette.accent_text,
+                palette.accent_soft,
+                "Remove Duplicates",
+                false,
+            ),
+            HygieneIssueType::UnformattedPhones => (
+                "Phone Format",
+                palette.warn,
+                palette.warn_soft,
+                "Format Phone",
+                false,
+            ),
+            HygieneIssueType::EmptyStub => (
+                "Empty Stub",
+                palette.bad,
+                palette.bad_soft,
+                "Move to Trash",
+                true,
+            ),
+        };
+        subtle_card_frame(palette).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&issue.contact_name)
+                                .font(semibold_font(13.0))
+                                .color(palette.text),
+                        );
+                        pill_badge(ui, tag_label, tag_fg, tag_bg, palette.border);
+                    });
+                    ui.label(RichText::new(&issue.summary).small().color(palette.text));
+                    if !issue.details.trim().is_empty() {
+                        ui.label(
+                            RichText::new(&issue.details)
+                                .small()
+                                .color(palette.text_muted),
+                        );
+                    }
                 });
-            }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let clicked = if is_danger {
+                        danger_button(ui, cta_label, palette).clicked()
+                    } else {
+                        primary_button(ui, cta_label, palette).clicked()
+                    };
+                    if clicked {
+                        out.commands.push(Command::ApplyHygieneFix {
+                            contact_id: issue.contact_id,
+                            issue_type: issue.issue_type,
+                        });
+                    }
+                });
+            });
         });
+        ui.add_space(6.0);
     }
 }
 
@@ -226,10 +810,9 @@ fn render_dry_run_modal(
     palette: &ThemePalette,
     out: &mut ModalOutput,
 ) {
-    Window::new(catalog.tr("Sync Dry-Run Preview"))
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .collapsible(false)
-        .default_width(540.0)
+    let mut open = true;
+    modal_window(catalog.tr("Sync Dry-Run Preview"), 540.0)
+        .open(&mut open)
         .show(ctx, |ui| {
             ui.label(format!(
                 "Pending changes: {} ({} contacts, {} deleted contacts, {} deleted groups)",
@@ -271,18 +854,21 @@ fn render_dry_run_modal(
                 }
             });
         });
+    if !open {
+        out.close = true;
+    }
 }
 
 fn render_smart_fill_modal(
     ctx: &Context,
     state: &mut UiState,
     catalog: &Catalog,
+    palette: &ThemePalette,
     out: &mut ModalOutput,
 ) {
-    Window::new(catalog.tr("Smart Fill"))
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .collapsible(false)
-        .default_width(480.0)
+    let mut open = true;
+    modal_window(catalog.tr("Smart Fill"), 480.0)
+        .open(&mut open)
         .show(ctx, |ui| {
             ui.label("Paste an email signature or block of contact text:");
             ui.add(
@@ -290,8 +876,9 @@ fn render_smart_fill_modal(
                     .desired_rows(6)
                     .desired_width(f32::INFINITY),
             );
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button("Parse").clicked() {
+                if primary_button(ui, "Parse", palette).clicked() {
                     out.commands.push(Command::ParseSignature {
                         text: state.smart_fill_input.clone(),
                     });
@@ -313,7 +900,7 @@ fn render_smart_fill_modal(
                     parsed.title.as_deref().unwrap_or("-"),
                     parsed.company.as_deref().unwrap_or("-")
                 ));
-                if ui.button("Create Contact from Parsed").clicked() {
+                if primary_button(ui, "Create Contact from Parsed", palette).clicked() {
                     let mut draft = ContactDraft::new_empty();
                     draft.first_name = parsed.first_name.clone().unwrap_or_default();
                     draft.last_name = parsed.last_name.clone().unwrap_or_default();
@@ -326,6 +913,9 @@ fn render_smart_fill_modal(
                 }
             }
         });
+    if !open {
+        out.close = true;
+    }
 }
 
 fn sync_direction_label(dir: SyncDirection, catalog: &Catalog) -> &str {
@@ -341,15 +931,6 @@ fn account_profile_label(profile: AccountProfile) -> &'static str {
         AccountProfile::All => "All",
         AccountProfile::Work => "Work",
         AccountProfile::Personal => "Personal",
-    }
-}
-
-fn contact_profile_opt_label(profile: Option<ContactProfile>) -> &'static str {
-    match profile {
-        None => "Unchanged",
-        Some(ContactProfile::Shared) => "Shared",
-        Some(ContactProfile::Work) => "Work",
-        Some(ContactProfile::Personal) => "Personal",
     }
 }
 
@@ -411,129 +992,327 @@ const ALL_SMART_OPS: &[SmartFilterOperator] = &[
     SmartFilterOperator::IsNotEmpty,
 ];
 
+fn segmented_mode_row<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    current: &mut T,
+    options: &[(T, &str)],
+    palette: &ThemePalette,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for &(val, label) in options {
+            let active = *current == val;
+            let fill = if active {
+                palette.accent
+            } else {
+                palette.control
+            };
+            let fg = if active {
+                palette.on_accent
+            } else {
+                palette.text_muted
+            };
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(label).font(semibold_font(11.5)).color(fg))
+                        .fill(fill)
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(egui::CornerRadius::same(6)),
+                )
+                .clicked()
+            {
+                *current = val;
+            }
+        }
+    });
+}
+
 fn render_bulk_edit_modal(
     ctx: &Context,
     state: &mut UiState,
     catalog: &Catalog,
+    palette: &ThemePalette,
     out: &mut ModalOutput,
 ) {
-    Window::new(format!(
-        "{} ({} selected)",
-        catalog.tr("Bulk Edit"),
-        state.selected_ids.len()
-    ))
-    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-    .collapsible(false)
-    .show(ctx, |ui| {
-        ui.checkbox(&mut state.bulk_draft.apply_company, "Set Company");
-        if state.bulk_draft.apply_company {
-            ui.text_edit_singleline(&mut state.bulk_draft.company);
-        }
-        ui.checkbox(&mut state.bulk_draft.apply_title, "Set Job Title");
-        if state.bulk_draft.apply_title {
-            ui.text_edit_singleline(&mut state.bulk_draft.title);
-        }
-        ComboBox::from_id_salt("bulk_profile")
-            .selected_text(format!(
-                "Profile: {}",
-                contact_profile_opt_label(state.bulk_draft.profile)
-            ))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut state.bulk_draft.profile, None, "Unchanged");
-                ui.selectable_value(
-                    &mut state.bulk_draft.profile,
-                    Some(ContactProfile::Shared),
-                    "Shared",
-                );
-                ui.selectable_value(
-                    &mut state.bulk_draft.profile,
-                    Some(ContactProfile::Work),
-                    "Work",
-                );
-                ui.selectable_value(
-                    &mut state.bulk_draft.profile,
-                    Some(ContactProfile::Personal),
-                    "Personal",
-                );
-            });
-        ComboBox::from_id_salt("bulk_pin")
-            .selected_text(match state.bulk_draft.pinned {
-                None => "Pinned: Unchanged",
-                Some(true) => "Pinned: Pin Selected",
-                Some(false) => "Pinned: Unpin Selected",
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut state.bulk_draft.pinned, None, "Unchanged");
-                ui.selectable_value(&mut state.bulk_draft.pinned, Some(true), "Pin Selected");
-                ui.selectable_value(&mut state.bulk_draft.pinned, Some(false), "Unpin Selected");
-            });
-        if !state.groups.is_empty() {
-            let add_label = state
-                .bulk_draft
-                .add_group_id
-                .and_then(|gid| state.groups.iter().find(|g| g.id == gid))
-                .map_or("None", |g| g.name.as_str());
-            ComboBox::from_id_salt("bulk_add_group")
-                .selected_text(format!("Add to Group: {add_label}"))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut state.bulk_draft.add_group_id, None, "None");
-                    for g in &state.groups {
-                        ui.selectable_value(
-                            &mut state.bulk_draft.add_group_id,
-                            Some(g.id),
-                            &g.name,
-                        );
-                    }
-                });
-            let rem_label = state
-                .bulk_draft
-                .remove_group_id
-                .and_then(|gid| state.groups.iter().find(|g| g.id == gid))
-                .map_or("None", |g| g.name.as_str());
-            ComboBox::from_id_salt("bulk_remove_group")
-                .selected_text(format!("Remove from Group: {rem_label}"))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut state.bulk_draft.remove_group_id, None, "None");
-                    for g in &state.groups {
-                        ui.selectable_value(
-                            &mut state.bulk_draft.remove_group_id,
-                            Some(g.id),
-                            &g.name,
-                        );
-                    }
-                });
-        }
-        ui.checkbox(&mut state.bulk_draft.clear_notes, "Clear Notes");
+    let count = state.selected_ids.len();
+    let count_label = if count == 1 {
+        "1 contact".to_owned()
+    } else {
+        format!("{count} contacts")
+    };
+    let mut open = true;
+    modal_window(format!("{} {count_label}", catalog.tr("Bulk Edit")), 520.0)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new("Only changed fields apply. A .vcf backup is saved automatically.")
+                    .small()
+                    .color(palette.text_muted),
+            );
+            ui.add_space(8.0);
 
-        ui.horizontal(|ui| {
-            if ui.button("Apply").clicked() {
-                let ids: Vec<Uuid> = state.selected_ids.iter().copied().collect();
-                out.commands.push(Command::BulkUpdateContacts {
-                    contact_ids: ids,
-                    company: state
-                        .bulk_draft
-                        .apply_company
-                        .then(|| state.bulk_draft.company.clone()),
-                    title: state
-                        .bulk_draft
-                        .apply_title
-                        .then(|| state.bulk_draft.title.clone()),
-                    profile: state.bulk_draft.profile,
-                    pinned: state.bulk_draft.pinned,
-                    add_group_ids: state.bulk_draft.add_group_id.into_iter().collect(),
-                    remove_group_ids: state.bulk_draft.remove_group_id.into_iter().collect(),
-                    clear_notes: state.bulk_draft.clear_notes,
+            ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                // Company
+                subtle_card_frame(palette).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Company")
+                                .font(semibold_font(12.0))
+                                .color(palette.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            segmented_mode_row(
+                                ui,
+                                &mut state.bulk_draft.company_mode,
+                                &[
+                                    (BulkFieldMode::Clear, "Clear"),
+                                    (BulkFieldMode::Set, "Set"),
+                                    (BulkFieldMode::Keep, "Keep"),
+                                ],
+                                palette,
+                            );
+                        });
+                    });
+                    if state.bulk_draft.company_mode == BulkFieldMode::Set {
+                        ui.add_space(4.0);
+                        ui.add(
+                            TextEdit::singleline(&mut state.bulk_draft.company)
+                                .hint_text("Enter company name...")
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
                 });
-                state.bulk_draft = BulkEditDraft::default();
-                state.selected_ids.clear();
-                out.close = true;
-            }
-            if ui.button("Cancel").clicked() {
-                state.bulk_draft = BulkEditDraft::default();
-                out.close = true;
-            }
+                ui.add_space(6.0);
+
+                // Job Title
+                subtle_card_frame(palette).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Job Title")
+                                .font(semibold_font(12.0))
+                                .color(palette.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            segmented_mode_row(
+                                ui,
+                                &mut state.bulk_draft.title_mode,
+                                &[
+                                    (BulkFieldMode::Clear, "Clear"),
+                                    (BulkFieldMode::Set, "Set"),
+                                    (BulkFieldMode::Keep, "Keep"),
+                                ],
+                                palette,
+                            );
+                        });
+                    });
+                    if state.bulk_draft.title_mode == BulkFieldMode::Set {
+                        ui.add_space(4.0);
+                        ui.add(
+                            TextEdit::singleline(&mut state.bulk_draft.title)
+                                .hint_text("Enter job title...")
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
+                });
+                ui.add_space(6.0);
+
+                // Profile & Pin
+                subtle_card_frame(palette).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Profile")
+                                .font(semibold_font(12.0))
+                                .color(palette.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            segmented_mode_row(
+                                ui,
+                                &mut state.bulk_draft.profile,
+                                &[
+                                    (Some(ContactProfile::Personal), "Personal"),
+                                    (Some(ContactProfile::Work), "Work"),
+                                    (Some(ContactProfile::Shared), "Shared"),
+                                    (None, "Keep"),
+                                ],
+                                palette,
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Pinned")
+                                .font(semibold_font(12.0))
+                                .color(palette.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            segmented_mode_row(
+                                ui,
+                                &mut state.bulk_draft.pinned,
+                                &[(Some(false), "Unpin"), (Some(true), "Pin"), (None, "Keep")],
+                                palette,
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Notes")
+                                .font(semibold_font(12.0))
+                                .color(palette.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            segmented_mode_row(
+                                ui,
+                                &mut state.bulk_draft.clear_notes,
+                                &[(true, "Clear Notes"), (false, "Keep")],
+                                palette,
+                            );
+                        });
+                    });
+                });
+
+                // Groups (+ Add / - Remove pills)
+                if !state.groups.is_empty() {
+                    ui.add_space(6.0);
+                    subtle_card_frame(palette).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            RichText::new("Groups")
+                                .font(semibold_font(12.0))
+                                .color(palette.text),
+                        );
+                        ui.add_space(4.0);
+                        for g in &state.groups {
+                            let is_add = state.bulk_draft.add_group_ids.contains(&g.id);
+                            let is_rem = state.bulk_draft.remove_group_ids.contains(&g.id);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&g.name).small().color(palette.text),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let rem_fill = if is_rem {
+                                            palette.bad_soft
+                                        } else {
+                                            palette.control
+                                        };
+                                        let rem_fg = if is_rem {
+                                            palette.bad
+                                        } else {
+                                            palette.text_muted
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("- Remove").small().color(rem_fg),
+                                                )
+                                                .fill(rem_fill)
+                                                .stroke(egui::Stroke::NONE)
+                                                .corner_radius(egui::CornerRadius::same(5)),
+                                            )
+                                            .clicked()
+                                        {
+                                            if is_rem {
+                                                state.bulk_draft.remove_group_ids.remove(&g.id);
+                                            } else {
+                                                state.bulk_draft.remove_group_ids.insert(g.id);
+                                                state.bulk_draft.add_group_ids.remove(&g.id);
+                                            }
+                                        }
+                                        let add_fill = if is_add {
+                                            palette.good_soft
+                                        } else {
+                                            palette.control
+                                        };
+                                        let add_fg = if is_add {
+                                            palette.good
+                                        } else {
+                                            palette.text_muted
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("+ Add").small().color(add_fg),
+                                                )
+                                                .fill(add_fill)
+                                                .stroke(egui::Stroke::NONE)
+                                                .corner_radius(egui::CornerRadius::same(5)),
+                                            )
+                                            .clicked()
+                                        {
+                                            if is_add {
+                                                state.bulk_draft.add_group_ids.remove(&g.id);
+                                            } else {
+                                                state.bulk_draft.add_group_ids.insert(g.id);
+                                                state.bulk_draft.remove_group_ids.remove(&g.id);
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    });
+                }
+            });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            let can_apply = state.bulk_draft.has_changes() && !state.selected_ids.is_empty();
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(can_apply, |ui| {
+                    if primary_button(ui, &format!("Apply to {count_label}"), palette).clicked() {
+                        let ids: Vec<Uuid> = state.selected_ids.iter().copied().collect();
+                        let company = match state.bulk_draft.company_mode {
+                            BulkFieldMode::Keep => None,
+                            BulkFieldMode::Set => Some(state.bulk_draft.company.trim().to_owned()),
+                            BulkFieldMode::Clear => Some(String::new()),
+                        };
+                        let title = match state.bulk_draft.title_mode {
+                            BulkFieldMode::Keep => None,
+                            BulkFieldMode::Set => Some(state.bulk_draft.title.trim().to_owned()),
+                            BulkFieldMode::Clear => Some(String::new()),
+                        };
+                        out.commands.push(Command::BulkUpdateContacts {
+                            contact_ids: ids,
+                            company,
+                            title,
+                            profile: state.bulk_draft.profile,
+                            pinned: state.bulk_draft.pinned,
+                            add_group_ids: state.bulk_draft.add_group_ids.iter().copied().collect(),
+                            remove_group_ids: state
+                                .bulk_draft
+                                .remove_group_ids
+                                .iter()
+                                .copied()
+                                .collect(),
+                            clear_notes: state.bulk_draft.clear_notes,
+                        });
+                        state.bulk_draft = BulkEditDraft::default();
+                        state.selected_ids.clear();
+                        out.close = true;
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Cancel").clicked() {
+                        state.bulk_draft = BulkEditDraft::default();
+                        out.close = true;
+                    }
+                });
+            });
         });
-    });
+    if !open {
+        state.bulk_draft = BulkEditDraft::default();
+        out.close = true;
+    }
 }
 
 fn render_create_group_modal(
@@ -542,10 +1321,9 @@ fn render_create_group_modal(
     catalog: &Catalog,
     out: &mut ModalOutput,
 ) {
-    Window::new(catalog.tr("+ New Group"))
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .collapsible(false)
-        .default_width(340.0)
+    let mut open = true;
+    modal_window(catalog.tr("+ New Group"), 340.0)
+        .open(&mut open)
         .show(ctx, |ui| {
             ui.label("Group Name");
             let te = ui.add(
@@ -575,6 +1353,9 @@ fn render_create_group_modal(
                 }
             });
         });
+    if !open {
+        out.close = true;
+    }
 }
 
 fn render_smart_filter_modal(
@@ -583,10 +1364,9 @@ fn render_smart_filter_modal(
     catalog: &Catalog,
     out: &mut ModalOutput,
 ) {
-    Window::new(catalog.tr("+ New Filter"))
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .collapsible(false)
-        .default_width(520.0)
+    let mut open = true;
+    modal_window(catalog.tr("+ New Filter"), 520.0)
+        .open(&mut open)
         .show(ctx, |ui| {
             ui.label("Filter Name");
             ui.text_edit_singleline(&mut state.smart_filter_draft.name);
@@ -677,6 +1457,9 @@ fn render_smart_filter_modal(
                 }
             });
         });
+    if !open {
+        out.close = true;
+    }
 }
 
 enum PaletteItem {
@@ -723,10 +1506,9 @@ fn render_command_palette(
     palette: &ThemePalette,
     out: &mut ModalOutput,
 ) {
-    Window::new(catalog.tr("Command Palette"))
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .collapsible(false)
-        .default_width(440.0)
+    let mut open = true;
+    modal_window(catalog.tr("Command Palette"), 440.0)
+        .open(&mut open)
         .show(ctx, |ui| {
             let input = ui.add(
                 TextEdit::singleline(&mut state.palette_query)
@@ -859,6 +1641,9 @@ fn render_command_palette(
                 });
             });
         });
+    if !open {
+        out.close = true;
+    }
 }
 
 fn render_icloud_auth_fields(ui: &mut Ui, draft: &mut crate::state::AccountDraft) {
@@ -1121,10 +1906,9 @@ fn render_add_account_modal(
     palette: &ThemePalette,
     out: &mut ModalOutput,
 ) {
-    Window::new("Add Sync Source")
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .collapsible(false)
-        .default_width(500.0)
+    let mut open = true;
+    modal_window("Add Sync Source", 520.0)
+        .open(&mut open)
         .show(ctx, |ui| {
             render_provider_cards(ui, state, catalog, palette);
             ui.add_space(6.0);
@@ -1214,6 +1998,10 @@ fn render_add_account_modal(
             ui.add_space(10.0);
             render_add_account_footer(ui, state, catalog, palette, out);
         });
+    if !open {
+        state.account_draft.clear_secrets();
+        out.close = true;
+    }
 }
 
 fn render_add_account_footer(
@@ -1388,10 +2176,9 @@ fn render_edit_credentials_modal(
         return;
     };
     let is_oauth = matches!(account.provider, ProviderKind::Google | ProviderKind::M365);
-    Window::new(format!("Sign in — {}", account.name))
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .collapsible(false)
-        .default_width(460.0)
+    let mut open = true;
+    modal_window(format!("Sign in — {}", account.name), 460.0)
+        .open(&mut open)
         .show(ctx, |ui| {
             subtle_card_frame(palette).show(ui, |ui| match account.provider {
                 ProviderKind::ICloud => render_icloud_auth_fields(ui, &mut state.account_draft),
@@ -1454,6 +2241,10 @@ fn render_edit_credentials_modal(
                 });
             });
         });
+    if !open {
+        state.account_draft.clear_secrets();
+        out.close = true;
+    }
 }
 
 fn render_confirm_modal(
@@ -1569,42 +2360,43 @@ fn render_confirm_modal(
         ),
     };
 
-    Window::new(title)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .collapsible(false)
-        .default_width(420.0)
-        .show(ctx, |ui| {
-            ui.label(RichText::new(summary).color(palette.text));
-            if needs_mass_guard {
-                ui.add_space(8.0);
-                ui.checkbox(
-                    &mut state.confirm_override_checked,
-                    "I understand — override mass-deletion guard (> 25 contacts)",
-                );
-            }
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                let can_confirm = !needs_mass_guard || state.confirm_override_checked;
-                ui.add_enabled_ui(can_confirm, |ui| {
-                    let clicked = if is_danger {
-                        danger_button(ui, &cta_label, palette).clicked()
-                    } else {
-                        primary_button(ui, &cta_label, palette).clicked()
-                    };
-                    if clicked {
-                        execute_confirm_action(state, action, out);
-                        state.confirm_override_checked = false;
-                        out.close = true;
-                    }
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Cancel").clicked() {
-                        state.confirm_override_checked = false;
-                        out.close = true;
-                    }
-                });
+    let mut open = true;
+    modal_window(title, 420.0).open(&mut open).show(ctx, |ui| {
+        ui.label(RichText::new(summary).color(palette.text));
+        if needs_mass_guard {
+            ui.add_space(8.0);
+            ui.checkbox(
+                &mut state.confirm_override_checked,
+                "I understand — override mass-deletion guard (> 25 contacts)",
+            );
+        }
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            let can_confirm = !needs_mass_guard || state.confirm_override_checked;
+            ui.add_enabled_ui(can_confirm, |ui| {
+                let clicked = if is_danger {
+                    danger_button(ui, &cta_label, palette).clicked()
+                } else {
+                    primary_button(ui, &cta_label, palette).clicked()
+                };
+                if clicked {
+                    execute_confirm_action(state, action, out);
+                    state.confirm_override_checked = false;
+                    out.close = true;
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Cancel").clicked() {
+                    state.confirm_override_checked = false;
+                    out.close = true;
+                }
             });
         });
+    });
+    if !open {
+        state.confirm_override_checked = false;
+        out.close = true;
+    }
 }
 
 fn execute_confirm_action(state: &mut UiState, action: &ConfirmAction, out: &mut ModalOutput) {
@@ -1664,6 +2456,106 @@ fn execute_confirm_action(state: &mut UiState, action: &ConfirmAction, out: &mut
     }
 }
 
+fn render_linkedin_import_modal(
+    ctx: &Context,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+    out: &mut ModalOutput,
+) {
+    let mut open = true;
+    modal_window(catalog.tr("Import LinkedIn Connections"), 540.0)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                pill_badge(
+                    ui,
+                    "in",
+                    egui::Color32::WHITE,
+                    egui::Color32::from_rgb(10, 102, 194),
+                    palette.border,
+                );
+                ui.label(
+                    RichText::new("Bring your LinkedIn connections in safely via official CSV export")
+                        .small()
+                        .color(palette.text_muted),
+                );
+            });
+            ui.add_space(8.0);
+
+            egui::Frame::NONE
+                .fill(palette.good_soft)
+                .stroke(egui::Stroke::new(1.0, palette.border))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Why official CSV export?")
+                            .font(semibold_font(12.0))
+                            .color(palette.good),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "ContactsCraft never scrapes LinkedIn or asks for your LinkedIn password. \
+                             LinkedIn's official archive exports Connections.csv with names, companies, \
+                             positions, and shared emails—automatically deduplicated on import with a \
+                             pre-import backup.",
+                        )
+                        .small()
+                        .color(palette.text),
+                    );
+                });
+            ui.add_space(8.0);
+
+            subtle_card_frame(palette).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new("HOW TO EXPORT CONNECTIONS.CSV (~10 MINUTES)")
+                        .font(semibold_font(10.5))
+                        .color(palette.text_muted),
+                );
+                ui.add_space(4.0);
+                for (num, text) in [
+                    ("1.", "Go to linkedin.com and click your profile photo → Me."),
+                    ("2.", "Select Settings & Privacy from the menu."),
+                    ("3.", "In the left sidebar, click Data Privacy."),
+                    ("4.", "Click Get a copy of your data."),
+                    (
+                        "5.",
+                        "Check Connections, then click Request archive. LinkedIn emails a download link with Connections.csv.",
+                    ),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(num)
+                                .font(semibold_font(11.5))
+                                .color(palette.accent_text),
+                        );
+                        ui.label(RichText::new(text).small().color(palette.text));
+                    });
+                }
+            });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if primary_button(ui, "Select Connections.csv...", palette).clicked() {
+                    out.host_actions.push(HostAction::PickImportFile);
+                    out.close = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        out.close = true;
+                    }
+                });
+            });
+        });
+    if !open {
+        out.close = true;
+    }
+}
+
 fn render_help_modal(
     ctx: &Context,
     state: &mut UiState,
@@ -1671,11 +2563,10 @@ fn render_help_modal(
     palette: &ThemePalette,
     out: &mut ModalOutput,
 ) {
-    Window::new(catalog.tr("Help & Documentation"))
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .collapsible(false)
-        .default_width(680.0)
+    let mut open = true;
+    modal_window(catalog.tr("Help & Documentation"), 680.0)
         .default_height(520.0)
+        .open(&mut open)
         .show(ctx, |ui| {
             ui.label(
                 RichText::new("Sync modes, local hub architecture, cloud setup checklists, safety & shortcuts")
@@ -1749,6 +2640,9 @@ fn render_help_modal(
                 });
             });
         });
+    if !open {
+        out.close = true;
+    }
 }
 
 fn help_section_card(ui: &mut Ui, title: &str, body: &str, palette: &ThemePalette) {
