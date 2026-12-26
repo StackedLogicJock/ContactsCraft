@@ -3,13 +3,16 @@
 use contactscraft_core::{
     AccountProfile, BackupProvider, BackupReason, ProviderKind, SyncDirection,
 };
-use contactscraft_engine::Command;
+use contactscraft_engine::{Command, ExportFormat};
 use egui::{ComboBox, Margin, RichText, ScrollArea, Ui};
 use uuid::Uuid;
 
 use crate::header::render_pending_changes_popover;
 use crate::i18n::Catalog;
-use crate::icons::{paint_backup_provider_icon, paint_provider_icon, toggle_switch};
+use crate::icons::{
+    UiIcon, paint_backup_provider_icon, paint_linkedin_badge, paint_provider_icon, paint_spinner,
+    paint_ui_icon_in_rect, toggle_switch,
+};
 use crate::state::{ActiveModal, ActivityFilter, ConfirmAction, HostAction, UiState};
 use crate::theme::{
     ThemePalette, card_frame, danger_button, pill_badge, primary_button, semibold_font,
@@ -22,6 +25,7 @@ pub struct ViewOutput {
     pub commands: Vec<Command>,
     pub host_actions: Vec<HostAction>,
     pub open_modal: Option<ActiveModal>,
+    pub open_add_account: Option<ProviderKind>,
 }
 
 fn sync_direction_label(dir: SyncDirection, catalog: &Catalog) -> &str {
@@ -69,10 +73,39 @@ fn auto_sync_label(minutes: u32) -> &'static str {
     }
 }
 
+fn render_syncing_pill(ui: &mut Ui, label: &str, palette: &ThemePalette) {
+    egui::Frame::NONE
+        .fill(palette.accent_soft)
+        .stroke(egui::Stroke::new(1.0, palette.accent))
+        .corner_radius(egui::CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                paint_spinner(ui, 12.0, palette.accent_text);
+                ui.label(
+                    RichText::new(label)
+                        .font(semibold_font(12.0))
+                        .color(palette.accent_text),
+                );
+            });
+        });
+}
+
+fn is_account_syncing(state: &UiState, acc_id: &str, enabled: bool) -> bool {
+    if !state.sync_running {
+        return false;
+    }
+    match state.syncing_target.as_deref() {
+        None | Some("all") => enabled,
+        Some(target) => target == acc_id,
+    }
+}
+
 /// Render Sync Sources account management view.
 pub fn render_sync_sources(
     ui: &mut Ui,
-    state: &UiState,
+    state: &mut UiState,
     catalog: &Catalog,
     palette: &ThemePalette,
 ) -> ViewOutput {
@@ -95,228 +128,512 @@ pub fn render_sync_sources(
                             catalog,
                             palette,
                             &mut out.host_actions,
-                            &mut out.open_modal,
                         );
                     });
                     ui.label(
-                        RichText::new("Configure Google, Apple iCloud CardDAV, Microsoft 365, and Local macOS Contacts")
-                            .small()
-                            .color(palette.text_muted),
+                        RichText::new(
+                            "Manage connected address books and cloud providers. Credentials stay local on your machine.",
+                        )
+                        .small()
+                        .color(palette.text_muted),
                     );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if primary_button(ui, "+ Add Source", palette).clicked() {
                         out.open_modal = Some(ActiveModal::AddAccount);
                     }
-                    if !state.accounts.is_empty()
-                        && ui
-                            .add_enabled(!state.sync_running, egui::Button::new("Sync All"))
-                            .clicked()
-                    {
-                        out.host_actions.push(HostAction::TriggerSync {
-                            provider: None,
-                            force: false,
-                        });
+                    if !state.accounts.is_empty() {
+                        if state.sync_running {
+                            render_syncing_pill(ui, "Syncing...", palette);
+                        } else if ui.button("Sync All").clicked() {
+                            out.host_actions.push(HostAction::TriggerSync {
+                                provider: None,
+                                force: false,
+                            });
+                        }
                     }
                 });
             });
             ui.add_space(14.0);
 
-            if state.accounts.is_empty() {
-                card_frame(palette).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
+            ScrollArea::vertical().show(ui, |ui| {
+                let accounts_snapshot = state.accounts.clone();
+                let active_accounts: Vec<_> = accounts_snapshot
+                    .iter()
+                    .filter(|a| {
+                        a.enabled
+                            && (a.provider == ProviderKind::MacOs
+                                || state.configured_credential_ids.contains(&a.id))
+                    })
+                    .collect();
+                let paused_accounts: Vec<_> = accounts_snapshot
+                    .iter()
+                    .filter(|a| {
+                        !a.enabled
+                            || (a.provider != ProviderKind::MacOs
+                                && !state.configured_credential_ids.contains(&a.id))
+                    })
+                    .collect();
+
+                ui.horizontal(|ui| {
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(
+                        dot_rect.center(),
+                        3.5,
+                        if !active_accounts.is_empty() {
+                            palette.good
+                        } else {
+                            palette.text_muted
+                        },
+                    );
                     ui.label(
-                        RichText::new(
-                            "No sync accounts connected yet. Add Google Contacts, Apple iCloud CardDAV, Microsoft 365, or Local macOS Contacts.",
-                        )
-                        .color(palette.text_muted),
+                        RichText::new(format!("SYNCING CONTACTS WITH ({})", active_accounts.len()))
+                            .font(semibold_font(10.5))
+                            .color(palette.text_muted),
                     );
                 });
-                return;
-            }
+                ui.add_space(6.0);
 
-            ScrollArea::vertical().show(ui, |ui| {
-                for acc in &state.accounts {
-                    let mut updated = acc.clone();
-                    let mut changed = false;
-                    let is_connected = acc.provider == ProviderKind::MacOs
-                        || state.configured_credential_ids.contains(&acc.id);
-                    let contact_count = state
-                        .contacts
-                        .iter()
-                        .filter(|c| {
-                            c.links.contains_key(&acc.id)
-                                || c.source_accounts.contains_key(&acc.id)
-                        })
-                        .count();
-                    card_frame(palette).show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            paint_provider_icon(ui, acc.provider, 26.0, palette);
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(&acc.name).font(semibold_font(14.0)));
-                            if is_connected {
-                                pill_badge(
-                                    ui,
-                                    catalog.tr("Connected"),
-                                    palette.good,
-                                    palette.good_soft,
-                                    palette.border,
+                if accounts_snapshot.is_empty() {
+                    egui::Frame::NONE
+                        .fill(palette.raised)
+                        .stroke(egui::Stroke::new(1.0, palette.border))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(Margin::same(16))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let btn_reserve = if cfg!(target_os = "macos") { 265.0 } else { 125.0 };
+                                let text_w = (ui.available_width() - btn_reserve).max(200.0);
+                                ui.vertical(|ui| {
+                                    ui.set_max_width(text_w);
+                                    ui.label(
+                                        RichText::new("No active source is syncing contacts")
+                                            .font(semibold_font(14.0))
+                                            .color(palette.text),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "Contacts are stored locally in this workspace. Click + Add Source to connect Google, Microsoft 365, iCloud, or Local macOS Contacts.",
+                                            )
+                                            .small()
+                                            .color(palette.text_muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if cfg!(target_os = "macos") {
+                                            if primary_button(
+                                                ui,
+                                                "Connect Local macOS Contacts (1-Click)",
+                                                palette,
+                                            )
+                                            .clicked()
+                                            {
+                                                out.open_add_account = Some(ProviderKind::MacOs);
+                                            }
+                                        } else if primary_button(ui, "+ Add Source", palette)
+                                            .clicked()
+                                        {
+                                            out.open_modal = Some(ActiveModal::AddAccount);
+                                        }
+                                    },
                                 );
-                            } else if state.oauth_in_progress.as_deref() == Some(acc.id.as_str()) {
-                                pill_badge(
-                                    ui,
-                                    "Signing in...",
-                                    palette.warn,
-                                    palette.warn_soft,
-                                    palette.border,
-                                );
-                            } else {
-                                pill_badge(
-                                    ui,
-                                    catalog.tr("Not connected"),
-                                    palette.warn,
-                                    palette.warn_soft,
-                                    palette.border,
-                                );
-                            }
-                            pill_badge(
-                                ui,
-                                &format!("{contact_count} contacts"),
-                                palette.text,
-                                palette.control,
-                                palette.border,
-                            );
-
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if danger_button(ui, "Remove", palette).clicked() {
-                                    out.open_modal =
-                                        Some(ActiveModal::Confirm(ConfirmAction::RemoveAccount {
-                                            id: acc.id.clone(),
-                                            name: acc.name.clone(),
-                                        }));
-                                }
-                                if ui.button(catalog.tr("Sync Now")).clicked() {
-                                    out.host_actions.push(HostAction::TriggerSync {
-                                        provider: Some(acc.id.clone()),
-                                        force: false,
-                                    });
-                                }
-                                if acc.provider != ProviderKind::MacOs {
-                                    let cred_label = if is_connected {
-                                        "Credentials"
-                                    } else {
-                                        "Sign in"
-                                    };
-                                    let clicked = if is_connected {
-                                        ui.button(cred_label).clicked()
-                                    } else {
-                                        primary_button(ui, cred_label, palette).clicked()
-                                    };
-                                    if clicked {
-                                        out.open_modal =
-                                            Some(ActiveModal::EditCredentials(acc.id.clone()));
-                                    }
-                                }
-                                if toggle_switch(ui, &mut updated.enabled, "Enabled", palette)
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
                             });
                         });
-                        ui.add_space(4.0);
+                }
+
+                for acc in &active_accounts {
+                    render_account_card(ui, acc, state, &accounts_snapshot, catalog, palette, &mut out);
+                }
+
+                if !paused_accounts.is_empty() {
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(egui::Vec2::splat(8.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot_rect.center(), 3.5, palette.warn);
                         ui.label(
-                            RichText::new(provider_description(acc.provider))
-                                .small()
-                                .color(palette.text_muted),
+                            RichText::new(format!(
+                                "PAUSED & DISCONNECTED ({})",
+                                paused_accounts.len()
+                            ))
+                            .font(semibold_font(10.5))
+                            .color(palette.text_muted),
                         );
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ComboBox::from_id_salt(format!("dir_{}", acc.id))
-                                .selected_text(sync_direction_label(updated.sync_direction, catalog))
-                                .show_ui(ui, |ui| {
-                                    changed |= ui
-                                        .selectable_value(
-                                            &mut updated.sync_direction,
-                                            SyncDirection::TwoWay,
-                                            catalog.tr("Two-Way Sync"),
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .selectable_value(
-                                            &mut updated.sync_direction,
-                                            SyncDirection::PullOnly,
-                                            catalog.tr("Download Only"),
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .selectable_value(
-                                            &mut updated.sync_direction,
-                                            SyncDirection::PushOnly,
-                                            catalog.tr("Upload Only"),
-                                        )
-                                        .changed();
-                                });
-                            ComboBox::from_id_salt(format!("prof_{}", acc.id))
-                                .selected_text(format!(
-                                    "Profile: {}",
-                                    account_profile_label(updated.account_profile)
-                                ))
-                                .show_ui(ui, |ui| {
-                                    changed |= ui
-                                        .selectable_value(
-                                            &mut updated.account_profile,
-                                            AccountProfile::All,
-                                            "All",
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .selectable_value(
-                                            &mut updated.account_profile,
-                                            AccountProfile::Work,
-                                            "Work",
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .selectable_value(
-                                            &mut updated.account_profile,
-                                            AccountProfile::Personal,
-                                            "Personal",
-                                        )
-                                        .changed();
-                                });
-                            ComboBox::from_id_salt(format!("auto_{}", acc.id))
-                                .selected_text(format!(
-                                    "Auto-sync: {}",
-                                    auto_sync_label(updated.auto_sync_minutes)
-                                ))
-                                .show_ui(ui, |ui| {
-                                    for mins in [0u32, 5, 15, 30, 60] {
-                                        changed |= ui
-                                            .selectable_value(
-                                                &mut updated.auto_sync_minutes,
-                                                mins,
-                                                auto_sync_label(mins),
-                                            )
-                                            .changed();
-                                    }
-                                });
-                        });
-                        if let Some(err) = &acc.last_error {
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(err).small().color(palette.bad));
-                        }
                     });
-                    ui.add_space(8.0);
-                    if changed {
-                        out.commands
-                            .push(Command::UpdateAccount { account: updated });
+                    ui.add_space(6.0);
+                    for acc in &paused_accounts {
+                        render_account_card(
+                            ui,
+                            acc,
+                            state,
+                            &accounts_snapshot,
+                            catalog,
+                            palette,
+                            &mut out,
+                        );
                     }
                 }
+
+                render_import_from_files_section(ui, palette, &mut out);
             });
         });
     out
+}
+
+fn render_import_from_files_section(ui: &mut Ui, palette: &ThemePalette, out: &mut ViewOutput) {
+    ui.add_space(18.0);
+    ui.horizontal(|ui| {
+        let (dot_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(8.0), egui::Sense::hover());
+        ui.painter()
+            .circle_filled(dot_rect.center(), 3.5, palette.accent);
+        ui.label(
+            RichText::new("IMPORT FROM FILES")
+                .font(semibold_font(10.5))
+                .color(palette.text_muted),
+        );
+    });
+    ui.add_space(6.0);
+
+    ui.columns(2, |cols| {
+        // Left card: CSV & vCard import/export
+        card_frame(palette).show(&mut cols[0], |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (box_rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(32.0), egui::Sense::hover());
+                ui.painter().rect(
+                    box_rect,
+                    egui::CornerRadius::same(8),
+                    palette.accent_soft,
+                    egui::Stroke::new(1.0, palette.border),
+                    egui::StrokeKind::Inside,
+                );
+                paint_ui_icon_in_rect(ui, box_rect.shrink(8.0), UiIcon::Upload, palette.accent_text);
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("CSV & vCard")
+                            .font(semibold_font(14.0))
+                            .color(palette.text),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Import contacts locally from standard .vcf or .csv files with automatic duplicate detection, or export your hub.",
+                            )
+                            .small()
+                            .color(palette.text_muted),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Import .vcf / .csv").clicked() {
+                    out.host_actions.push(HostAction::PickImportFile);
+                }
+                if ui.button("Export CSV").clicked() {
+                    out.host_actions
+                        .push(HostAction::PickExportFile(ExportFormat::Csv));
+                }
+                if ui.button("Export vCard").clicked() {
+                    out.host_actions
+                        .push(HostAction::PickExportFile(ExportFormat::Vcf));
+                }
+            });
+        });
+
+        // Right card: LinkedIn Connections CSV import
+        card_frame(palette).show(&mut cols[1], |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                paint_linkedin_badge(ui, 32.0);
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("LinkedIn Connections")
+                            .font(semibold_font(14.0))
+                            .color(palette.text),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Import your LinkedIn network safely via official Connections.csv export with automatic deduplication.",
+                            )
+                            .small()
+                            .color(palette.text_muted),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("Import LinkedIn CSV").clicked() {
+                    out.open_modal = Some(ActiveModal::LinkedInImport);
+                }
+            });
+        });
+    });
+}
+
+fn render_account_card(
+    ui: &mut Ui,
+    acc: &contactscraft_core::AccountConfig,
+    state: &mut UiState,
+    accounts_snapshot: &[contactscraft_core::AccountConfig],
+    catalog: &Catalog,
+    palette: &ThemePalette,
+    out: &mut ViewOutput,
+) {
+    let mut updated = acc.clone();
+    let mut changed = false;
+    let is_connected =
+        acc.provider == ProviderKind::MacOs || state.configured_credential_ids.contains(&acc.id);
+    let card_syncing = is_account_syncing(state, &acc.id, acc.enabled);
+    let provider_key = acc.provider.as_key();
+    let single_of_kind = accounts_snapshot
+        .iter()
+        .filter(|other| other.provider == acc.provider)
+        .count()
+        == 1;
+    let contact_count = state
+        .contacts
+        .iter()
+        .filter(|c| {
+            c.links.contains_key(&acc.id)
+                || c.source_accounts.contains_key(&acc.id)
+                || (single_of_kind
+                    && (c.links.contains_key(provider_key)
+                        || c.source_accounts.contains_key(provider_key)))
+        })
+        .count();
+    let is_renaming = state
+        .renaming_account
+        .as_ref()
+        .is_some_and(|(id, _)| id == &acc.id);
+    card_frame(palette).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            paint_provider_icon(ui, acc.provider, 26.0, palette);
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    if is_renaming {
+                        if let Some((_, ref mut draft_name)) = state.renaming_account {
+                            ui.add(
+                                egui::TextEdit::singleline(draft_name)
+                                    .desired_width(180.0)
+                                    .hint_text("Account name"),
+                            );
+                            if primary_button(ui, "Save", palette).clicked() {
+                                let trimmed = draft_name.trim().to_owned();
+                                if !trimmed.is_empty() {
+                                    updated.name = trimmed;
+                                    changed = true;
+                                }
+                                state.renaming_account = None;
+                            } else if ui.small_button("Cancel").clicked() {
+                                state.renaming_account = None;
+                            }
+                        }
+                    } else {
+                        ui.label(RichText::new(&acc.name).font(semibold_font(14.0)));
+                        if ui
+                            .small_button("Rename")
+                            .on_hover_text("Rename this source")
+                            .clicked()
+                        {
+                            state.renaming_account = Some((acc.id.clone(), acc.name.clone()));
+                        }
+                    }
+                    if card_syncing {
+                        render_syncing_pill(ui, "Syncing...", palette);
+                    } else if !acc.enabled {
+                        pill_badge(
+                            ui,
+                            "Paused",
+                            palette.warn,
+                            palette.warn_soft,
+                            palette.border,
+                        );
+                    } else if is_connected {
+                        pill_badge(
+                            ui,
+                            catalog.tr("Connected"),
+                            palette.good,
+                            palette.good_soft,
+                            palette.border,
+                        );
+                    } else if state.oauth_in_progress.as_deref() == Some(acc.id.as_str()) {
+                        pill_badge(
+                            ui,
+                            "Signing in...",
+                            palette.warn,
+                            palette.warn_soft,
+                            palette.border,
+                        );
+                    } else {
+                        pill_badge(
+                            ui,
+                            catalog.tr("Not connected"),
+                            palette.warn,
+                            palette.warn_soft,
+                            palette.border,
+                        );
+                    }
+                    pill_badge(
+                        ui,
+                        &format!("{contact_count} contacts"),
+                        palette.text,
+                        palette.control,
+                        palette.border,
+                    );
+                });
+                if let Some(email) = acc
+                    .account_email
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ui.label(RichText::new(email).small().color(palette.text_muted));
+                }
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if danger_button(ui, "Remove", palette).clicked() {
+                    out.open_modal = Some(ActiveModal::Confirm(ConfirmAction::RemoveAccount {
+                        id: acc.id.clone(),
+                        name: acc.name.clone(),
+                    }));
+                }
+                if card_syncing {
+                    render_syncing_pill(ui, "Syncing...", palette);
+                } else if ui
+                    .add_enabled(
+                        !state.sync_running,
+                        egui::Button::new(catalog.tr("Sync Now")),
+                    )
+                    .clicked()
+                {
+                    out.host_actions.push(HostAction::TriggerSync {
+                        provider: Some(acc.id.clone()),
+                        force: false,
+                    });
+                }
+                if acc.provider != ProviderKind::MacOs {
+                    let cred_label = if is_connected {
+                        "Credentials"
+                    } else {
+                        "Sign in"
+                    };
+                    let clicked = if is_connected {
+                        ui.button(cred_label).clicked()
+                    } else {
+                        primary_button(ui, cred_label, palette).clicked()
+                    };
+                    if clicked {
+                        out.open_modal = Some(ActiveModal::EditCredentials(acc.id.clone()));
+                    }
+                }
+                if toggle_switch(ui, &mut updated.enabled, "Enabled", palette).changed() {
+                    changed = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(provider_description(acc.provider))
+                .small()
+                .color(palette.text_muted),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ComboBox::from_id_salt(format!("dir_{}", acc.id))
+                .selected_text(sync_direction_label(updated.sync_direction, catalog))
+                .show_ui(ui, |ui| {
+                    changed |= ui
+                        .selectable_value(
+                            &mut updated.sync_direction,
+                            SyncDirection::TwoWay,
+                            catalog.tr("Two-Way Sync"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .selectable_value(
+                            &mut updated.sync_direction,
+                            SyncDirection::PullOnly,
+                            catalog.tr("Download Only"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .selectable_value(
+                            &mut updated.sync_direction,
+                            SyncDirection::PushOnly,
+                            catalog.tr("Upload Only"),
+                        )
+                        .changed();
+                });
+            ComboBox::from_id_salt(format!("prof_{}", acc.id))
+                .selected_text(format!(
+                    "Profile: {}",
+                    account_profile_label(updated.account_profile)
+                ))
+                .show_ui(ui, |ui| {
+                    changed |= ui
+                        .selectable_value(&mut updated.account_profile, AccountProfile::All, "All")
+                        .changed();
+                    changed |= ui
+                        .selectable_value(
+                            &mut updated.account_profile,
+                            AccountProfile::Work,
+                            "Work",
+                        )
+                        .changed();
+                    changed |= ui
+                        .selectable_value(
+                            &mut updated.account_profile,
+                            AccountProfile::Personal,
+                            "Personal",
+                        )
+                        .changed();
+                });
+            ComboBox::from_id_salt(format!("auto_{}", acc.id))
+                .selected_text(format!(
+                    "Auto-sync: {}",
+                    auto_sync_label(updated.auto_sync_minutes)
+                ))
+                .show_ui(ui, |ui| {
+                    for mins in [0u32, 5, 15, 30, 60] {
+                        changed |= ui
+                            .selectable_value(
+                                &mut updated.auto_sync_minutes,
+                                mins,
+                                auto_sync_label(mins),
+                            )
+                            .changed();
+                    }
+                });
+        });
+        if let Some(err) = &acc.last_error {
+            ui.add_space(4.0);
+            ui.label(RichText::new(err).small().color(palette.bad));
+        }
+    });
+    ui.add_space(8.0);
+    if changed {
+        out.commands
+            .push(Command::UpdateAccount { account: updated });
+    }
 }
 
 fn backup_provider_label(provider: BackupProvider) -> &'static str {

@@ -524,6 +524,7 @@ async fn hub_sync_enforces_mass_delete_guard_and_isolation()
         auto_sync_minutes: 15,
         account_profile: AccountProfile::Work,
         scoped_groups: Vec::new(),
+        account_email: None,
         last_error: None,
     };
 
@@ -758,6 +759,7 @@ async fn local_wins_push_preserves_edit_and_readonly_links()
             auto_sync_minutes: 15,
             account_profile: AccountProfile::All,
             scoped_groups: Vec::new(),
+            account_email: None,
             last_error: None,
         }],
         contacts: vec![local],
@@ -830,6 +832,7 @@ async fn pre_pull_deletion_and_tombstone_prevents_resurrection()
             auto_sync_minutes: 15,
             account_profile: AccountProfile::All,
             scoped_groups: Vec::new(),
+            account_email: None,
             last_error: None,
         }],
         deleted_contacts: vec![contactscraft_core::DeletedContactTombstone {
@@ -926,6 +929,7 @@ async fn multi_account_same_provider_pushes_to_both_accounts()
                 auto_sync_minutes: 15,
                 account_profile: AccountProfile::All,
                 scoped_groups: Vec::new(),
+                account_email: None,
                 last_error: None,
             },
             AccountConfig {
@@ -937,6 +941,7 @@ async fn multi_account_same_provider_pushes_to_both_accounts()
                 auto_sync_minutes: 15,
                 account_profile: AccountProfile::All,
                 scoped_groups: Vec::new(),
+                account_email: None,
                 last_error: None,
             },
         ],
@@ -1007,6 +1012,7 @@ async fn push_conflict_and_readonly_delete_false_handled_properly()
             auto_sync_minutes: 15,
             account_profile: AccountProfile::All,
             scoped_groups: Vec::new(),
+            account_email: None,
             last_error: None,
         }],
         contacts: vec![CanonicalContact {
@@ -1409,6 +1415,7 @@ async fn hub_sync_reconciles_pulled_and_pushed_groups_and_avatars()
             auto_sync_minutes: 15,
             account_profile: AccountProfile::All,
             scoped_groups: Vec::new(),
+            account_email: None,
             last_error: None,
         }],
         ..HubState::default()
@@ -1443,5 +1450,933 @@ async fn hub_sync_reconciles_pulled_and_pushed_groups_and_avatars()
     assert_eq!(pushed.len(), 1);
     assert_eq!(pushed[0].0, "Team");
     assert_eq!(pushed[0].1, vec!["people/g1"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn google_batch_update_sends_resource_name_fetches_missing_etag_and_surfaces_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    let captured_bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured_bodies);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let base = format!("http://127.0.0.1:{port}");
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 65_536];
+            let Ok(n) = sock.read(&mut buf).await else {
+                continue;
+            };
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let first_line = req.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("");
+            let body_str = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+            let (status, resp_body) = if method == "GET" && path.starts_with("/people/c42") {
+                (
+                    200,
+                    json!({
+                        "resourceName": "people/c42",
+                        "metadata": { "sources": [{ "type": "CONTACT", "etag": "live-etag-42" }] }
+                    })
+                    .to_string(),
+                )
+            } else if method == "POST" && path == "/people:batchUpdateContacts" {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body_str)
+                    && let Ok(mut g) = captured_clone.lock()
+                {
+                    g.push(parsed);
+                }
+                if body_str.contains("trigger-400") {
+                    (
+                        400,
+                        json!({
+                            "error": { "code": 400, "message": "person.etag is required" }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({
+                            "updateResult": {
+                                "people/c42": {
+                                    "person": {
+                                        "metadata": { "sources": [{ "type": "CONTACT", "etag": "live-etag-43" }] }
+                                    }
+                                }
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+            } else {
+                (404, "{}".to_owned())
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    // 1. Payload sanitizer strips empty names and null subfields.
+    let contact = CanonicalContact {
+        company: Some("Northstar".to_owned()),
+        title: None,
+        addresses: vec![contactscraft_core::AddressEntry {
+            label: "Home".to_owned(),
+            street: None,
+            city: Some("Seattle".to_owned()),
+            state: None,
+            zip: None,
+            country: None,
+            formatted: None,
+        }],
+        birthday: Some("2020-00-15".to_owned()),
+        ..CanonicalContact::default()
+    };
+    let payload = contactscraft_sync::canonical_to_google_person_payload(&contact, None);
+    assert!(payload.get("names").is_none());
+    assert!(payload.get("birthdays").is_none());
+    assert!(payload["organizations"][0].get("title").is_none());
+    assert!(payload["addresses"][0].get("streetAddress").is_none());
+
+    // 2. Push with missing ETag fetches live ETag and embeds resourceName in contacts map.
+    let conn = GoogleConnector::new(&base).with_backoff_ms(vec![1]);
+    let creds = oauth_creds();
+    let link = ProviderLink {
+        provider: ProviderKind::Google,
+        remote_id: "people/c42".to_owned(),
+        etag: None,
+        last_synced_hash: None,
+        last_synced_avatar_hash: None,
+        last_pushed_photo_hash: None,
+        last_pushed_at: None,
+        raw_vcard: None,
+        read_only: false,
+        read_only_reason: None,
+        metadata: BTreeMap::new(),
+    };
+    let pushed = conn.push(&creds, &contact, Some(&link), &[], &[]).await?;
+    assert_eq!(pushed.remote_id, "people/c42");
+    assert_eq!(pushed.etag.as_deref(), Some("live-etag-43"));
+
+    let bodies = captured_bodies.lock().map_err(|e| e.to_string())?.clone();
+    assert_eq!(bodies.len(), 1);
+    let person = &bodies[0]["contacts"]["people/c42"];
+    assert_eq!(person["resourceName"], json!("people/c42"));
+    assert_eq!(person["etag"], json!("live-etag-42"));
+
+    // 3. Non-2xx response includes Google's error.message detail.
+    let Err(err) = conn
+        .batch_update_contacts(
+            &creds,
+            &[(
+                "people/err".to_owned(),
+                json!({"names": [{"givenName": "trigger-400"}]}),
+            )],
+        )
+        .await
+    else {
+        return Err("expected 400 error".into());
+    };
+    assert!(
+        err.to_string().contains("person.etag is required"),
+        "unexpected error string: {err}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn m365_payload_sanitization_delta_410_recovery_and_patch_retries()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Payload sanitization: >3 emails capped & deduped, invalid birthday omitted,
+    //    empty/dup phones skipped, otherAddress mapped.
+    let contact = CanonicalContact {
+        id: Uuid::new_v4(),
+        first_name: "Graph".to_owned(),
+        last_name: "Sanitized".to_owned(),
+        birthday: Some("1500-02-30".to_owned()),
+        emails: vec![
+            EmailEntry {
+                label: "Work".to_owned(),
+                email: "not-an-email".to_owned(),
+            },
+            EmailEntry {
+                label: "Work".to_owned(),
+                email: "a@example.com".to_owned(),
+            },
+            EmailEntry {
+                label: "Work".to_owned(),
+                email: "A@EXAMPLE.COM".to_owned(),
+            },
+            EmailEntry {
+                label: "Home".to_owned(),
+                email: "b@example.com".to_owned(),
+            },
+            EmailEntry {
+                label: "Other".to_owned(),
+                email: "c@example.com".to_owned(),
+            },
+            EmailEntry {
+                label: "Other".to_owned(),
+                email: "d@example.com".to_owned(),
+            },
+        ],
+        phones: vec![
+            PhoneEntry {
+                label: "Mobile".to_owned(),
+                number: "   ".to_owned(),
+                country_code: None,
+            },
+            PhoneEntry {
+                label: "Mobile".to_owned(),
+                number: "415-555-0199".to_owned(),
+                country_code: None,
+            },
+            PhoneEntry {
+                label: "Cell".to_owned(),
+                number: "415-555-0199".to_owned(),
+                country_code: None,
+            },
+        ],
+        addresses: vec![contactscraft_core::AddressEntry {
+            label: "Other".to_owned(),
+            street: Some("99 Market St".to_owned()),
+            city: Some("SF".to_owned()),
+            state: None,
+            zip: None,
+            country: None,
+            formatted: None,
+        }],
+        avatar_bytes: Some(tiny_png_bytes(8, 8)?),
+        avatar_hash: Some("av-hash-m365".to_owned()),
+        ..CanonicalContact::default()
+    };
+    let payload = contactscraft_sync::canonical_to_graph_payload(&contact, &[]);
+    assert_eq!(payload["emailAddresses"].as_array().map(Vec::len), Some(3));
+    assert!(payload.get("birthday").is_none());
+    assert_eq!(payload["mobilePhone"], "+14155550199");
+    assert_eq!(payload["otherAddress"]["street"], "99 Market St");
+    assert!(payload["otherAddress"].get("state").is_none());
+
+    // 2. Delta 410 recovery, PATCH 404 -> POST fallback, PATCH 412 -> GET etag + retry,
+    //    and non-fatal photo upload failure.
+    let patch_412_hits = Arc::new(Mutex::new(0usize));
+    let patch_412_clone = Arc::clone(&patch_412_hits);
+    let (base_url, seen) = spawn_mock_server(move |method, path| {
+        if method == "GET" && path.contains("expired-delta") {
+            return (
+                410,
+                "application/json".to_owned(),
+                json!({ "error": { "code": "SyncStateNotFound" } }).to_string(),
+                Vec::new(),
+            );
+        }
+        if method == "GET" && path.contains("/me/contacts/delta") {
+            return (
+                200,
+                "application/json".to_owned(),
+                json!({
+                    "value": [{ "id": "ok-1", "displayName": "Ada Lovelace" }],
+                    "@odata.deltaLink": "http://example.invalid/new-delta"
+                })
+                .to_string(),
+                Vec::new(),
+            );
+        }
+        if method == "PATCH" && path.ends_with("/missing-404") {
+            return (
+                404,
+                "application/json".to_owned(),
+                "{}".to_owned(),
+                Vec::new(),
+            );
+        }
+        if method == "POST" && path == "/me/contacts" {
+            return (
+                201,
+                "application/json".to_owned(),
+                json!({ "id": "created-after-404", "@odata.etag": "ck-new" }).to_string(),
+                Vec::new(),
+            );
+        }
+        if method == "GET" && path.contains("/stale-412") {
+            return (
+                200,
+                "application/json".to_owned(),
+                json!({ "id": "stale-412", "@odata.etag": "fresh-etag-412" }).to_string(),
+                Vec::new(),
+            );
+        }
+        if method == "PATCH" && path.ends_with("/stale-412") {
+            let mut n = patch_412_clone.lock().unwrap_or_else(|e| e.into_inner());
+            *n += 1;
+            if *n == 1 {
+                return (
+                    412,
+                    "application/json".to_owned(),
+                    "{}".to_owned(),
+                    Vec::new(),
+                );
+            }
+            return (
+                200,
+                "application/json".to_owned(),
+                json!({ "id": "stale-412", "changeKey": "ck-after-retry" }).to_string(),
+                Vec::new(),
+            );
+        }
+        if method == "PUT" && path.contains("/photo/$value") {
+            return (
+                500,
+                "application/json".to_owned(),
+                json!({ "error": { "message": "photo backend down" } }).to_string(),
+                Vec::new(),
+            );
+        }
+        (
+            404,
+            "application/json".to_owned(),
+            "{}".to_owned(),
+            Vec::new(),
+        )
+    })
+    .await?;
+
+    let connector = M365Connector::new(&base_url);
+    let creds = oauth_creds();
+
+    let pulled = connector
+        .pull_contacts_with_token(&creds, Some(&format!("{base_url}/expired-delta")))
+        .await?;
+    assert_eq!(pulled.records.len(), 1);
+    assert_eq!(pulled.records[0].first_name, "Ada");
+    assert_eq!(pulled.records[0].last_name, "Lovelace");
+    assert_eq!(
+        pulled.next_sync_token.as_deref(),
+        Some("http://example.invalid/new-delta")
+    );
+
+    let link_404 = ProviderLink {
+        provider: ProviderKind::M365,
+        remote_id: "missing-404".to_owned(),
+        etag: Some("old".to_owned()),
+        last_synced_hash: None,
+        last_synced_avatar_hash: None,
+        last_pushed_photo_hash: None,
+        last_pushed_at: None,
+        raw_vcard: None,
+        read_only: false,
+        read_only_reason: None,
+        metadata: BTreeMap::new(),
+    };
+    let pushed_404 = connector
+        .push_contact(&creds, &contact, Some(&link_404), &[], &[])
+        .await?;
+    assert_eq!(pushed_404.remote_id, "created-after-404");
+    assert!(pushed_404.synced_avatar_hash.is_none());
+
+    let link_412 = ProviderLink {
+        provider: ProviderKind::M365,
+        remote_id: "stale-412".to_owned(),
+        etag: Some("stale".to_owned()),
+        last_synced_hash: None,
+        last_synced_avatar_hash: None,
+        last_pushed_photo_hash: None,
+        last_pushed_at: None,
+        raw_vcard: None,
+        read_only: false,
+        read_only_reason: None,
+        metadata: BTreeMap::new(),
+    };
+    let pushed_412 = connector
+        .push_contact(&creds, &contact, Some(&link_412), &[], &[])
+        .await?;
+    assert_eq!(pushed_412.remote_id, "stale-412");
+    assert!(!pushed_412.conflict);
+    let reqs = seen.lock().map_err(|e| e.to_string())?.clone();
+    assert!(
+        reqs.iter()
+            .any(|r| r.contains("GET /me/contacts/stale-412"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hub_sync_multi_provider_push_hash_isolation_profile_stamp_metadata_merge_and_guards()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. groups and pinned are excluded from compute_contact_content_hash.
+    let c_a = CanonicalContact {
+        first_name: "Hash".to_owned(),
+        last_name: "Check".to_owned(),
+        pinned: false,
+        groups: Vec::new(),
+        ..CanonicalContact::default()
+    };
+    let c_b = CanonicalContact {
+        pinned: true,
+        groups: vec![Uuid::new_v4()],
+        ..c_a.clone()
+    };
+    assert_eq!(
+        contactscraft_core::compute_contact_content_hash(&c_a),
+        contactscraft_core::compute_contact_content_hash(&c_b)
+    );
+
+    // 2. Adding a 2nd provider automatically pushes unlinked in-scope contact, stamps Work
+    //    profile on pulled contact, merges ProviderLink metadata on push, and skips tombstoned groups.
+    let tomb_group_rid = "contactGroups/deleted-team".to_owned();
+    struct PullWithGroupAndExisting {
+        tomb_group_rid: String,
+    }
+    impl ProviderClient for PullWithGroupAndExisting {
+        fn provider(&self) -> ProviderKind {
+            ProviderKind::Google
+        }
+        fn pull<'a>(
+            &'a self,
+            _creds: &'a ProviderCredentials,
+            _sync_token: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<PullResult, SyncError>> {
+            let rid = self.tomb_group_rid.clone();
+            Box::pin(async move {
+                Ok(PullResult {
+                    records: vec![RemoteContactRecord {
+                        provider: Some(ProviderKind::Google),
+                        remote_id: "people/work-1".to_owned(),
+                        etag: Some("e-w1".to_owned()),
+                        first_name: "Work".to_owned(),
+                        last_name: "Lead".to_owned(),
+                        ..RemoteContactRecord::default()
+                    }],
+                    groups: vec![contactscraft_sync::RemoteGroupRecord {
+                        remote_id: rid,
+                        name: "Deleted Team".to_owned(),
+                        member_remote_ids: Vec::new(),
+                    }],
+                    ..PullResult::default()
+                })
+            })
+        }
+        fn push<'a>(
+            &'a self,
+            _creds: &'a ProviderCredentials,
+            _contact: &'a CanonicalContact,
+            existing_link: Option<&'a ProviderLink>,
+            _existing_remote: &'a [RemoteContactRecord],
+            _group_names: &'a [String],
+        ) -> BoxFuture<'a, Result<PushResult, SyncError>> {
+            let rid = existing_link
+                .map(|l| l.remote_id.clone())
+                .unwrap_or_else(|| "people/pushed-new".to_owned());
+            Box::pin(async move {
+                Ok(PushResult {
+                    remote_id: rid,
+                    etag: Some("e-after-push".to_owned()),
+                    raw_vcard: None,
+                    conflict: false,
+                    synced_avatar_hash: None,
+                    skipped: false,
+                    skip_reason: None,
+                    metadata: BTreeMap::new(),
+                })
+            })
+        }
+        fn delete_contact<'a>(
+            &'a self,
+            _creds: &'a ProviderCredentials,
+            _remote_id: &'a str,
+        ) -> BoxFuture<'a, Result<bool, SyncError>> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    let mut existing_meta = BTreeMap::new();
+    existing_meta.insert("container_id".to_owned(), "primary-box".to_owned());
+    let mut existing_links = BTreeMap::new();
+    existing_links.insert(
+        "google-work".to_owned(),
+        ProviderLink {
+            provider: ProviderKind::Google,
+            remote_id: "people/meta-keep".to_owned(),
+            etag: Some("old-e".to_owned()),
+            last_synced_hash: None,
+            last_synced_avatar_hash: None,
+            last_pushed_photo_hash: None,
+            last_pushed_at: None,
+            raw_vcard: None,
+            read_only: false,
+            read_only_reason: None,
+            metadata: existing_meta,
+        },
+    );
+    let mut dg_ids = BTreeMap::new();
+    dg_ids.insert("google-work".to_owned(), tomb_group_rid.clone());
+
+    let mut state = HubState {
+        accounts: vec![AccountConfig {
+            id: "google-work".to_owned(),
+            name: "Google Work".to_owned(),
+            provider: ProviderKind::Google,
+            enabled: true,
+            sync_direction: SyncDirection::TwoWay,
+            auto_sync_minutes: 15,
+            account_profile: AccountProfile::Work,
+            scoped_groups: Vec::new(),
+            account_email: None,
+            last_error: None,
+        }],
+        contacts: vec![
+            CanonicalContact {
+                id: Uuid::new_v4(),
+                first_name: "Unlinked".to_owned(),
+                last_name: "WorkContact".to_owned(),
+                profile: contactscraft_core::ContactProfile::Work,
+                ..CanonicalContact::default()
+            },
+            CanonicalContact {
+                id: Uuid::new_v4(),
+                first_name: "Meta".to_owned(),
+                last_name: "Keep".to_owned(),
+                profile: contactscraft_core::ContactProfile::Work,
+                links: existing_links,
+                dirty_providers: vec!["google-work".to_owned()],
+                ..CanonicalContact::default()
+            },
+        ],
+        deleted_groups: vec![contactscraft_core::DeletedGroupTombstone {
+            group_id: Uuid::new_v4().to_string(),
+            name: "Deleted Team".to_owned(),
+            origin: contactscraft_core::GroupOrigin::Sync,
+            provider: contactscraft_core::GroupProviderKind::Google,
+            remote_ids: dg_ids,
+            deleted_provider_ids: BTreeMap::new(),
+            deleted_at: Utc::now(),
+        }],
+        ..HubState::default()
+    };
+
+    let mut connectors: HashMap<String, Arc<dyn ProviderClient>> = HashMap::new();
+    connectors.insert(
+        "google-work".to_owned(),
+        Arc::new(PullWithGroupAndExisting { tomb_group_rid }),
+    );
+    let mut creds = HashMap::new();
+    creds.insert("google-work".to_owned(), oauth_creds());
+
+    let report = HubSyncEngine::new()
+        .sync_with_connectors(
+            &mut state,
+            &connectors,
+            &creds,
+            SyncRunParams {
+                provider_filter: None,
+                force: false,
+                now: Utc::now(),
+            },
+        )
+        .await?;
+    assert_eq!(report.pushed, 2);
+    assert!(
+        state.groups.is_empty(),
+        "tombstoned group must not resurrect"
+    );
+
+    let pulled_work = state
+        .contacts
+        .iter()
+        .find(|c| c.first_name == "Work")
+        .ok_or("missing pulled work contact")?;
+    assert_eq!(
+        pulled_work.profile,
+        contactscraft_core::ContactProfile::Work
+    );
+
+    let meta_keep = state
+        .contacts
+        .iter()
+        .find(|c| c.first_name == "Meta")
+        .ok_or("missing meta contact")?;
+    assert_eq!(
+        meta_keep.links["google-work"]
+            .metadata
+            .get("container_id")
+            .map(String::as_str),
+        Some("primary-box")
+    );
+
+    // 3. Outbound mass-deletion guard blocks BEFORE calling delete_contact.
+    let del_calls = Arc::new(Mutex::new(Vec::new()));
+    let guard_client = Arc::new(FlexibleMockClient {
+        provider: ProviderKind::Google,
+        pull_records: Vec::new(),
+        push_response: PushResult {
+            remote_id: "unused".to_owned(),
+            etag: None,
+            raw_vcard: None,
+            conflict: false,
+            synced_avatar_hash: None,
+            skipped: false,
+            skip_reason: None,
+            metadata: BTreeMap::new(),
+        },
+        delete_response: true,
+        pushes: Arc::new(Mutex::new(Vec::new())),
+        deletes: Arc::clone(&del_calls),
+    });
+    let tombstones = (0..26)
+        .map(|i| {
+            let mut provider_ids = BTreeMap::new();
+            provider_ids.insert("google-work".to_owned(), format!("people/del-{i}"));
+            contactscraft_core::DeletedContactTombstone {
+                contact_id: Uuid::new_v4().to_string(),
+                display_name: None,
+                first_name: None,
+                last_name: None,
+                company: None,
+                emails: Vec::new(),
+                phones: Vec::new(),
+                provider_ids,
+                links: BTreeMap::new(),
+                deleted_provider_ids: BTreeMap::new(),
+                deleted_at: Utc::now(),
+                snapshot: None,
+            }
+        })
+        .collect();
+    let mut guard_state = HubState {
+        accounts: vec![AccountConfig {
+            id: "google-work".to_owned(),
+            name: "Google Work".to_owned(),
+            provider: ProviderKind::Google,
+            enabled: true,
+            sync_direction: SyncDirection::TwoWay,
+            auto_sync_minutes: 15,
+            account_profile: AccountProfile::All,
+            scoped_groups: Vec::new(),
+            account_email: None,
+            last_error: None,
+        }],
+        deleted_contacts: tombstones,
+        ..HubState::default()
+    };
+    let mut guard_conns: HashMap<String, Arc<dyn ProviderClient>> = HashMap::new();
+    guard_conns.insert("google-work".to_owned(), guard_client);
+    let Err(err) = HubSyncEngine::new()
+        .sync_with_connectors(
+            &mut guard_state,
+            &guard_conns,
+            &creds,
+            SyncRunParams {
+                provider_filter: None,
+                force: false,
+                now: Utc::now(),
+            },
+        )
+        .await
+    else {
+        return Err("expected MassDeletionBlocked".into());
+    };
+    assert!(matches!(err, SyncError::MassDeletionBlocked { .. }));
+    assert!(del_calls.lock().map_err(|e| e.to_string())?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_weak_etag_group_bare_uid_cached_discovery_and_410_sync_token_recovery()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Weak W/ ETag stripped and 404 hrefs + sync-token parsed.
+    let ms_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">
+  <d:response>
+    <d:href>/book/live.vcf</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:getetag>W/"weak-99"</d:getetag>
+        <card:address-data>BEGIN:VCARD
+VERSION:3.0
+UID:22222222-2222-4222-8222-222222222222
+FN:Live Card
+N:Card;Live;;;
+END:VCARD</card:address-data>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/book/gone.vcf</d:href>
+    <d:status>HTTP/1.1 404 Not Found</d:status>
+  </d:response>
+  <d:sync-token>https://sync.example/tok-2</d:sync-token>
+</d:multistatus>"#;
+    let parsed_ms = contactscraft_vcard::parse_carddav_multistatus_full(ms_xml.as_bytes())?;
+    assert_eq!(parsed_ms.resources.len(), 1);
+    assert_eq!(parsed_ms.resources[0].etag.as_deref(), Some("weak-99"));
+    assert_eq!(parsed_ms.deleted_hrefs, vec!["/book/gone.vcf"]);
+    assert_eq!(
+        parsed_ms.sync_token.as_deref(),
+        Some("https://sync.example/tok-2")
+    );
+
+    // 2. serialize_group_vcard strips full URL / .vcf into bare urn:uuid:<uid>.
+    let grp_vcard = contactscraft_vcard::serialize_group_vcard(
+        "https://p1.example/book/grp-1.vcf",
+        "Core Team",
+        &["https://p1.example/book/11111111-1111-4111-8111-111111111111.vcf".to_owned()],
+    );
+    assert!(grp_vcard.contains("UID:grp-1"));
+    assert!(
+        grp_vcard
+            .contains("X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:11111111-1111-4111-8111-111111111111")
+    );
+    assert!(!grp_vcard.contains("urn:uuid:https://"));
+
+    // 3. Cached discovery + 410 sync-collection fallback to full addressbook-query.
+    let propfind_count = Arc::new(Mutex::new(0usize));
+    let pf_clone = Arc::clone(&propfind_count);
+    let report_count = Arc::new(Mutex::new(0usize));
+    let rp_clone = Arc::clone(&report_count);
+    let full_xml = ms_xml.to_owned();
+    let (base_url, _seen) = spawn_mock_server(move |method, path| {
+        if method == "PROPFIND" {
+            let mut n = pf_clone.lock().unwrap_or_else(|e| e.into_inner());
+            *n += 1;
+            if path == "/" {
+                return (
+                    207,
+                    "application/xml".to_owned(),
+                    r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/</d:href><d:propstat><d:prop><d:current-user-principal><d:href>/principal/</d:href></d:current-user-principal></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#.to_owned(),
+                    Vec::new(),
+                );
+            }
+            if path == "/principal/" {
+                return (
+                    207,
+                    "application/xml".to_owned(),
+                    r#"<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav"><d:response><d:href>/principal/</d:href><d:propstat><d:prop><card:addressbook-home-set><d:href>/home/</d:href></card:addressbook-home-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#.to_owned(),
+                    Vec::new(),
+                );
+            }
+            return (
+                207,
+                "application/xml".to_owned(),
+                r#"<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav"><d:response><d:href>/home/card/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><card:addressbook/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#.to_owned(),
+                Vec::new(),
+            );
+        }
+        if method == "REPORT" {
+            let mut n = rp_clone.lock().unwrap_or_else(|e| e.into_inner());
+            *n += 1;
+            if *n == 1 {
+                return (410, "application/xml".to_owned(), String::new(), Vec::new());
+            }
+            return (207, "application/xml".to_owned(), full_xml.clone(), Vec::new());
+        }
+        (404, "text/plain".to_owned(), String::new(), Vec::new())
+    })
+    .await?;
+
+    let connector = ICloudConnector::new(&base_url);
+    let creds = ProviderCredentials::AppPassword {
+        apple_id: "user@example.com".to_owned(),
+        app_password: "synthetic-app-password".to_owned(),
+    };
+    let pull1 = connector
+        .pull_addressbook_with_token(&creds, Some("expired-tok"))
+        .await?;
+    assert_eq!(pull1.records.len(), 1);
+    assert_eq!(pull1.deleted_remote_ids, vec!["/book/gone.vcf"]);
+    assert_eq!(
+        pull1.next_sync_token.as_deref(),
+        Some("https://sync.example/tok-2")
+    );
+    let pull2 = connector
+        .pull_addressbook_with_token(&creds, Some("https://sync.example/tok-2"))
+        .await?;
+    assert_eq!(pull2.records.len(), 1);
+    assert_eq!(
+        *propfind_count.lock().map_err(|e| e.to_string())?,
+        3,
+        "discovery PROPFIND chain should run only once and be cached"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_filter_preserves_other_dirty_flags_and_pulled_contact_pushes_to_peer_account()
+-> Result<(), Box<dyn std::error::Error>> {
+    let g_pushes = Arc::new(Mutex::new(Vec::new()));
+    let m_pushes = Arc::new(Mutex::new(Vec::new()));
+
+    let google_client = Arc::new(FlexibleMockClient {
+        provider: ProviderKind::Google,
+        pull_records: vec![RemoteContactRecord {
+            provider: Some(ProviderKind::Google),
+            remote_id: "people/from-google".to_owned(),
+            etag: Some("etag-g1".to_owned()),
+            first_name: "Cross".to_owned(),
+            last_name: "Provider".to_owned(),
+            emails: vec![EmailEntry {
+                label: "Work".to_owned(),
+                email: "cross@example.org".to_owned(),
+            }],
+            ..RemoteContactRecord::default()
+        }],
+        push_response: PushResult {
+            remote_id: "people/pushed-pending".to_owned(),
+            etag: Some("etag-g2".to_owned()),
+            raw_vcard: None,
+            conflict: false,
+            synced_avatar_hash: None,
+            skipped: false,
+            skip_reason: None,
+            metadata: BTreeMap::new(),
+        },
+        delete_response: true,
+        pushes: Arc::clone(&g_pushes),
+        deletes: Arc::new(Mutex::new(Vec::new())),
+    });
+
+    let m365_client = Arc::new(FlexibleMockClient {
+        provider: ProviderKind::M365,
+        pull_records: Vec::new(),
+        push_response: PushResult {
+            remote_id: "m365-created-1".to_owned(),
+            etag: Some("etag-m1".to_owned()),
+            raw_vcard: None,
+            conflict: false,
+            synced_avatar_hash: None,
+            skipped: false,
+            skip_reason: None,
+            metadata: BTreeMap::new(),
+        },
+        delete_response: true,
+        pushes: Arc::clone(&m_pushes),
+        deletes: Arc::new(Mutex::new(Vec::new())),
+    });
+
+    let mut tomb_provider_ids = BTreeMap::new();
+    tomb_provider_ids.insert("m365-work".to_owned(), "m365-old-del".to_owned());
+
+    let mut state = HubState {
+        accounts: vec![
+            AccountConfig {
+                id: "google-main".to_owned(),
+                name: "Google Main".to_owned(),
+                provider: ProviderKind::Google,
+                enabled: true,
+                sync_direction: SyncDirection::TwoWay,
+                auto_sync_minutes: 15,
+                account_profile: AccountProfile::All,
+                scoped_groups: Vec::new(),
+                account_email: None,
+                last_error: None,
+            },
+            AccountConfig {
+                id: "m365-work".to_owned(),
+                name: "M365 Work".to_owned(),
+                provider: ProviderKind::M365,
+                enabled: true,
+                sync_direction: SyncDirection::TwoWay,
+                auto_sync_minutes: 15,
+                account_profile: AccountProfile::All,
+                scoped_groups: Vec::new(),
+                account_email: None,
+                last_error: None,
+            },
+        ],
+        contacts: vec![CanonicalContact {
+            id: Uuid::new_v4(),
+            first_name: "Pending".to_owned(),
+            last_name: "Other".to_owned(),
+            dirty_providers: vec!["m365-work".to_owned()],
+            ..CanonicalContact::default()
+        }],
+        deleted_contacts: vec![contactscraft_core::DeletedContactTombstone {
+            contact_id: Uuid::new_v4().to_string(),
+            display_name: Some("Deleted M365".to_owned()),
+            first_name: Some("Deleted".to_owned()),
+            last_name: Some("M365".to_owned()),
+            company: None,
+            emails: Vec::new(),
+            phones: Vec::new(),
+            provider_ids: tomb_provider_ids,
+            links: BTreeMap::new(),
+            deleted_provider_ids: BTreeMap::new(),
+            deleted_at: Utc::now(),
+            snapshot: None,
+        }],
+        ..HubState::default()
+    };
+
+    let mut connectors: HashMap<String, Arc<dyn ProviderClient>> = HashMap::new();
+    connectors.insert("google-main".to_owned(), google_client);
+    connectors.insert("m365-work".to_owned(), m365_client);
+    let mut creds = HashMap::new();
+    creds.insert("google-main".to_owned(), oauth_creds());
+    creds.insert("m365-work".to_owned(), oauth_creds());
+
+    let engine = HubSyncEngine::new();
+
+    // 1. Filtered sync on google-main must preserve m365-work dirty flag & 90-day tombstone.
+    engine
+        .sync_with_connectors(
+            &mut state,
+            &connectors,
+            &creds,
+            SyncRunParams {
+                provider_filter: Some("google-main"),
+                force: false,
+                now: Utc::now(),
+            },
+        )
+        .await?;
+    let pending_other = state
+        .contacts
+        .iter()
+        .find(|c| c.first_name == "Pending")
+        .ok_or("missing Pending Other contact")?;
+    assert!(
+        pending_other
+            .dirty_providers
+            .iter()
+            .any(|p| p == "m365-work")
+    );
+    assert_eq!(state.deleted_contacts.len(), 1);
+    assert!(
+        state.deleted_contacts[0]
+            .provider_ids
+            .contains_key("m365-work")
+    );
+    assert!(m_pushes.lock().map_err(|e| e.to_string())?.is_empty());
+
+    // 2. Unfiltered sync automatically pushes the Google-pulled contact to m365-work.
+    engine
+        .sync_with_connectors(
+            &mut state,
+            &connectors,
+            &creds,
+            SyncRunParams {
+                provider_filter: None,
+                force: false,
+                now: Utc::now(),
+            },
+        )
+        .await?;
+    let m365_sent = m_pushes.lock().map_err(|e| e.to_string())?.clone();
+    assert!(
+        m365_sent.iter().any(|name| name == "Cross"),
+        "expected Google-pulled contact to be pushed to peer M365 account, got: {m365_sent:?}"
+    );
+    assert!(
+        m365_sent.iter().any(|name| name == "Pending"),
+        "expected pending M365 contact to be pushed on unfiltered sync, got: {m365_sent:?}"
+    );
     Ok(())
 }

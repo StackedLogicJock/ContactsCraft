@@ -117,8 +117,21 @@ impl ProviderCredentials {
     #[must_use]
     pub fn is_token_expired(&self, now: DateTime<Utc>, leeway_secs: i64) -> bool {
         match self {
-            Self::OAuth2 { expires_at, .. } => {
-                expires_at.is_some_and(|exp| exp <= now + Duration::seconds(leeway_secs))
+            Self::OAuth2 {
+                access_token,
+                refresh_token,
+                expires_at,
+                ..
+            } => {
+                if access_token.trim().is_empty() {
+                    return true;
+                }
+                match expires_at {
+                    Some(exp) => *exp <= now + Duration::seconds(leeway_secs),
+                    None => refresh_token
+                        .as_deref()
+                        .is_some_and(|rt| !rt.trim().is_empty()),
+                }
             }
             Self::AppPassword { .. } | Self::LocalOs => false,
         }

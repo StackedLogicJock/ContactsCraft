@@ -94,7 +94,10 @@ pub fn build_google_auth_url(
         .append_pair("client_id", client_id)
         .append_pair("redirect_uri", redirect_uri)
         .append_pair("response_type", "code")
-        .append_pair("scope", "https://www.googleapis.com/auth/contacts")
+        .append_pair(
+            "scope",
+            "openid email https://www.googleapis.com/auth/contacts",
+        )
         .append_pair("access_type", "offline")
         .append_pair("prompt", "consent")
         .append_pair("code_challenge", &pkce.challenge)
@@ -315,10 +318,7 @@ pub async fn exchange_oauth_code(
         .await
         .map_err(|e| SyncError::Auth(format!("token exchange request failed: {e}")))?;
     if !resp.status().is_success() {
-        return Err(SyncError::Auth(format!(
-            "token exchange failed with HTTP {}",
-            resp.status().as_u16()
-        )));
+        return Err(format_oauth_error("token exchange", resp).await);
     }
     let json: serde_json::Value = resp
         .json()
@@ -348,6 +348,30 @@ pub async fn exchange_oauth_code(
         expires_at,
         email: None,
     })
+}
+
+async fn format_oauth_error(op: &str, resp: reqwest::Response) -> SyncError {
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    let parsed_msg = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| {
+            v.get("error_description")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| v.get("error").and_then(serde_json::Value::as_str))
+                .map(str::to_owned)
+        })
+        .filter(|s| !s.trim().is_empty());
+    let detail: String = parsed_msg
+        .unwrap_or_else(|| text.trim().to_owned())
+        .chars()
+        .take(200)
+        .collect();
+    if detail.is_empty() {
+        SyncError::Auth(format!("{op} failed with HTTP {status}"))
+    } else {
+        SyncError::Auth(format!("{op} failed with HTTP {status}: {detail}"))
+    }
 }
 
 /// Refresh an OAuth2 credential using its `refresh_token`.
@@ -382,6 +406,9 @@ pub async fn refresh_oauth_token(
     if let Some(secret) = client_secret.as_deref().filter(|s| !s.is_empty()) {
         form.push(("client_secret", secret));
     }
+    if tenant_id.is_some() {
+        form.push(("scope", "offline_access User.Read Contacts.ReadWrite"));
+    }
 
     let resp = client
         .post(token_url)
@@ -390,10 +417,7 @@ pub async fn refresh_oauth_token(
         .await
         .map_err(|e| SyncError::Auth(format!("token refresh failed: {e}")))?;
     if !resp.status().is_success() {
-        return Err(SyncError::Auth(format!(
-            "token refresh failed with HTTP {}",
-            resp.status().as_u16()
-        )));
+        return Err(format_oauth_error("token refresh", resp).await);
     }
     let json: serde_json::Value = resp
         .json()
@@ -424,4 +448,41 @@ pub async fn refresh_oauth_token(
         expires_at,
         email: email.clone(),
     })
+}
+
+/// Best-effort lookup of the signed-in user's email address for Google or Microsoft 365 OAuth tokens.
+pub async fn fetch_oauth_email(
+    client: &reqwest::Client,
+    provider: ProviderKind,
+    access_token: &str,
+) -> Option<String> {
+    let url = match provider {
+        ProviderKind::Google => "https://www.googleapis.com/oauth2/v2/userinfo",
+        ProviderKind::M365 => "https://graph.microsoft.com/v1.0/me",
+        _ => return None,
+    };
+    let resp = client
+        .get(url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().await.ok()?;
+    let raw = match provider {
+        ProviderKind::Google => json.get("email").and_then(serde_json::Value::as_str),
+        ProviderKind::M365 => json
+            .get("mail")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                json.get("userPrincipalName")
+                    .and_then(serde_json::Value::as_str)
+            }),
+        _ => None,
+    }?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }

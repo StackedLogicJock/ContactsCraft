@@ -83,32 +83,44 @@ pub fn graph_json_to_record(item: &Value) -> Option<RemoteContactRecord> {
         .get("@odata.etag")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let first_name = item
-        .get("givenName")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let last_name = item
-        .get("surname")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let nick_name = item
-        .get("nickName")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let company = item
-        .get("companyName")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let title = item
-        .get("jobTitle")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let notes = item
-        .get("personalNotes")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let (mut first_name, mut last_name) = (
+        item.get("givenName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+        item.get("surname")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+    );
+    if first_name.is_empty()
+        && last_name.is_empty()
+        && let Some(disp) = item
+            .get("displayName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        if let Some((f, l)) = disp.split_once(char::is_whitespace) {
+            first_name = f.trim().to_owned();
+            last_name = l.trim().to_owned();
+        } else {
+            first_name = disp.to_owned();
+        }
+    }
+    let opt_str = |key: &str| {
+        item.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let nick_name = opt_str("nickName");
+    let company = opt_str("companyName");
+    let title = opt_str("jobTitle");
+    let notes = opt_str("personalNotes");
 
     let emails = item
         .get("emailAddresses")
@@ -153,7 +165,11 @@ pub fn graph_json_to_record(item: &Value) -> Option<RemoteContactRecord> {
     }
 
     let mut addresses = Vec::new();
-    for (field, label) in [("homeAddress", "Home"), ("businessAddress", "Work")] {
+    for (field, label) in [
+        ("homeAddress", "Home"),
+        ("businessAddress", "Work"),
+        ("otherAddress", "Other"),
+    ] {
         if let Some(obj) = item.get(field)
             && let Some(addr) = parse_graph_address(label, obj)
         {
@@ -222,70 +238,167 @@ fn encode_path_segment(raw: &str) -> String {
     out
 }
 
-/// Serialize a `CanonicalContact` and its unified group names into a Microsoft Graph contact JSON body.
-#[must_use]
-pub fn canonical_to_graph_payload(contact: &CanonicalContact, group_names: &[String]) -> Value {
+fn is_valid_graph_email(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return false;
+    };
+    !local.is_empty() && !domain.is_empty() && domain.contains('.') && !domain.contains('@')
+}
+
+fn is_valid_graph_birthday(bday: &str) -> bool {
+    let trimmed = bday.trim();
+    if trimmed.len() != 10 || trimmed.starts_with("--") {
+        return false;
+    }
+    let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") else {
+        return false;
+    };
+    use chrono::Datelike;
+    let year = date.year();
+    (1601..=9999).contains(&year)
+}
+
+fn build_graph_address(addr: &AddressEntry) -> Option<Value> {
+    let mut obj = serde_json::Map::new();
+    for (k, v) in [
+        ("street", addr.street.as_deref()),
+        ("city", addr.city.as_deref()),
+        ("state", addr.state.as_deref()),
+        ("postalCode", addr.zip.as_deref()),
+        ("countryOrRegion", addr.country.as_deref()),
+    ] {
+        if let Some(s) = v.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert(k.to_owned(), json!(s));
+        }
+    }
+    (!obj.is_empty()).then_some(Value::Object(obj))
+}
+
+fn build_graph_phones(contact: &CanonicalContact) -> (Option<String>, Vec<String>, Vec<String>) {
     let mut mobile: Option<String> = None;
     let mut business: Vec<String> = Vec::new();
     let mut home: Vec<String> = Vec::new();
+    let mut seen_phones: HashSet<String> = HashSet::new();
 
     for p in &contact.phones {
-        let e164 = normalize_phone_e164(&p.number, p.country_code.as_deref());
+        let raw = p.number.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let e164 = normalize_phone_e164(raw, p.country_code.as_deref());
+        let cleaned = e164.trim();
+        if cleaned.is_empty() || !seen_phones.insert(cleaned.to_owned()) {
+            continue;
+        }
         let label = p.label.trim().to_ascii_lowercase();
-        if label == "mobile" && mobile.is_none() {
-            mobile = Some(e164);
+        if matches!(label.as_str(), "mobile" | "cell") && mobile.is_none() {
+            mobile = Some(cleaned.to_owned());
         } else if label == "home" && home.len() < 2 {
-            home.push(e164);
+            home.push(cleaned.to_owned());
         } else if business.len() < 2 {
-            business.push(e164);
+            business.push(cleaned.to_owned());
         } else if home.len() < 2 {
-            home.push(e164);
+            home.push(cleaned.to_owned());
         }
     }
+    (mobile, business, home)
+}
 
-    let display = format!("{} {}", contact.first_name.trim(), contact.last_name.trim())
-        .trim()
-        .to_owned();
-    let mut body = json!({
-        "givenName": contact.first_name,
-        "surname": contact.last_name,
-        "displayName": display,
-        "nickName": contact.nick_name,
-        "companyName": contact.company,
-        "jobTitle": contact.title,
-        "personalNotes": contact.notes,
-        "emailAddresses": contact.emails.iter().map(|e| json!({
-            "address": e.email,
-            "name": display,
-        })).collect::<Vec<_>>(),
-        "businessPhones": business,
-        "homePhones": home,
-        "categories": group_names,
-    });
+fn build_graph_emails(contact: &CanonicalContact, display: &str) -> Vec<Value> {
+    let mut seen_emails: HashSet<String> = HashSet::new();
+    let mut email_addresses: Vec<Value> = Vec::new();
+    for e in &contact.emails {
+        let addr = e.email.trim();
+        let norm = addr.to_ascii_lowercase();
+        if !is_valid_graph_email(addr) || !seen_emails.insert(norm) {
+            continue;
+        }
+        let name = if display.is_empty() { addr } else { display };
+        email_addresses.push(json!({ "address": addr, "name": name }));
+        if email_addresses.len() >= 3 {
+            break;
+        }
+    }
+    email_addresses
+}
+
+fn apply_graph_addresses(body: &mut serde_json::Map<String, Value>, addresses: &[AddressEntry]) {
+    for addr in addresses {
+        let Some(obj) = build_graph_address(addr) else {
+            continue;
+        };
+        let label = addr.label.trim().to_ascii_lowercase();
+        let target_field = if label == "home" {
+            "homeAddress"
+        } else if matches!(label.as_str(), "work" | "business") {
+            "businessAddress"
+        } else {
+            "otherAddress"
+        };
+        if !body.contains_key(target_field) {
+            body.insert(target_field.to_owned(), obj);
+        } else if !body.contains_key("otherAddress") {
+            body.insert("otherAddress".to_owned(), obj);
+        }
+    }
+}
+
+/// Serialize a `CanonicalContact` and its unified group names into a sanitized Microsoft Graph contact JSON body.
+#[must_use]
+pub fn canonical_to_graph_payload(contact: &CanonicalContact, group_names: &[String]) -> Value {
+    let (mobile, business, home) = build_graph_phones(contact);
+    let first = contact.first_name.trim();
+    let last = contact.last_name.trim();
+    let display = format!("{first} {last}").trim().to_owned();
+    let email_addresses = build_graph_emails(contact, &display);
+
+    let mut seen_cats: HashSet<String> = HashSet::new();
+    let categories: Vec<String> = group_names
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && seen_cats.insert(s.to_ascii_lowercase()))
+        .map(str::to_owned)
+        .collect();
+
+    let mut body = serde_json::Map::new();
+    for (k, val) in [
+        ("givenName", Some(first)),
+        ("surname", Some(last)),
+        ("displayName", Some(display.as_str())),
+        ("nickName", contact.nick_name.as_deref()),
+        ("companyName", contact.company.as_deref()),
+        ("jobTitle", contact.title.as_deref()),
+        ("personalNotes", contact.notes.as_deref()),
+    ] {
+        if let Some(s) = val.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert(k.to_owned(), json!(s));
+        }
+    }
+    if !email_addresses.is_empty() {
+        body.insert("emailAddresses".to_owned(), Value::Array(email_addresses));
+    }
+    body.insert("businessPhones".to_owned(), json!(business));
+    body.insert("homePhones".to_owned(), json!(home));
+    if !categories.is_empty() {
+        body.insert("categories".to_owned(), json!(categories));
+    }
     if let Some(m) = mobile {
-        body["mobilePhone"] = json!(m);
+        body.insert("mobilePhone".to_owned(), json!(m));
     }
     if let Some(bday) = contact.birthday.as_deref()
-        && bday.len() == 10
-        && !bday.starts_with("--")
+        && is_valid_graph_birthday(bday)
     {
-        body["birthday"] = json!(format!("{bday}T00:00:00Z"));
+        body.insert(
+            "birthday".to_owned(),
+            json!(format!("{}T00:00:00Z", bday.trim())),
+        );
     }
-    if let Some(addr) = contact.addresses.first() {
-        let field = if addr.label.eq_ignore_ascii_case("home") {
-            "homeAddress"
-        } else {
-            "businessAddress"
-        };
-        body[field] = json!({
-            "street": addr.street,
-            "city": addr.city,
-            "state": addr.state,
-            "postalCode": addr.zip,
-            "countryOrRegion": addr.country,
-        });
-    }
-    body
+    apply_graph_addresses(&mut body, &contact.addresses);
+    Value::Object(body)
 }
 
 /// Match an unlinked canonical contact against existing Graph contacts to avoid creating duplicates.
@@ -324,6 +437,17 @@ pub fn find_existing_m365_match(
         }) {
             return Some(rec.remote_id.clone());
         }
+        let c_full = format!("{} {}", contact.first_name.trim(), contact.last_name.trim())
+            .trim()
+            .to_ascii_lowercase();
+        if !c_full.is_empty() && c_full != "unknown" && emails.is_empty() && phones.is_empty() {
+            let r_full = format!("{} {}", rec.first_name.trim(), rec.last_name.trim())
+                .trim()
+                .to_ascii_lowercase();
+            if r_full == c_full && rec.emails.is_empty() && rec.phones.is_empty() {
+                return Some(rec.remote_id.clone());
+            }
+        }
     }
     None
 }
@@ -333,6 +457,30 @@ pub fn find_existing_m365_match(
 pub struct M365Connector {
     client: reqwest::Client,
     api_base: String,
+}
+
+async fn format_m365_http_error(op: &str, resp: reqwest::Response) -> SyncError {
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    let parsed_msg = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .filter(|s| !s.trim().is_empty());
+    let detail = parsed_msg
+        .unwrap_or_else(|| text.trim().to_owned())
+        .chars()
+        .take(200)
+        .collect::<String>();
+    if detail.is_empty() {
+        SyncError::Http(format!("M365 {op} HTTP {status}"))
+    } else {
+        SyncError::Http(format!("M365 {op} HTTP {status}: {detail}"))
+    }
 }
 
 impl Default for M365Connector {
@@ -369,7 +517,8 @@ impl M365Connector {
                 .send()
                 .await
                 .map_err(|e| SyncError::Http(e.to_string()))?;
-            if resp.status().as_u16() == 429 && attempt < BACKOFF_MS.len() {
+            let code = resp.status().as_u16();
+            if matches!(code, 429 | 503 | 504) && attempt < BACKOFF_MS.len() {
                 let retry_ms = resp
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
@@ -387,12 +536,30 @@ impl M365Connector {
 
     async fn download_photo(&self, token: &str, encoded_id: &str) -> Option<Vec<u8>> {
         let url = format!("{}/me/contacts/{encoded_id}/photo/$value", self.api_base);
-        let resp = self.client.get(&url).bearer_auth(token).send().await.ok()?;
+        let resp = self
+            .send_with_backoff(|| self.client.get(&url).bearer_auth(token))
+            .await
+            .ok()?;
         if !resp.status().is_success() {
             return None;
         }
         let bytes = resp.bytes().await.ok()?;
         (!bytes.is_empty()).then(|| bytes.to_vec())
+    }
+
+    async fn fetch_contact_etag(&self, token: &str, encoded_id: &str) -> Option<String> {
+        let url = format!("{}/me/contacts/{encoded_id}?$select=id", self.api_base);
+        let resp = self
+            .send_with_backoff(|| self.client.get(&url).bearer_auth(token))
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: Value = resp.json().await.ok()?;
+        body.get("@odata.etag")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
     }
 
     /// Pull contacts via `/me/contacts/delta` (falling back to `/me/contacts?$top=100` if delta
@@ -416,6 +583,8 @@ impl M365Connector {
             None => Some(format!("{}/me/contacts/delta", self.api_base)),
         };
         let mut tried_fallback = false;
+        let mut retried_expired_delta = false;
+        let mut using_saved_delta = sync_token.is_some_and(|s| s.starts_with("http"));
         let mut next_sync_token: Option<String> = None;
         let mut deleted_remote_ids = Vec::new();
         let mut records = Vec::new();
@@ -426,15 +595,39 @@ impl M365Connector {
                 .send_with_backoff(|| self.client.get(&url).bearer_auth(token))
                 .await?;
             let status = resp.status().as_u16();
+            if status == 410 && using_saved_delta && !retried_expired_delta {
+                retried_expired_delta = true;
+                using_saved_delta = false;
+                records.clear();
+                deleted_remote_ids.clear();
+                group_members.clear();
+                next_sync_token = None;
+                next_url = Some(format!("{}/me/contacts/delta", self.api_base));
+                continue;
+            }
             if matches!(status, 404 | 405) && !tried_fallback && url.contains("/delta") {
                 tried_fallback = true;
                 next_url = Some(format!("{}/me/contacts?$top=100", self.api_base));
                 continue;
             }
             if !resp.status().is_success() {
-                return Err(SyncError::Http(format!(
-                    "M365 GET /me/contacts HTTP {status}"
-                )));
+                let err = format_m365_http_error("GET /me/contacts", resp).await;
+                let low = err.to_string().to_ascii_lowercase();
+                if status == 400
+                    && using_saved_delta
+                    && !retried_expired_delta
+                    && (low.contains("syncstate") || low.contains("deltatoken"))
+                {
+                    retried_expired_delta = true;
+                    using_saved_delta = false;
+                    records.clear();
+                    deleted_remote_ids.clear();
+                    group_members.clear();
+                    next_sync_token = None;
+                    next_url = Some(format!("{}/me/contacts/delta", self.api_base));
+                    continue;
+                }
+                return Err(err);
             }
             let body: Value = resp
                 .json()
@@ -490,6 +683,34 @@ impl M365Connector {
         })
     }
 
+    async fn create_contact(
+        &self,
+        token: &str,
+        payload: &Value,
+    ) -> Result<(String, Option<String>), SyncError> {
+        let url = format!("{}/me/contacts", self.api_base);
+        let resp = self
+            .send_with_backoff(|| self.client.post(&url).bearer_auth(token).json(payload))
+            .await?;
+        if !resp.status().is_success() {
+            return Err(format_m365_http_error("POST /me/contacts", resp).await);
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| SyncError::Http(e.to_string()))?;
+        let id = body
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| SyncError::Http("M365 create response missing id".to_owned()))?
+            .to_owned();
+        let next_etag = body
+            .get("@odata.etag")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Ok((id, next_etag))
+    }
+
     /// Push a canonical contact via `POST /me/contacts` or `PATCH /me/contacts/{id}` and
     /// upload changed avatar bytes via `PUT /me/contacts/{id}/photo/$value` (`<= 512x512` JPEG).
     pub async fn push_contact(
@@ -510,61 +731,79 @@ impl M365Connector {
         let (remote_id, etag) = if let Some(id) = target_id {
             let encoded = encode_path_segment(&id);
             let url = format!("{}/me/contacts/{encoded}", self.api_base);
+            let known_etag = existing_link
+                .and_then(|l| l.etag.clone())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    existing_remote
+                        .iter()
+                        .find(|r| r.remote_id == id)
+                        .and_then(|r| r.etag.clone())
+                        .filter(|s| !s.trim().is_empty())
+                });
             let resp = self
-                .send_with_backoff(|| self.client.patch(&url).bearer_auth(token).json(&payload))
+                .send_with_backoff(|| {
+                    let mut req = self.client.patch(&url).bearer_auth(token).json(&payload);
+                    if let Some(et) = known_etag.as_deref() {
+                        req = req.header("If-Match", et);
+                    }
+                    req
+                })
                 .await?;
-            if !resp.status().is_success() {
-                return Err(SyncError::Http(format!(
-                    "M365 PATCH /me/contacts HTTP {}",
-                    resp.status().as_u16()
-                )));
+            let status = resp.status().as_u16();
+            if status == 404 {
+                self.create_contact(token, &payload).await?
+            } else if matches!(status, 409 | 412) {
+                if let Some(fresh_etag) = self.fetch_contact_etag(token, &encoded).await {
+                    let retry_resp = self
+                        .send_with_backoff(|| {
+                            self.client
+                                .patch(&url)
+                                .bearer_auth(token)
+                                .header("If-Match", &fresh_etag)
+                                .json(&payload)
+                        })
+                        .await?;
+                    if !retry_resp.status().is_success() {
+                        return Err(format_m365_http_error("PATCH /me/contacts", retry_resp).await);
+                    }
+                    let body: Value = retry_resp.json().await.unwrap_or(Value::Null);
+                    let next_etag = body
+                        .get("@odata.etag")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or(Some(fresh_etag));
+                    (id, next_etag)
+                } else {
+                    return Err(format_m365_http_error("PATCH /me/contacts", resp).await);
+                }
+            } else if !resp.status().is_success() {
+                return Err(format_m365_http_error("PATCH /me/contacts", resp).await);
+            } else {
+                let body: Value = resp.json().await.unwrap_or(Value::Null);
+                let next_etag = body
+                    .get("@odata.etag")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or(known_etag);
+                (id, next_etag)
             }
-            let body: Value = resp.json().await.unwrap_or(Value::Null);
-            let next_etag = body
-                .get("@odata.etag")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            (id, next_etag)
         } else {
-            let url = format!("{}/me/contacts", self.api_base);
-            let resp = self
-                .client
-                .post(&url)
-                .bearer_auth(token)
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|e| SyncError::Http(e.to_string()))?;
-            if !resp.status().is_success() {
-                return Err(SyncError::Http(format!(
-                    "M365 POST /me/contacts HTTP {}",
-                    resp.status().as_u16()
-                )));
-            }
-            let body: Value = resp
-                .json()
-                .await
-                .map_err(|e| SyncError::Http(e.to_string()))?;
-            let id = body
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| SyncError::Http("M365 create response missing id".to_owned()))?
-                .to_owned();
-            let next_etag = body
-                .get("@odata.etag")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            (id, next_etag)
+            self.create_contact(token, &payload).await?
         };
 
         let mut synced_avatar_hash = existing_link.and_then(|l| l.last_synced_avatar_hash.clone());
-        if let Some(raw_photo) = contact.avatar_bytes.as_deref()
+        let pushed_photo_hash = existing_link.and_then(|l| l.last_pushed_photo_hash.clone());
+        let should_upload_photo = contact.avatar_bytes.is_some()
             && contact.avatar_hash.as_deref() != synced_avatar_hash.as_deref()
+            && contact.avatar_hash.as_deref() != pushed_photo_hash.as_deref();
+        if should_upload_photo
+            && let Some(raw_photo) = contact.avatar_bytes.as_deref()
+            && let Ok(jpeg) = prepare_m365_photo_jpeg(raw_photo)
         {
-            let jpeg = prepare_m365_photo_jpeg(raw_photo)?;
             let encoded = encode_path_segment(&remote_id);
             let photo_url = format!("{}/me/contacts/{encoded}/photo/$value", self.api_base);
-            let resp = self
+            if let Ok(resp) = self
                 .send_with_backoff(|| {
                     self.client
                         .put(&photo_url)
@@ -572,14 +811,11 @@ impl M365Connector {
                         .header("Content-Type", "image/jpeg")
                         .body(jpeg.clone())
                 })
-                .await?;
-            if !resp.status().is_success() {
-                return Err(SyncError::Http(format!(
-                    "M365 photo upload HTTP {}",
-                    resp.status().as_u16()
-                )));
+                .await
+                && resp.status().is_success()
+            {
+                synced_avatar_hash = contact.avatar_hash.clone();
             }
-            synced_avatar_hash = contact.avatar_hash.clone();
         }
 
         Ok(PushResult {
@@ -610,9 +846,7 @@ impl M365Connector {
         if resp.status().is_success() || code == 404 {
             Ok(true)
         } else {
-            Err(SyncError::Http(format!(
-                "M365 DELETE failed with HTTP {code}"
-            )))
+            Err(format_m365_http_error("DELETE", resp).await)
         }
     }
 }

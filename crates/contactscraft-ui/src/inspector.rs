@@ -56,9 +56,12 @@ pub fn render_inspector(
 
     Panel::right("cc_inspector")
         .frame(frame)
-        .default_size(340.0)
-        .min_size(280.0)
+        .resizable(false)
+        .exact_size(360.0)
         .show(ui, |ui| {
+            let content_w = ui.available_width().max(260.0);
+            let card_inner_w = (content_w - 26.0).max(200.0);
+            ui.set_max_width(content_w);
             let base_contact = existing_contacts.iter().find(|c| c.id == draft.id);
             let is_dirty = draft.is_dirty(base_contact);
             render_drawer_header(
@@ -78,7 +81,7 @@ pub fn render_inspector(
                     .corner_radius(egui::CornerRadius::same(7))
                     .inner_margin(Margin::symmetric(10, 6))
                     .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
+                        ui.set_width(card_inner_w);
                         ui.label(
                             RichText::new("Discard unsaved changes?")
                                 .font(semibold_font(12.0))
@@ -98,105 +101,113 @@ pub fn render_inspector(
             }
             ui.add_space(6.0);
 
-            ScrollArea::vertical().show(ui, |ui| {
-                if !draft.is_new {
-                    let mut avatar_ctx = AvatarSectionCtx {
-                        ctx: &ctx,
-                        cache: avatar_cache,
-                        base_contact,
-                        contact_id: draft.id,
-                        catalog,
-                        palette,
-                    };
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_max_width(content_w);
+                    if !draft.is_new {
+                        let mut avatar_ctx = AvatarSectionCtx {
+                            ctx: &ctx,
+                            cache: avatar_cache,
+                            base_contact,
+                            contact_id: draft.id,
+                            catalog,
+                            palette,
+                        };
+                        subtle_card_frame(palette).show(ui, |ui| {
+                            ui.set_width(card_inner_w);
+                            render_avatar_section(ui, &mut avatar_ctx, &mut action);
+                        });
+                        ui.add_space(8.0);
+                    }
+
                     subtle_card_frame(palette).show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        render_avatar_section(ui, &mut avatar_ctx, &mut action);
+                        ui.set_width(card_inner_w);
+                        render_identity_fields(ui, draft, catalog, palette);
                     });
                     ui.add_space(8.0);
-                }
 
-                subtle_card_frame(palette).show(ui, |ui| {
-                    render_identity_fields(ui, draft, catalog, palette);
-                });
-                ui.add_space(8.0);
+                    subtle_card_frame(palette).show(ui, |ui| {
+                        ui.set_width(card_inner_w);
+                        render_list_fields(
+                            ui,
+                            catalog.tr("Emails"),
+                            &mut draft.emails,
+                            "Work",
+                            "name@example.com",
+                            palette,
+                            &mut action,
+                        );
+                        ui.add_space(6.0);
+                        render_list_fields(
+                            ui,
+                            catalog.tr("Phones"),
+                            &mut draft.phones,
+                            "Mobile",
+                            "+1 555-0100",
+                            palette,
+                            &mut action,
+                        );
+                    });
+                    ui.add_space(8.0);
 
-                subtle_card_frame(palette).show(ui, |ui| {
-                    render_list_fields(
-                        ui,
-                        catalog.tr("Emails"),
-                        &mut draft.emails,
-                        "Work",
-                        "name@example.com",
-                        palette,
-                        &mut action,
-                    );
-                    ui.add_space(6.0);
-                    render_list_fields(
-                        ui,
-                        catalog.tr("Phones"),
-                        &mut draft.phones,
-                        "Mobile",
-                        "+1 555-0100",
-                        palette,
-                        &mut action,
-                    );
-                });
-                ui.add_space(8.0);
+                    subtle_card_frame(palette).show(ui, |ui| {
+                        ui.set_width(card_inner_w);
+                        render_address_fields(ui, draft, catalog, palette);
+                    });
 
-                subtle_card_frame(palette).show(ui, |ui| {
-                    render_address_fields(ui, draft, catalog, palette);
-                });
+                    if !groups.is_empty() {
+                        ui.add_space(8.0);
+                        subtle_card_frame(palette).show(ui, |ui| {
+                            ui.set_width(card_inner_w);
+                            ui.label(
+                                RichText::new("GROUPS & LISTS")
+                                    .font(semibold_font(10.0))
+                                    .color(palette.text_muted),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for g in groups {
+                                    let mut member = draft.groups.contains(&g.id);
+                                    if ui.checkbox(&mut member, &g.name).changed() {
+                                        if member {
+                                            draft.groups.insert(g.id);
+                                        } else {
+                                            draft.groups.remove(&g.id);
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    }
 
-                if !groups.is_empty() {
                     ui.add_space(8.0);
                     subtle_card_frame(palette).show(ui, |ui| {
+                        ui.set_width(card_inner_w);
                         ui.label(
-                            RichText::new("GROUPS & LISTS")
+                            RichText::new(catalog.tr("Notes").to_ascii_uppercase())
                                 .font(semibold_font(10.0))
                                 .color(palette.text_muted),
                         );
                         ui.add_space(4.0);
+                        ui.add(
+                            TextEdit::multiline(&mut draft.notes)
+                                .desired_rows(4)
+                                .desired_width(card_inner_w),
+                        );
+                    });
+
+                    if !draft.source_badges.is_empty() {
+                        ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
-                            for g in groups {
-                                let mut member = draft.groups.contains(&g.id);
-                                if ui.checkbox(&mut member, &g.name).changed() {
-                                    if member {
-                                        draft.groups.insert(g.id);
-                                    } else {
-                                        draft.groups.remove(&g.id);
-                                    }
-                                }
+                            ui.label(RichText::new("Sources:").small().color(palette.text_muted));
+                            for src in &draft.source_badges {
+                                let (label, fg, bg) = provider_badge_style(src, palette);
+                                pill_badge(ui, label, fg, bg, palette.border);
                             }
                         });
-                    });
-                }
-
-                ui.add_space(8.0);
-                subtle_card_frame(palette).show(ui, |ui| {
-                    ui.label(
-                        RichText::new(catalog.tr("Notes").to_ascii_uppercase())
-                            .font(semibold_font(10.0))
-                            .color(palette.text_muted),
-                    );
-                    ui.add_space(4.0);
-                    ui.add(
-                        TextEdit::multiline(&mut draft.notes)
-                            .desired_rows(4)
-                            .desired_width(f32::INFINITY),
-                    );
+                    }
                 });
-
-                if !draft.source_badges.is_empty() {
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Sources:").small().color(palette.text_muted));
-                        for src in &draft.source_badges {
-                            let (label, fg, bg) = provider_badge_style(src, palette);
-                            pill_badge(ui, label, fg, bg, palette.border);
-                        }
-                    });
-                }
-            });
 
             ui.add_space(8.0);
             let can_save = !draft.is_new || draft.has_minimum_identity();

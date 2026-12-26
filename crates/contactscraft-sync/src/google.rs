@@ -265,53 +265,167 @@ pub fn person_json_to_record(person: &Value) -> Option<RemoteContactRecord> {
     })
 }
 
-/// Serialize a `CanonicalContact` into a Google People API `person` JSON payload.
+fn clean_google_type(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-'))
+        .collect();
+    let lower = cleaned.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        None
+    } else if lower == "cell" {
+        Some("mobile".to_owned())
+    } else {
+        Some(lower.chars().take(32).collect())
+    }
+}
+
+/// Serialize a `CanonicalContact` into a sanitized Google People API `person` JSON payload.
+/// Strips empty entries and never emits `null` subfields.
 #[must_use]
 pub fn canonical_to_google_person_payload(contact: &CanonicalContact, etag: Option<&str>) -> Value {
-    let mut body = json!({
-        "names": [{
-            "givenName": contact.first_name,
-            "familyName": contact.last_name,
-        }],
-        "emailAddresses": contact.emails.iter().map(|e| json!({
-            "value": e.email,
-            "type": e.label.to_ascii_lowercase(),
-        })).collect::<Vec<_>>(),
-        "phoneNumbers": contact.phones.iter().map(|p| json!({
-            "value": normalize_phone_e164(&p.number, p.country_code.as_deref()),
-            "type": p.label.to_ascii_lowercase(),
-        })).collect::<Vec<_>>(),
-        "addresses": contact.addresses.iter().map(|a| json!({
-            "type": a.label.to_ascii_lowercase(),
-            "streetAddress": a.street,
-            "city": a.city,
-            "region": a.state,
-            "postalCode": a.zip,
-            "country": a.country,
-        })).collect::<Vec<_>>(),
-    });
+    let mut body = serde_json::Map::new();
 
-    if let Some(nick) = &contact.nick_name {
-        body["nicknames"] = json!([{ "value": nick }]);
+    let first = contact.first_name.trim();
+    let last = contact.last_name.trim();
+    if !first.is_empty() || !last.is_empty() {
+        let mut name_obj = serde_json::Map::new();
+        if !first.is_empty() {
+            name_obj.insert("givenName".to_owned(), json!(first));
+        }
+        if !last.is_empty() {
+            name_obj.insert("familyName".to_owned(), json!(last));
+        }
+        body.insert(
+            "names".to_owned(),
+            Value::Array(vec![Value::Object(name_obj)]),
+        );
     }
-    if contact.company.is_some() || contact.title.is_some() {
-        body["organizations"] = json!([{
-            "name": contact.company,
-            "title": contact.title,
-        }]);
+
+    let emails: Vec<Value> = contact
+        .emails
+        .iter()
+        .filter_map(|e| {
+            let val = e.email.trim();
+            if val.is_empty() {
+                return None;
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("value".to_owned(), json!(val));
+            if let Some(t) = clean_google_type(&e.label) {
+                obj.insert("type".to_owned(), json!(t));
+            }
+            Some(Value::Object(obj))
+        })
+        .collect();
+    if !emails.is_empty() {
+        body.insert("emailAddresses".to_owned(), Value::Array(emails));
     }
-    if let Some(notes) = &contact.notes {
-        body["biographies"] = json!([{ "value": notes, "contentType": "TEXT_PLAIN" }]);
+
+    let phones: Vec<Value> = contact
+        .phones
+        .iter()
+        .filter_map(|p| {
+            let raw = p.number.trim();
+            if raw.is_empty() {
+                return None;
+            }
+            let normalized = normalize_phone_e164(raw, p.country_code.as_deref());
+            if normalized.trim().is_empty() {
+                return None;
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("value".to_owned(), json!(normalized));
+            if let Some(t) = clean_google_type(&p.label) {
+                obj.insert("type".to_owned(), json!(t));
+            }
+            Some(Value::Object(obj))
+        })
+        .collect();
+    if !phones.is_empty() {
+        body.insert("phoneNumbers".to_owned(), Value::Array(phones));
+    }
+
+    let addresses: Vec<Value> = contact
+        .addresses
+        .iter()
+        .filter_map(|a| {
+            let mut obj = serde_json::Map::new();
+            for (key, val) in [
+                ("streetAddress", a.street.as_deref()),
+                ("city", a.city.as_deref()),
+                ("region", a.state.as_deref()),
+                ("postalCode", a.zip.as_deref()),
+                ("country", a.country.as_deref()),
+            ] {
+                if let Some(s) = val.map(str::trim).filter(|s| !s.is_empty()) {
+                    obj.insert(key.to_owned(), json!(s));
+                }
+            }
+            if obj.is_empty() {
+                return None;
+            }
+            if let Some(t) = clean_google_type(&a.label) {
+                obj.insert("type".to_owned(), json!(t));
+            }
+            Some(Value::Object(obj))
+        })
+        .collect();
+    if !addresses.is_empty() {
+        body.insert("addresses".to_owned(), Value::Array(addresses));
+    }
+
+    if let Some(nick) = contact
+        .nick_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body.insert("nicknames".to_owned(), json!([{ "value": nick }]));
+    }
+    let company = contact
+        .company
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let title = contact
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if company.is_some() || title.is_some() {
+        let mut org = serde_json::Map::new();
+        if let Some(c) = company {
+            org.insert("name".to_owned(), json!(c));
+        }
+        if let Some(t) = title {
+            org.insert("title".to_owned(), json!(t));
+        }
+        body.insert(
+            "organizations".to_owned(),
+            Value::Array(vec![Value::Object(org)]),
+        );
+    }
+    if let Some(notes) = contact
+        .notes
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body.insert(
+            "biographies".to_owned(),
+            json!([{ "value": notes, "contentType": "TEXT_PLAIN" }]),
+        );
     }
     if let Some(bday) = contact.birthday.as_deref()
         && let Some(date_obj) = parse_google_birthday(bday)
     {
-        body["birthdays"] = json!([{ "date": date_obj }]);
+        body.insert("birthdays".to_owned(), json!([{ "date": date_obj }]));
     }
-    if let Some(et) = etag.filter(|s| !s.is_empty()) {
-        body["etag"] = json!(et);
+    if let Some(et) = etag.map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("etag".to_owned(), json!(et));
     }
-    body
+    Value::Object(body)
 }
 
 fn parse_google_birthday(bday: &str) -> Option<Value> {
@@ -320,6 +434,9 @@ fn parse_google_birthday(bday: &str) -> Option<Value> {
         let (m, d) = rest.split_once('-')?;
         let month = m.parse::<u32>().ok()?;
         let day = d.parse::<u32>().ok()?;
+        if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+            return None;
+        }
         return Some(json!({ "month": month, "day": day }));
     }
     let parts: Vec<&str> = trimmed.split('-').collect();
@@ -327,9 +444,45 @@ fn parse_google_birthday(bday: &str) -> Option<Value> {
         let year = parts[0].parse::<u32>().ok()?;
         let month = parts[1].parse::<u32>().ok()?;
         let day = parts[2].parse::<u32>().ok()?;
+        if year == 0 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+            return None;
+        }
         return Some(json!({ "year": year, "month": month, "day": day }));
     }
     None
+}
+
+async fn format_google_http_error(op: &str, resp: reqwest::Response) -> SyncError {
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    let parsed_msg = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .filter(|s| !s.trim().is_empty());
+    let detail = parsed_msg
+        .unwrap_or_else(|| text.trim().to_owned())
+        .chars()
+        .take(200)
+        .collect::<String>();
+    if detail.is_empty() {
+        SyncError::Http(format!("Google {op} HTTP {status}"))
+    } else {
+        SyncError::Http(format!("Google {op} HTTP {status}: {detail}"))
+    }
+}
+
+fn normalize_resource_name(rn: &str) -> String {
+    let trimmed = rn.trim();
+    if trimmed.starts_with("people/") {
+        trimmed.to_owned()
+    } else {
+        format!("people/{trimmed}")
+    }
 }
 
 /// Match an unlinked canonical contact against existing Google connections by normalized email,
@@ -491,10 +644,7 @@ impl GoogleConnector {
                 continue;
             }
             if !resp.status().is_success() {
-                return Err(SyncError::Http(format!(
-                    "Google connections.list HTTP {}",
-                    resp.status().as_u16()
-                )));
+                return Err(format_google_http_error("connections.list", resp).await);
             }
             let body: Value = resp
                 .json()
@@ -583,6 +733,25 @@ impl GoogleConnector {
         Ok(groups)
     }
 
+    async fn fetch_person_etag(&self, token: &str, resource_name: &str) -> Option<String> {
+        let rn = normalize_resource_name(resource_name);
+        let url = format!("{}/{rn}", self.api_base);
+        let resp = self
+            .send_with_backoff(|| {
+                self.client
+                    .get(&url)
+                    .bearer_auth(token)
+                    .query(&[("personFields", "metadata")])
+            })
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: Value = resp.json().await.ok()?;
+        extract_google_contact_source_etag(&body)
+    }
+
     /// Deduplicate updates by `resourceName` and execute `people:batchUpdateContacts` in chunks of 200.
     pub async fn batch_update_contacts(
         &self,
@@ -592,7 +761,13 @@ impl GoogleConnector {
         let token = Self::bearer(creds)?;
         let mut deduped: BTreeMap<String, Value> = BTreeMap::new();
         for (rn, payload) in updates {
-            deduped.insert(rn.clone(), payload.clone());
+            let norm_rn = normalize_resource_name(rn);
+            let mut person = payload.clone();
+            if let Some(obj) = person.as_object_mut() {
+                obj.insert("resourceName".to_owned(), json!(norm_rn));
+                obj.remove("metadata");
+            }
+            deduped.insert(norm_rn, person);
         }
 
         let entries: Vec<(String, Value)> = deduped.into_iter().collect();
@@ -612,10 +787,7 @@ impl GoogleConnector {
                 .send_with_backoff(|| self.client.post(&url).bearer_auth(token).json(&body))
                 .await?;
             if !resp.status().is_success() {
-                return Err(SyncError::Http(format!(
-                    "Google batchUpdateContacts HTTP {}",
-                    resp.status().as_u16()
-                )));
+                return Err(format_google_http_error("batchUpdateContacts", resp).await);
             }
             let json_body: Value = resp
                 .json()
@@ -651,10 +823,7 @@ impl GoogleConnector {
                 .send_with_backoff(|| self.client.post(&url).bearer_auth(token).json(&body))
                 .await?;
             if !resp.status().is_success() {
-                return Err(SyncError::Http(format!(
-                    "Google batchCreateContacts HTTP {}",
-                    resp.status().as_u16()
-                )));
+                return Err(format_google_http_error("batchCreateContacts", resp).await);
             }
             let json_body: Value = resp
                 .json()
@@ -687,10 +856,7 @@ impl GoogleConnector {
                 .send_with_backoff(|| self.client.post(&url).bearer_auth(token).json(&body))
                 .await?;
             if !resp.status().is_success() {
-                return Err(SyncError::Http(format!(
-                    "Google batchDeleteContacts failed with HTTP {}",
-                    resp.status().as_u16()
-                )));
+                return Err(format_google_http_error("batchDeleteContacts", resp).await);
             }
         }
         Ok(())
@@ -714,10 +880,7 @@ impl GoogleConnector {
             .send_with_backoff(|| self.client.patch(&url).bearer_auth(token).json(&body))
             .await?;
         if !resp.status().is_success() {
-            return Err(SyncError::Http(format!(
-                "Google updateContactPhoto HTTP {}",
-                resp.status().as_u16()
-            )));
+            return Err(format_google_http_error("updateContactPhoto", resp).await);
         }
         Ok(local_avatar_hash.map(str::to_owned))
     }
@@ -751,18 +914,44 @@ impl ProviderClient for GoogleConnector {
                 .or_else(|| find_existing_google_match(contact, existing_remote));
 
             let (remote_id, etag) = if let Some(rn) = matched_rn {
-                let known_etag = existing_link.and_then(|l| l.etag.as_deref()).or_else(|| {
-                    existing_remote
-                        .iter()
-                        .find(|r| r.remote_id == rn)
-                        .and_then(|r| r.etag.as_deref())
-                });
-                let payload = canonical_to_google_person_payload(contact, known_etag);
-                let map = self
-                    .batch_update_contacts(creds, &[(rn.clone(), payload)])
-                    .await?;
-                let next_etag = map.get(&rn).cloned().flatten();
-                (rn, next_etag)
+                let norm_rn = normalize_resource_name(&rn);
+                let mut known_etag = existing_link
+                    .and_then(|l| l.etag.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        existing_remote
+                            .iter()
+                            .find(|r| normalize_resource_name(&r.remote_id) == norm_rn)
+                            .and_then(|r| r.etag.clone())
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                if known_etag.is_none()
+                    && let Ok(token) = Self::bearer(creds)
+                {
+                    known_etag = self.fetch_person_etag(token, &norm_rn).await;
+                }
+                let payload = canonical_to_google_person_payload(contact, known_etag.as_deref());
+                let map = match self
+                    .batch_update_contacts(creds, &[(norm_rn.clone(), payload)])
+                    .await
+                {
+                    Ok(m) => m,
+                    Err(SyncError::Http(msg))
+                        if (msg.contains("HTTP 400") || msg.contains("HTTP 412"))
+                            && let Ok(token) = Self::bearer(creds)
+                            && let Some(fresh_etag) =
+                                self.fetch_person_etag(token, &norm_rn).await
+                            && known_etag.as_deref() != Some(fresh_etag.as_str()) =>
+                    {
+                        let retry_payload =
+                            canonical_to_google_person_payload(contact, Some(&fresh_etag));
+                        self.batch_update_contacts(creds, &[(norm_rn.clone(), retry_payload)])
+                            .await?
+                    }
+                    Err(err) => return Err(err),
+                };
+                let next_etag = map.get(&norm_rn).cloned().flatten();
+                (norm_rn, next_etag)
             } else {
                 let payload = canonical_to_google_person_payload(contact, None);
                 let created = self.batch_create_contacts(creds, &[payload]).await?;

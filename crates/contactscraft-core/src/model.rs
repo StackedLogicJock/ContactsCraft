@@ -561,6 +561,8 @@ pub struct AccountConfig {
     pub account_profile: AccountProfile,
     #[serde(default)]
     pub scoped_groups: Vec<String>,
+    #[serde(default)]
+    pub account_email: Option<String>,
     pub last_error: Option<String>,
 }
 

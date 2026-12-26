@@ -9,8 +9,9 @@ use chrono::{DateTime, Utc};
 use contactscraft_core::ProviderKind;
 use contactscraft_engine::{Command, CommandOutput, CredentialStore, Engine, FileCredentialStore};
 use contactscraft_sync::{
-    LoopbackOAuthListener, PkcePair, TokenExchangeParams, build_google_auth_url,
-    build_m365_auth_url, build_oauth_http_client, exchange_oauth_code, oauth_token_url,
+    LoopbackOAuthListener, PkcePair, ProviderCredentials, TokenExchangeParams,
+    build_google_auth_url, build_m365_auth_url, build_oauth_http_client, exchange_oauth_code,
+    fetch_oauth_email, oauth_token_url,
 };
 
 /// Parameters to run an interactive PKCE browser OAuth2 sign-in flow.
@@ -37,7 +38,7 @@ pub enum BackgroundSyncCommand {
 /// Status events emitted from the background sync worker to the UI thread.
 #[derive(Debug, Clone)]
 pub enum BackgroundSyncEvent {
-    Started,
+    Started(Option<String>),
     Completed(String),
     Error(String),
     OpenUrl(String),
@@ -110,6 +111,8 @@ impl BackgroundSyncHandle {
                             last_auto_sync = Some(Utc::now());
                         }
                         Ok(BackgroundSyncCommand::StartOAuth(params)) => {
+                            let oauth_db_path = db_path.clone();
+                            let oauth_backup_dir = backup_dir.clone();
                             let oauth_creds_path = creds_path.clone();
                             let oauth_evt_tx = evt_tx.clone();
                             let oauth_egui_ctx = egui_ctx.clone();
@@ -132,6 +135,8 @@ impl BackgroundSyncHandle {
                                     };
                                     run_oauth_once(
                                         &oauth_rt,
+                                        &oauth_db_path,
+                                        &oauth_backup_dir,
                                         &oauth_creds_path,
                                         params,
                                         &oauth_evt_tx,
@@ -228,12 +233,16 @@ fn is_auto_sync_due(
 
 fn run_oauth_once(
     rt: &tokio::runtime::Runtime,
+    db_path: &Path,
+    backup_dir: &Path,
     creds_path: &Path,
     params: OAuthStartParams,
     evt_tx: &Sender<BackgroundSyncEvent>,
     egui_ctx: &eframe::egui::Context,
 ) {
-    let result = rt.block_on(execute_oauth_flow(creds_path, &params, evt_tx, egui_ctx));
+    let result = rt.block_on(execute_oauth_flow(
+        db_path, backup_dir, creds_path, &params, evt_tx, egui_ctx,
+    ));
     match result {
         Ok(msg) => emit_event(evt_tx, egui_ctx, BackgroundSyncEvent::OAuthCompleted(msg)),
         Err(err) => emit_event(evt_tx, egui_ctx, BackgroundSyncEvent::OAuthFailed(err)),
@@ -241,6 +250,8 @@ fn run_oauth_once(
 }
 
 async fn execute_oauth_flow(
+    db_path: &Path,
+    backup_dir: &Path,
     creds_path: &Path,
     params: &OAuthStartParams,
     evt_tx: &Sender<BackgroundSyncEvent>,
@@ -254,7 +265,7 @@ async fn execute_oauth_flow(
         ProviderKind::Google => (
             build_google_auth_url(&params.client_id, listener.redirect_uri(), &pkce)
                 .map_err(|e| e.to_string())?,
-            Some("https://www.googleapis.com/auth/contacts"),
+            Some("openid email https://www.googleapis.com/auth/contacts"),
         ),
         ProviderKind::M365 => {
             let tenant = params.tenant_id.as_deref().unwrap_or("common");
@@ -278,7 +289,7 @@ async fn execute_oauth_flow(
     let token_url =
         oauth_token_url(params.provider, params.tenant_id.as_deref()).map_err(|e| e.to_string())?;
     let http = build_oauth_http_client().map_err(|e| e.to_string())?;
-    let creds = exchange_oauth_code(
+    let mut creds = exchange_oauth_code(
         &http,
         TokenExchangeParams {
             token_url: &token_url,
@@ -295,11 +306,61 @@ async fn execute_oauth_flow(
     .await
     .map_err(|e| e.to_string())?;
 
+    let fetched_email = if let ProviderCredentials::OAuth2 {
+        access_token,
+        email,
+        ..
+    } = &mut creds
+    {
+        if email.is_none() {
+            *email = fetch_oauth_email(&http, params.provider, access_token).await;
+        }
+        email.clone()
+    } else {
+        None
+    };
+
     let mut store = FileCredentialStore::new(creds_path.to_path_buf());
     store
         .set(&params.account_id, creds)
         .map_err(|e| e.to_string())?;
-    Ok(format!("Connected account {}", params.account_id))
+
+    if let Some(ref email) = fetched_email
+        && let Ok(mut engine) = Engine::open(
+            db_path,
+            backup_dir.to_path_buf(),
+            None,
+            Box::new(FileCredentialStore::new(creds_path.to_path_buf())),
+        )
+        && let Ok(CommandOutput::Accounts { accounts }) = engine.dispatch(Command::ListAccounts)
+        && let Some(mut acc) = accounts.iter().find(|a| a.id == params.account_id).cloned()
+    {
+        acc.account_email = Some(email.clone());
+        let name_is_default = acc.name.starts_with("Google Contacts")
+            || acc.name.starts_with("Microsoft 365")
+            || acc.name.trim().is_empty();
+        if name_is_default {
+            let candidate = match acc.provider {
+                ProviderKind::Google => format!("Google ({email})"),
+                ProviderKind::M365 => format!("Microsoft 365 ({email})"),
+                _ => acc.name.clone(),
+            };
+            let taken = accounts.iter().any(|other| {
+                other.id != acc.id
+                    && other.provider == acc.provider
+                    && other.name.eq_ignore_ascii_case(&candidate)
+            });
+            if !taken {
+                acc.name = candidate;
+            }
+        }
+        let _ = engine.dispatch(Command::UpdateAccount { account: acc });
+    }
+
+    Ok(match fetched_email {
+        Some(email) => format!("Connected {email}"),
+        None => format!("Connected account {}", params.account_id),
+    })
 }
 
 struct SyncJobCtx<'a> {
@@ -312,7 +373,11 @@ struct SyncJobCtx<'a> {
 }
 
 fn run_sync_once(ctx: &SyncJobCtx<'_>, provider: Option<String>, force: bool) {
-    emit_event(ctx.evt_tx, ctx.egui_ctx, BackgroundSyncEvent::Started);
+    emit_event(
+        ctx.evt_tx,
+        ctx.egui_ctx,
+        BackgroundSyncEvent::Started(provider.clone()),
+    );
     let mut engine = match Engine::open(
         ctx.db_path,
         ctx.backup_dir.to_path_buf(),

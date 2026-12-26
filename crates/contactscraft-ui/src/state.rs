@@ -684,6 +684,32 @@ impl AccountDraft {
         }
     }
 
+    /// Resolve a bundled or environment-configured OAuth Client ID for `provider`.
+    #[must_use]
+    pub fn env_oauth_client_id(provider: ProviderKind) -> Option<String> {
+        let keys: &[&str] = match provider {
+            ProviderKind::M365 => &["MICROSOFT_CLIENT_ID", "M365_CLIENT_ID", "AZURE_CLIENT_ID"],
+            ProviderKind::Google => &["GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_CLIENT_ID"],
+            _ => return None,
+        };
+        let compiled = match provider {
+            ProviderKind::M365 => option_env!("MICROSOFT_CLIENT_ID"),
+            ProviderKind::Google => option_env!("GOOGLE_CLIENT_ID"),
+            _ => None,
+        };
+        if let Some(val) = compiled.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(val.to_owned());
+        }
+        for key in keys {
+            if let Ok(val) = std::env::var(key)
+                && !val.trim().is_empty()
+            {
+                return Some(val.trim().to_owned());
+            }
+        }
+        None
+    }
+
     /// Switch the selected provider and update `name` automatically unless the user customized it.
     pub fn set_provider(&mut self, provider: ProviderKind) {
         let cur = self.name.trim();
@@ -700,6 +726,11 @@ impl AccountDraft {
         self.advanced_notice = None;
         if is_default_or_empty {
             self.name = Self::default_name_for(provider).to_owned();
+        }
+        if self.oauth_client_id.trim().is_empty()
+            && let Some(env_id) = Self::env_oauth_client_id(provider)
+        {
+            self.oauth_client_id = env_id;
         }
     }
 
@@ -724,7 +755,7 @@ impl Default for AccountDraft {
             auto_sync_minutes: 15,
             apple_id: String::new(),
             app_password: String::new(),
-            oauth_client_id: String::new(),
+            oauth_client_id: Self::env_oauth_client_id(ProviderKind::Google).unwrap_or_default(),
             oauth_client_secret: String::new(),
             oauth_tenant_id: "common".to_owned(),
             manual_access_token: String::new(),
@@ -780,7 +811,10 @@ pub struct UiState {
     pub focus_search: bool,
     pub focus_palette: bool,
     pub scroll_to_focused: bool,
+    pub sources_collapsed: bool,
+    pub renaming_account: Option<(String, String)>,
     pub sync_running: bool,
+    pub syncing_target: Option<String>,
     pub oauth_in_progress: Option<String>,
     pub live_status: String,
 
@@ -845,7 +879,10 @@ impl Default for UiState {
             focus_search: false,
             focus_palette: false,
             scroll_to_focused: false,
+            sources_collapsed: false,
+            renaming_account: None,
             sync_running: false,
+            syncing_target: None,
             oauth_in_progress: None,
             live_status: "Ready".to_owned(),
             contacts: Vec::new(),

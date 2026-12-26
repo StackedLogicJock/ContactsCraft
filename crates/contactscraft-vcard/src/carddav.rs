@@ -13,27 +13,57 @@ pub struct CardDavResource {
     pub ctag: Option<String>,
 }
 
+/// Parsed `d:multistatus` document including optional sync-token and 404 tombstones.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CardDavMultistatus {
+    pub resources: Vec<CardDavResource>,
+    pub deleted_hrefs: Vec<String>,
+    pub sync_token: Option<String>,
+}
+
 fn strip_etag_quotes(raw: &str) -> String {
     let trimmed = raw.trim();
-    trimmed
+    let no_weak = trimmed
+        .strip_prefix("W/")
+        .or_else(|| trimmed.strip_prefix("w/"))
+        .unwrap_or(trimmed);
+    no_weak
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(trimmed)
+        .unwrap_or(no_weak)
         .to_owned()
 }
 
-/// Parse a CardDAV `PROPFIND` or `REPORT` multistatus XML document into bounded resources.
+fn is_not_found_status(status: &str) -> bool {
+    let mut words = status.split_whitespace();
+    words.next().is_some_and(|v| v.starts_with("HTTP/")) && words.next() == Some("404")
+}
+
+/// Parse a CardDAV `PROPFIND` or `REPORT` multistatus XML document into bounded resources,
+/// `404` deleted hrefs, and optional `d:sync-token`.
 ///
 /// Fails closed on DTDs, entity expansion, malformed XML, or oversized documents.
-pub fn parse_carddav_multistatus(xml_bytes: &[u8]) -> Result<Vec<CardDavResource>, VcardError> {
+pub fn parse_carddav_multistatus_full(xml_bytes: &[u8]) -> Result<CardDavMultistatus, VcardError> {
     let root =
         craft_dav::parse_multistatus(xml_bytes).map_err(|e| VcardError::Xml(e.to_string()))?;
+    let mut sync_token = root
+        .child_text("d:sync-token")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     let mut resources = Vec::new();
+    let mut deleted_hrefs = Vec::new();
 
     for response in craft_dav::responses(&root) {
         let Some(resource_href) = craft_dav::href(response) else {
             continue;
         };
+        if response
+            .child_text("d:status")
+            .is_some_and(|s| is_not_found_status(&s))
+        {
+            deleted_hrefs.push(resource_href);
+            continue;
+        }
         let mut etag: Option<String> = None;
         let mut address_data: Option<String> = None;
         let mut display_name: Option<String> = None;
@@ -66,6 +96,12 @@ pub fn parse_carddav_multistatus(xml_bytes: &[u8]) -> Result<Vec<CardDavResource
                         ctag = Some(val);
                     }
                 }
+                "d:sync-token" if sync_token.is_none() => {
+                    let val = prop.text().trim().to_owned();
+                    if !val.is_empty() {
+                        sync_token = Some(val);
+                    }
+                }
                 "d:resourcetype" if prop.elements().any(|el| el.name == "card:addressbook") => {
                     is_addressbook = true;
                 }
@@ -83,7 +119,18 @@ pub fn parse_carddav_multistatus(xml_bytes: &[u8]) -> Result<Vec<CardDavResource
         });
     }
 
-    Ok(resources)
+    Ok(CardDavMultistatus {
+        resources,
+        deleted_hrefs,
+        sync_token,
+    })
+}
+
+/// Parse a CardDAV `PROPFIND` or `REPORT` multistatus XML document into bounded resources.
+///
+/// Fails closed on DTDs, entity expansion, malformed XML, or oversized documents.
+pub fn parse_carddav_multistatus(xml_bytes: &[u8]) -> Result<Vec<CardDavResource>, VcardError> {
+    parse_carddav_multistatus_full(xml_bytes).map(|m| m.resources)
 }
 
 /// Extract the `d:current-user-principal` href from a CardDAV `PROPFIND` response.

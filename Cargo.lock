@@ -906,6 +906,7 @@ dependencies = [
  "contactscraft-ui",
  "dirs 7.0.0",
  "eframe",
+ "image",
  "rfd",
  "tokio",
  "tray-icon",

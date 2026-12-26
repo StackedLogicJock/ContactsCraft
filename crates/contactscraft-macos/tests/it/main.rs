@@ -11,8 +11,9 @@ use contactscraft_core::{
 };
 use contactscraft_macos::{
     BridgedContainer, ContainerKind, MacOsSaveErrorKind, classify_macos_save_error,
-    container_display_label, infer_provider_hint, is_apple_icloud_container,
-    select_primary_write_container, should_skip_mirrored_container, skip_reason_label,
+    classify_macos_save_error_with_text, container_display_label, infer_provider_hint,
+    is_apple_icloud_container, is_read_only_container, select_primary_write_container,
+    should_skip_mirrored_container, skip_reason_label,
 };
 use contactscraft_sync::{
     BoxFuture, HubState, HubSyncEngine, ProviderClient, ProviderCredentials, PullResult,
@@ -215,6 +216,7 @@ async fn read_only_skip_marks_link_and_does_not_requeue() -> Result<(), Box<dyn 
             auto_sync_minutes: 15,
             account_profile: AccountProfile::All,
             scoped_groups: Vec::new(),
+            account_email: None,
             last_error: None,
         }],
         contacts: vec![CanonicalContact {
@@ -273,4 +275,73 @@ async fn read_only_skip_marks_link_and_does_not_requeue() -> Result<(), Box<dyn 
     assert_eq!(second.accounts["macos-local"].skipped, 0);
     assert_eq!(mock.push_calls.load(Ordering::SeqCst), 1);
     Ok(())
+}
+
+#[test]
+fn policy_excludes_read_only_and_non_default_card_containers() {
+    let non_default_card = BridgedContainer {
+        id: "c-other-card".to_owned(),
+        name: "Card".to_owned(),
+        kind: ContainerKind::CardDav,
+        is_default: false,
+    };
+    let mobileme = BridgedContainer {
+        id: "c-mobileme".to_owned(),
+        name: "MobileMe".to_owned(),
+        kind: ContainerKind::CardDav,
+        is_default: false,
+    };
+    let siri = BridgedContainer {
+        id: "c-siri".to_owned(),
+        name: "Found in Apps (Siri Suggestions)".to_owned(),
+        kind: ContainerKind::Local,
+        is_default: false,
+    };
+    let birthdays = BridgedContainer {
+        id: "c-bday".to_owned(),
+        name: "Birthdays".to_owned(),
+        kind: ContainerKind::Local,
+        is_default: false,
+    };
+
+    assert!(!is_apple_icloud_container(&non_default_card));
+    assert!(is_apple_icloud_container(&mobileme));
+    assert!(is_read_only_container(&siri));
+    assert!(is_read_only_container(&birthdays));
+
+    let empty = HashSet::new();
+    let only_ro = vec![non_default_card, siri, birthdays];
+    assert!(select_primary_write_container(&only_ro, &empty).is_none());
+}
+
+#[test]
+fn error_classification_unwraps_wrapped_underlying_text() {
+    assert_eq!(
+        classify_macos_save_error_with_text(
+            "CNErrorDomain",
+            1,
+            "Save failed: Error Domain=NSCocoaErrorDomain Code=134092 UserInfo={reason=fault}"
+        ),
+        MacOsSaveErrorKind::MirroredOrFaultingContainer
+    );
+    assert_eq!(
+        classify_macos_save_error_with_text(
+            "WrapperDomain",
+            0,
+            "NSUnderlyingError=Error Domain=CNErrorDomain Code=205"
+        ),
+        MacOsSaveErrorKind::ReadOnlyContainer
+    );
+    assert_eq!(
+        classify_macos_save_error_with_text(
+            "WrapperDomain",
+            0,
+            "NSUnderlyingError=Error Domain=CNErrorDomain Code=206"
+        ),
+        MacOsSaveErrorKind::SkippedReadOnly
+    );
+    assert_eq!(
+        classify_macos_save_error_with_text("OtherDomain", 42, "unrelated failure for id 205123"),
+        MacOsSaveErrorKind::Other
+    );
 }

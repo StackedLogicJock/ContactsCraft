@@ -160,6 +160,17 @@ impl ContactsCraftApp {
     /// Mark whether background sync is currently executing.
     pub fn set_sync_running(&mut self, running: bool) {
         self.state.sync_running = running;
+        if !running {
+            self.state.syncing_target = None;
+        } else if self.state.syncing_target.is_none() {
+            self.state.syncing_target = Some("all".to_owned());
+        }
+    }
+
+    /// Track the specific sync target (`Some("all")`, `Some(account_id)`, or `None` when idle).
+    pub fn set_syncing_target(&mut self, target: Option<String>) {
+        self.state.sync_running = target.is_some();
+        self.state.syncing_target = target;
     }
 
     /// Track the account ID currently awaiting browser OAuth2 sign-in.
@@ -470,13 +481,22 @@ impl ContactsCraftApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if self.state.sync_running {
-                        pill_badge(
-                            ui,
-                            "Syncing...",
-                            palette.warn,
-                            palette.warn_soft,
-                            palette.border,
-                        );
+                        egui::Frame::NONE
+                            .fill(palette.warn_soft)
+                            .stroke(Stroke::new(1.0, palette.warn))
+                            .corner_radius(egui::CornerRadius::same(5))
+                            .inner_margin(Margin::symmetric(7, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    crate::icons::paint_spinner(ui, 11.0, palette.warn);
+                                    ui.label(
+                                        RichText::new("Syncing...")
+                                            .font(crate::theme::semibold_font(10.5))
+                                            .color(palette.warn),
+                                    );
+                                });
+                            });
                     } else {
                         pill_badge(
                             ui,
@@ -513,7 +533,7 @@ impl ContactsCraftApp {
             });
 
         // Left navigation sidebar.
-        if let Some(sidebar_action) = render_sidebar(ui, &self.state, &self.catalog, &palette) {
+        if let Some(sidebar_action) = render_sidebar(ui, &mut self.state, &self.catalog, &palette) {
             match sidebar_action {
                 SidebarAction::Navigate(nav) => self.set_nav(nav),
                 SidebarAction::OpenModal(modal) => self.open_modal(modal),
@@ -613,9 +633,13 @@ impl ContactsCraftApp {
                     self.run_command_list(out.commands);
                 }
                 NavSection::SyncSources => {
-                    let out = render_sync_sources(ui, &self.state, &self.catalog, &palette);
+                    let out = render_sync_sources(ui, &mut self.state, &self.catalog, &palette);
                     if let Some(m) = out.open_modal {
                         self.open_modal(m);
+                    }
+                    if let Some(provider) = out.open_add_account {
+                        self.open_modal(ActiveModal::AddAccount);
+                        self.state.account_draft.set_provider(provider);
                     }
                     self.pending_host_actions.extend(out.host_actions);
                     self.run_command_list(out.commands);

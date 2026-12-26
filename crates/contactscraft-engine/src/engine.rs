@@ -403,9 +403,21 @@ impl Engine {
                 contact_id,
                 issue_type,
             } => self.apply_hygiene(contact_id, issue_type),
-            Command::ListAccounts => Ok(CommandOutput::Accounts {
-                accounts: self.workspace.hub.accounts.clone(),
-            }),
+            Command::ListAccounts => {
+                let mut accounts = self.workspace.hub.accounts.clone();
+                let creds = self.credentials.load_all().unwrap_or_default();
+                for acc in &mut accounts {
+                    if acc
+                        .account_email
+                        .as_deref()
+                        .is_none_or(|s| s.trim().is_empty())
+                        && let Some(c) = creds.get(&acc.id)
+                    {
+                        acc.account_email = credential_display_email(c);
+                    }
+                }
+                Ok(CommandOutput::Accounts { accounts })
+            }
             Command::AddAccount { account } => self.add_account(account),
             Command::UpdateAccount { account } => self.update_account(account),
             Command::RemoveAccount { id } => self.remove_account(&id),
@@ -610,7 +622,12 @@ impl Engine {
             };
             match refresh_oauth_token(&http, &token_url, &current, now).await {
                 Ok(refreshed) => {
-                    if self.credentials.set(&acc.id, refreshed.clone()).is_ok() {
+                    if let Err(err) = self.credentials.set(&acc.id, refreshed.clone()) {
+                        refresh_errors.insert(
+                            acc.id.clone(),
+                            format!("failed saving refreshed token: {err}"),
+                        );
+                    } else {
                         creds.insert(acc.id.clone(), refreshed);
                     }
                 }
@@ -638,13 +655,10 @@ impl Engine {
             {
                 let mut merged = latest_contact;
                 for (k, v) in &slot.links {
-                    merged.links.entry(k.clone()).or_insert_with(|| v.clone());
+                    merged.links.insert(k.clone(), v.clone());
                 }
                 for (k, v) in &slot.source_accounts {
-                    merged
-                        .source_accounts
-                        .entry(k.clone())
-                        .or_insert_with(|| v.clone());
+                    merged.source_accounts.insert(k.clone(), v.clone());
                 }
                 *slot = merged;
             }
@@ -691,7 +705,13 @@ impl Engine {
         let refresh_errors = self
             .refresh_expired_oauth_creds(provider_filter, &mut creds)
             .await;
-        let effective_connectors = self.build_sync_connectors_and_creds(&mut creds);
+        for failed_id in refresh_errors.keys() {
+            creds.remove(failed_id);
+        }
+        let mut effective_connectors = self.build_sync_connectors_and_creds(&mut creds);
+        for failed_id in refresh_errors.keys() {
+            effective_connectors.remove(failed_id);
+        }
 
         let report = self
             .sync_engine
@@ -720,7 +740,31 @@ impl Engine {
                 acc.last_error = acc_report.error.clone();
             }
         }
+        let per_account_logs: Vec<(String, &'static str, String)> = self
+            .workspace
+            .hub
+            .accounts
+            .iter()
+            .filter_map(|acc| {
+                let acc_report = report.accounts.get(&acc.id)?;
+                let (action, detail) = if let Some(err) = &acc_report.error {
+                    ("sync_error", format!("{}: sync failed — {err}", acc.name))
+                } else {
+                    (
+                        "account_synced",
+                        format!(
+                            "{}: {} pulled, {} pushed, {} conflicts",
+                            acc.name, acc_report.pulled, acc_report.pushed, acc_report.conflicts
+                        ),
+                    )
+                };
+                Some((acc.provider.as_key().to_owned(), action, detail))
+            })
+            .collect();
         self.persist()?;
+        for (provider_key, action, detail) in per_account_logs {
+            self.record_activity("sync", action, &detail, &provider_key, Vec::new());
+        }
         self.record_activity(
             "sync",
             "sync_completed",
@@ -1485,7 +1529,20 @@ impl Engine {
             }
         }
         let provider = provider_kind.as_key().to_owned();
+        let display_email = credential_display_email(&credentials);
         self.credentials.set(&account_id, credentials)?;
+        if let Some(email) = display_email
+            && let Some(acc) = self
+                .workspace
+                .hub
+                .accounts
+                .iter_mut()
+                .find(|a| a.id == account_id)
+            && acc.account_email.as_deref() != Some(email.as_str())
+        {
+            acc.account_email = Some(email);
+            let _ = self.persist();
+        }
         self.record_activity(
             "auth",
             "credentials_saved",
@@ -1738,6 +1795,22 @@ fn provider_display_label(provider: ProviderKind) -> &'static str {
         ProviderKind::M365 => "Microsoft 365",
         ProviderKind::MacOs => "Local macOS Contacts",
         ProviderKind::Local => "Local",
+    }
+}
+
+fn credential_display_email(creds: &ProviderCredentials) -> Option<String> {
+    match creds {
+        ProviderCredentials::AppPassword { apple_id, .. } => {
+            let trimmed = apple_id.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        ProviderCredentials::OAuth2 {
+            email: Some(email), ..
+        } => {
+            let trimmed = email.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        ProviderCredentials::OAuth2 { email: None, .. } | ProviderCredentials::LocalOs => None,
     }
 }
 

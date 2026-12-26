@@ -278,7 +278,7 @@ pub fn compute_dry_run_plan(
         let mut any = false;
         for prov in dg.remote_ids.keys() {
             let pk = prov.trim().to_ascii_lowercase();
-            if push_providers.contains(&pk) {
+            if push_account_keys.contains(&pk) || push_providers.contains(&pk) {
                 any = true;
                 items.push(PendingChangeItem {
                     contact_id: dg.group_id.clone(),

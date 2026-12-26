@@ -1,6 +1,6 @@
 //! vCard 3.0 / 4.0 and Apple CardDAV `KIND:group` parser and serializer.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -13,6 +13,7 @@ use crate::types::{
 };
 
 struct VcardLine {
+    group: Option<String>,
     name: String,
     params: Vec<(String, String)>,
     value: String,
@@ -56,7 +57,43 @@ pub fn stable_group_uuid(raw_uid: Option<&str>, fallback_name: &str) -> Uuid {
     Uuid::new_v5(&Uuid::NAMESPACE_DNS, key.as_bytes())
 }
 
-/// Unfold RFC 2426 / 6350 folded content lines (CRLF/LF followed by a single space or tab).
+fn is_qp_header(line: &str) -> bool {
+    split_outside_quotes(line, ':')
+        .is_some_and(|(lhs, _)| lhs.to_ascii_uppercase().contains("QUOTED-PRINTABLE"))
+}
+
+/// Fold a single RFC 2426 / 6350 content line to at most 75 UTF-8 bytes per physical line,
+/// breaking strictly on character boundaries and indenting continuations with a single space.
+fn fold_vcard_line(line: &str) -> String {
+    const MAX_LINE_BYTES: usize = 75;
+    if line.len() <= MAX_LINE_BYTES {
+        return line.to_owned();
+    }
+    let mut out = String::with_capacity(line.len() + (line.len() / 70) * 3);
+    let mut cur_bytes = 0usize;
+    for ch in line.chars() {
+        let len = ch.len_utf8();
+        if cur_bytes > 0 && cur_bytes + len > MAX_LINE_BYTES {
+            out.push_str("\r\n ");
+            cur_bytes = 1;
+        }
+        out.push(ch);
+        cur_bytes += len;
+    }
+    out
+}
+
+fn join_folded_vcard(lines: &[String]) -> String {
+    let mut out = String::new();
+    for line in lines {
+        out.push_str(&fold_vcard_line(line));
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// Unfold RFC 2426 / 6350 folded content lines (CRLF/LF followed by a single space or tab),
+/// plus `QUOTED-PRINTABLE` soft line breaks (`=` at end of line).
 #[must_use]
 pub fn unfold_lines(block: &str) -> Vec<String> {
     let normalized = block.replace("\r\n", "\n").replace('\r', "\n");
@@ -66,6 +103,14 @@ pub fn unfold_lines(block: &str) -> Vec<String> {
             && let Some(prev) = unfolded.last_mut()
         {
             prev.push_str(rest);
+            continue;
+        }
+        if let Some(prev) = unfolded.last_mut()
+            && prev.ends_with('=')
+            && is_qp_header(prev)
+        {
+            prev.pop();
+            prev.push_str(line);
             continue;
         }
         if !line.is_empty() {
@@ -190,13 +235,83 @@ fn sanitize_param_token(raw: &str) -> String {
         .to_ascii_uppercase()
 }
 
+fn decode_quoted_printable(raw: &str, charset: Option<&str>) -> String {
+    let raw_bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(raw_bytes.len());
+    let mut i = 0;
+    while i < raw_bytes.len() {
+        if raw_bytes[i] == b'='
+            && i + 2 < raw_bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&raw_bytes[i + 1..i + 3])
+            && let Ok(byte) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(raw_bytes[i]);
+        i += 1;
+    }
+    let force_latin1 = charset.is_some_and(|cs| {
+        let up = cs.trim().to_ascii_uppercase();
+        matches!(
+            up.as_str(),
+            "ISO-8859-1" | "LATIN1" | "LATIN-1" | "WINDOWS-1252" | "CP1252"
+        )
+    });
+    if force_latin1 {
+        return out.into_iter().map(char::from).collect();
+    }
+    String::from_utf8(out)
+        .unwrap_or_else(|err| err.into_bytes().into_iter().map(char::from).collect())
+}
+
+fn clean_ab_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let unwrapped = trimmed
+        .strip_prefix("_$!<")
+        .and_then(|s| s.strip_suffix(">!$_"))
+        .unwrap_or(trimmed);
+    unwrapped.trim().to_owned()
+}
+
+fn normalize_vcard_bday(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("--") {
+        if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(format!("--{}-{}", &rest[..2], &rest[2..4]));
+        }
+        return Some(trimmed.to_owned());
+    }
+    let date_part = trimmed
+        .split_once('T')
+        .or_else(|| trimmed.split_once('t'))
+        .map_or(trimmed, |(d, _)| d)
+        .trim();
+    if date_part.len() == 8 && date_part.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(format!(
+            "{}-{}-{}",
+            &date_part[..4],
+            &date_part[4..6],
+            &date_part[6..8]
+        ));
+    }
+    (!date_part.is_empty()).then(|| date_part.to_owned())
+}
+
 fn parse_content_line(raw: &str) -> Option<VcardLine> {
-    let (lhs, value) = split_outside_quotes(raw, ':')?;
+    let (lhs, raw_value) = split_outside_quotes(raw, ':')?;
     let mut segments = lhs.split(';');
     let raw_name = segments.next()?.trim();
-    let stripped_name = raw_name
-        .rsplit_once('.')
-        .map_or(raw_name, |(_group, prop)| prop);
+    let (group, stripped_name) = match raw_name.rsplit_once('.') {
+        Some((grp, prop)) if !grp.trim().is_empty() => {
+            (Some(grp.trim().to_ascii_lowercase()), prop)
+        }
+        _ => (None, raw_name),
+    };
     let name = stripped_name.trim().to_ascii_uppercase();
     if name.is_empty() {
         return None;
@@ -215,10 +330,19 @@ fn parse_content_line(raw: &str) -> Option<VcardLine> {
         }
     }
 
+    let value = if param_value(&params, "ENCODING")
+        .is_some_and(|e| e.eq_ignore_ascii_case("QUOTED-PRINTABLE"))
+    {
+        decode_quoted_printable(raw_value, param_value(&params, "CHARSET"))
+    } else {
+        raw_value.to_owned()
+    };
+
     Some(VcardLine {
+        group,
         name,
         params,
-        value: value.to_owned(),
+        value,
     })
 }
 
@@ -356,9 +480,7 @@ pub fn embed_vcard_photo(vcard: &str, jpeg_bytes: &[u8]) -> String {
         kept.push(format!("PHOTO;ENCODING=b;TYPE=JPEG:{encoded}"));
     }
     kept.push(end_line.unwrap_or_else(|| "END:VCARD".to_owned()));
-    let mut out = kept.join("\n");
-    out.push('\n');
-    out
+    join_folded_vcard(&kept)
 }
 
 fn parse_group_block(lines: &[VcardLine], raw_block: &str) -> ParsedGroupVcard {
@@ -424,7 +546,22 @@ fn non_empty_unescaped(raw: Option<&String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn apply_address_line(line: &VcardLine, out: &mut Vec<ParsedAddress>) {
+fn resolve_group_label(
+    line: &VcardLine,
+    group_labels: &BTreeMap<String, String>,
+) -> Option<String> {
+    line.group
+        .as_deref()
+        .and_then(|g| group_labels.get(g))
+        .filter(|s| !s.is_empty())
+        .cloned()
+}
+
+fn apply_address_line(
+    line: &VcardLine,
+    group_labels: &BTreeMap<String, String>,
+    out: &mut Vec<ParsedAddress>,
+) {
     let parts = split_unescaped_semicolons(&line.value);
     let street = non_empty_unescaped(parts.get(2));
     let city = non_empty_unescaped(parts.get(3));
@@ -445,8 +582,10 @@ fn apply_address_line(line: &VcardLine, out: &mut Vec<ParsedAddress>) {
     .flatten()
     .collect();
     let formatted = formatted_parts.join(", ");
+    let label = resolve_group_label(line, group_labels)
+        .unwrap_or_else(|| infer_address_label(&line.params));
     out.push(ParsedAddress {
-        label: infer_address_label(&line.params),
+        label,
         street,
         city,
         state,
@@ -458,6 +597,7 @@ fn apply_address_line(line: &VcardLine, out: &mut Vec<ParsedAddress>) {
 
 fn apply_contact_line(
     line: &VcardLine,
+    group_labels: &BTreeMap<String, String>,
     contact: &mut ParsedContact,
     fn_value: &mut Option<String>,
 ) {
@@ -504,8 +644,10 @@ fn apply_contact_line(
         "EMAIL" => {
             let v = line.value.trim();
             if !v.is_empty() {
+                let label = resolve_group_label(line, group_labels)
+                    .unwrap_or_else(|| infer_email_label(&line.params));
                 contact.emails.push(ParsedEmail {
-                    label: infer_email_label(&line.params),
+                    label,
                     email: v.to_owned(),
                 });
             }
@@ -513,18 +655,19 @@ fn apply_contact_line(
         "TEL" => {
             let v = line.value.trim();
             if !v.is_empty() {
+                let label = resolve_group_label(line, group_labels)
+                    .unwrap_or_else(|| infer_phone_label(&line.params));
                 contact.phones.push(ParsedPhone {
-                    label: infer_phone_label(&line.params),
+                    label,
                     number: v.to_owned(),
                     country_code: None,
                 });
             }
         }
-        "ADR" => apply_address_line(line, &mut contact.addresses),
+        "ADR" => apply_address_line(line, group_labels, &mut contact.addresses),
         "BDAY" => {
-            let v = line.value.trim();
-            if !v.is_empty() {
-                contact.birthday = Some(v.to_owned());
+            if let Some(bday) = normalize_vcard_bday(&line.value) {
+                contact.birthday = Some(bday);
             }
         }
         "NOTE" => {
@@ -561,8 +704,20 @@ fn parse_contact_block(lines: &[VcardLine], raw_block: &str) -> Option<ParsedCon
     };
     let mut fn_value: Option<String> = None;
 
+    let mut group_labels: BTreeMap<String, String> = BTreeMap::new();
     for line in lines {
-        apply_contact_line(line, &mut contact, &mut fn_value);
+        if line.name == "X-ABLABEL"
+            && let Some(grp) = line.group.as_deref()
+        {
+            let cleaned = clean_ab_label(&unescape_vcard_text(&line.value));
+            if !cleaned.is_empty() {
+                group_labels.insert(grp.to_owned(), cleaned);
+            }
+        }
+    }
+
+    for line in lines {
+        apply_contact_line(line, &group_labels, &mut contact, &mut fn_value);
     }
 
     if contact.first_name.is_empty()
@@ -787,15 +942,28 @@ pub fn serialize_contact_vcard(contact: &ParsedContact, version: VcardVersion) -
         }
     }
     lines.push("END:VCARD".to_owned());
-    let mut out = lines.join("\n");
-    out.push('\n');
-    out
+    join_folded_vcard(&lines)
+}
+
+fn extract_bare_member_uid(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let no_urn = trimmed
+        .strip_prefix("urn:uuid:")
+        .or_else(|| trimmed.strip_prefix("URN:UUID:"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    let last = no_urn.rsplit('/').next().unwrap_or(no_urn);
+    last.strip_suffix(".vcf")
+        .or_else(|| last.strip_suffix(".VCF"))
+        .unwrap_or(last)
+        .trim()
+        .to_owned()
 }
 
 /// Serialize a contact group into an Apple CardDAV `KIND:group` vCard 3.0 block.
 #[must_use]
 pub fn serialize_group_vcard(uid: &str, name: &str, member_uids: &[String]) -> String {
-    let clean_uid = uid.trim();
+    let clean_uid = extract_bare_member_uid(uid);
     let safe_name = if name.trim().is_empty() {
         "Untitled Group"
     } else {
@@ -811,13 +979,11 @@ pub fn serialize_group_vcard(uid: &str, name: &str, member_uids: &[String]) -> S
         "X-ADDRESSBOOKSERVER-KIND:group".to_owned(),
     ];
     for member_uid in member_uids {
-        let trimmed = member_uid.trim();
-        if !trimmed.is_empty() {
-            lines.push(format!("X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:{trimmed}"));
+        let bare = extract_bare_member_uid(member_uid);
+        if !bare.is_empty() {
+            lines.push(format!("X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:{bare}"));
         }
     }
     lines.push("END:VCARD".to_owned());
-    let mut out = lines.join("\n");
-    out.push('\n');
-    out
+    join_folded_vcard(&lines)
 }

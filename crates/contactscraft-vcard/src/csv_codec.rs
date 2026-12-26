@@ -61,6 +61,25 @@ fn split_multi_values(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn build_csv_notes(map: &BTreeMap<String, String>) -> (Option<String>, bool) {
+    let connected_on = first_of(map, &["connected on"]);
+    let linkedin_url = first_of(map, &["url", "profile url", "linkedin url"]);
+    let mut note_segments = Vec::new();
+    if let Some(base) = first_of(map, &["notes", "note"]) {
+        note_segments.push(base.to_owned());
+    }
+    if let Some(conn) = connected_on {
+        note_segments.push(format!("Connected on LinkedIn: {conn}"));
+    }
+    if let Some(url) = linkedin_url
+        && !note_segments.iter().any(|seg| seg.contains(url))
+    {
+        note_segments.push(format!("LinkedIn: {url}"));
+    }
+    let notes = (!note_segments.is_empty()).then(|| note_segments.join("\n"));
+    (notes, connected_on.is_some())
+}
+
 fn parse_row_to_contact(headers: &[String], cells: &[String]) -> Option<ParsedContact> {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     let mut email_cols: Vec<(String, String)> = Vec::new();
@@ -139,18 +158,10 @@ fn parse_row_to_contact(headers: &[String], cells: &[String]) -> Option<ParsedCo
     )
     .map(str::to_owned);
 
-    let connected_on = first_of(&map, &["connected on"]);
-    let mut note_segments = Vec::new();
-    if let Some(base) = first_of(&map, &["notes", "note"]) {
-        note_segments.push(base.to_owned());
-    }
-    if let Some(conn) = connected_on {
-        note_segments.push(format!("Connected on LinkedIn: {conn}"));
-    }
-    let notes = (!note_segments.is_empty()).then(|| note_segments.join("\n"));
+    let (notes, is_linkedin) = build_csv_notes(&map);
 
     let mut groups = Vec::new();
-    if connected_on.is_some() {
+    if is_linkedin {
         groups.push("LinkedIn".to_owned());
     }
     if let Some(raw_groups) = first_of(&map, &["groups", "group", "tags", "tag"]) {
@@ -239,13 +250,14 @@ fn parse_row_to_contact(headers: &[String], cells: &[String]) -> Option<ParsedCo
 
 /// Parse UTF-8 CSV or LinkedIn `Connections.csv` text into `ParsedContact` records.
 pub fn parse_csv(content: &str) -> Result<Vec<ParsedContact>, VcardError> {
-    let text = craft_csv::decode_utf8(content.as_bytes())
+    let decoded = craft_csv::decode_utf8(content.as_bytes())
         .map_err(|e| VcardError::InvalidFormat(e.to_string()))?;
+    let text = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
     if text.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let delimiter = char::from(craft_csv::sniff_csv_delimiter(&text, '"'));
-    let rows = craft_csv::records(&text, delimiter, '"', MAX_CSV_ROWS, MAX_CSV_FIELDS);
+    let delimiter = char::from(craft_csv::sniff_csv_delimiter(text, '"'));
+    let rows = craft_csv::records(text, delimiter, '"', MAX_CSV_ROWS, MAX_CSV_FIELDS);
     if rows.is_empty() {
         return Ok(Vec::new());
     }

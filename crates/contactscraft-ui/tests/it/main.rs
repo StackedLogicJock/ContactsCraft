@@ -80,6 +80,7 @@ fn seeded_app() -> Result<ContactsCraftApp, Box<dyn std::error::Error>> {
             auto_sync_minutes: 15,
             account_profile: AccountProfile::All,
             scoped_groups: Vec::new(),
+            account_email: None,
             last_error: None,
         },
     })?;
@@ -610,5 +611,54 @@ fn end_to_end_workflows_and_all_screens_at_standard_and_narrow_sizes()
     })?;
     assert!(app.ui_state().trash.is_empty());
     assert!(app.ui_state().contacts.iter().any(|c| c.id == trashed_id));
+    Ok(())
+}
+
+#[test]
+fn inspector_width_remains_fixed_across_pointer_moves() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = seeded_app()?;
+    let target = app.ui_state().contacts[0].clone();
+    let catalog = contactscraft_ui::Catalog::english();
+    let palette = contactscraft_ui::resolve_palette(Mode::Dark, RowDensity::Comfy);
+    let mut avatars = contactscraft_ui::AvatarCache::default();
+    app.ui_state_mut().nav = NavSection::AllContacts;
+    app.ui_state_mut().inspector = Some(contactscraft_ui::ContactDraft::from_contact(&target));
+
+    let ctx = Context::default();
+    let mut widths = Vec::new();
+    for frame in 0..10 {
+        let pointer = pos2(900.0 + (frame as f32) * 15.0, 220.0 + (frame as f32) * 10.0);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1240.0, 780.0))),
+            events: vec![egui::Event::PointerMoved(pointer)],
+            ..RawInput::default()
+        };
+        let mut reserved = 0.0;
+        let mut out = ctx.run_ui(input, |ui| {
+            let before = ui.available_width();
+            contactscraft_ui::inspector::render_inspector(
+                ui,
+                app.ui_state_mut(),
+                &mut avatars,
+                &catalog,
+                &palette,
+            );
+            let after = ui.available_width();
+            reserved = before - after;
+        });
+        out.textures_delta.clear();
+        widths.push(reserved);
+    }
+    let first = widths[0];
+    assert!(
+        first > 300.0 && first < 400.0,
+        "unexpected inspector width {first}: {widths:?}"
+    );
+    for w in &widths[1..] {
+        assert!(
+            (*w - first).abs() < 1.0,
+            "inspector width drifted from {first} to {w}: {widths:?}"
+        );
+    }
     Ok(())
 }

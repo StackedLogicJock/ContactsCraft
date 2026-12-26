@@ -48,6 +48,9 @@ impl DesktopShell {
         for action in self.app.take_host_actions() {
             match action {
                 HostAction::TriggerSync { provider, force } => {
+                    let target = provider.clone().unwrap_or_else(|| "all".to_owned());
+                    self.app.set_syncing_target(Some(target));
+                    self.app.notify("Syncing accounts...");
                     self.bg_sync.trigger_sync(provider, force);
                 }
                 HostAction::StartBrowserOAuth {
@@ -177,17 +180,18 @@ impl DesktopShell {
     fn poll_background_events(&mut self, ctx: &eframe::egui::Context) {
         for evt in self.bg_sync.poll_events() {
             match evt {
-                BackgroundSyncEvent::Started => {
-                    self.app.set_sync_running(true);
+                BackgroundSyncEvent::Started(provider) => {
+                    let target = provider.unwrap_or_else(|| "all".to_owned());
+                    self.app.set_syncing_target(Some(target));
                     self.app.notify("Syncing accounts...");
                 }
                 BackgroundSyncEvent::Completed(msg) => {
-                    self.app.set_sync_running(false);
+                    self.app.set_syncing_target(None);
                     self.app.reload();
                     self.app.notify(msg);
                 }
                 BackgroundSyncEvent::Error(err) => {
-                    self.app.set_sync_running(false);
+                    self.app.set_syncing_target(None);
                     self.app.reload();
                     self.app.notify(err);
                 }
@@ -252,6 +256,18 @@ fn default_data_dir() -> PathBuf {
         .join("ContactsCraft")
 }
 
+fn load_app_icon() -> Option<std::sync::Arc<eframe::egui::IconData>> {
+    const ICON_PNG: &[u8] =
+        include_bytes!("../../../assets/app-icon/hicolor/256x256/apps/contactscraft.png");
+    let img = image::load_from_memory(ICON_PNG).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(std::sync::Arc::new(eframe::egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    }))
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let base = default_data_dir();
@@ -275,11 +291,15 @@ fn main() -> ExitCode {
         }
     };
 
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("ContactsCraft")
+        .with_min_inner_size([960.0, 620.0])
+        .with_inner_size([1240.0, 780.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("ContactsCraft")
-            .with_min_inner_size([960.0, 620.0])
-            .with_inner_size([1240.0, 780.0]),
+        viewport,
         ..eframe::NativeOptions::default()
     };
 

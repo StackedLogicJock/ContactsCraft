@@ -9,9 +9,7 @@ use egui::{
 };
 
 use crate::i18n::Catalog;
-use crate::icons::{
-    UiIcon, paint_provider_icon_in_rect, paint_ui_icon_in_rect, provider_kind_from_key,
-};
+use crate::icons::{UiIcon, paint_app_logo, paint_provider_icon_in_rect, paint_ui_icon_in_rect};
 use crate::state::{ActiveModal, ConfirmAction, NavSection, UiState};
 use crate::theme::{ThemePalette, semibold_font};
 
@@ -31,11 +29,11 @@ pub fn contact_source_keys(contact: &CanonicalContact) -> BTreeSet<String> {
     keys
 }
 
-/// Compute per-source contact counts and single-source count across all contacts.
+/// Compute per-account contact counts (configured accounts only) and single-source count across all contacts.
 fn source_counts(state: &UiState) -> (BTreeMap<String, usize>, usize) {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for acc in &state.accounts {
-        counts.entry(acc.id.clone()).or_insert(0);
+        counts.insert(acc.id.clone(), 0);
     }
     let mut single_source = 0usize;
     for c in &state.contacts {
@@ -43,8 +41,18 @@ fn source_counts(state: &UiState) -> (BTreeMap<String, usize>, usize) {
         if keys.len() <= 1 {
             single_source += 1;
         }
-        for key in keys {
-            *counts.entry(key).or_insert(0) += 1;
+        for acc in &state.accounts {
+            let provider_key = acc.provider.as_key();
+            let matches_provider_key = state
+                .accounts
+                .iter()
+                .filter(|other| other.provider == acc.provider)
+                .count()
+                == 1
+                && keys.contains(provider_key);
+            if keys.contains(&acc.id) || matches_provider_key {
+                *counts.entry(acc.id.clone()).or_insert(0) += 1;
+            }
         }
     }
     (counts, single_source)
@@ -52,16 +60,7 @@ fn source_counts(state: &UiState) -> (BTreeMap<String, usize>, usize) {
 
 fn render_brand_header(ui: &mut Ui, catalog: &Catalog, palette: &ThemePalette) {
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(7), palette.accent);
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "CC",
-            semibold_font(11.0),
-            palette.on_accent,
-        );
+        paint_app_logo(ui, 26.0);
         ui.vertical(|ui| {
             ui.label(
                 RichText::new(catalog.tr("ContactsCraft"))
@@ -232,7 +231,7 @@ fn nav_row(
 /// Render the left sidebar and return any requested navigation/modal action.
 pub fn render_sidebar(
     ui: &mut Ui,
-    state: &UiState,
+    state: &mut UiState,
     catalog: &Catalog,
     palette: &ThemePalette,
 ) -> Option<SidebarAction> {
@@ -430,17 +429,6 @@ pub fn render_sidebar(
                     palette,
                     &mut action,
                 );
-                ui.add_space(8.0);
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 28.0],
-                        egui::Button::new(catalog.tr("Shortcuts (?)")),
-                    )
-                    .on_hover_text("Open keyboard shortcuts and safety guide")
-                    .clicked()
-                {
-                    action = Some(SidebarAction::OpenModal(ActiveModal::Help));
-                }
             });
         });
 
@@ -449,7 +437,7 @@ pub fn render_sidebar(
 
 fn render_sources_section(
     ui: &mut Ui,
-    state: &UiState,
+    state: &mut UiState,
     sources: &BTreeMap<String, usize>,
     single_source_count: usize,
     catalog: &Catalog,
@@ -457,16 +445,87 @@ fn render_sources_section(
     action: &mut Option<SidebarAction>,
 ) {
     ui.add_space(10.0);
-    if section_header_with_add(ui, catalog.tr("Sources"), "Add Sync Source", palette) {
+    let mut add_clicked = false;
+    let mut toggle_clicked = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let chevron = if state.sources_collapsed {
+            UiIcon::ChevronRight
+        } else {
+            UiIcon::ChevronDown
+        };
+        let (hdr_rect, hdr_resp) = ui.allocate_exact_size(
+            Vec2::new((ui.available_width() - 24.0).max(60.0), 18.0),
+            Sense::click(),
+        );
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(hdr_rect.left() + 6.0, hdr_rect.center().y),
+            Vec2::splat(11.0),
+        );
+        paint_ui_icon_in_rect(ui, icon_rect, chevron, palette.text_muted);
+        ui.painter().text(
+            egui::pos2(icon_rect.right() + 4.0, hdr_rect.center().y),
+            Align2::LEFT_CENTER,
+            catalog.tr("Sources").to_ascii_uppercase(),
+            semibold_font(10.0),
+            if hdr_resp.hovered() {
+                palette.text
+            } else {
+                palette.text_muted
+            },
+        );
+        if hdr_resp
+            .on_hover_text(if state.sources_collapsed {
+                "Expand sources"
+            } else {
+                "Collapse sources"
+            })
+            .clicked()
+        {
+            toggle_clicked = true;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("+").color(palette.text_muted))
+                        .frame(false)
+                        .min_size(Vec2::new(18.0, 18.0)),
+                )
+                .on_hover_text("Add Sync Source")
+                .clicked()
+            {
+                add_clicked = true;
+            }
+        });
+    });
+    ui.add_space(2.0);
+    if toggle_clicked {
+        state.sources_collapsed = !state.sources_collapsed;
+    }
+    if add_clicked {
         *action = Some(SidebarAction::OpenModal(ActiveModal::AddAccount));
     }
-    for (src, count) in sources {
-        let account = state
-            .accounts
-            .iter()
-            .find(|a| a.id.eq_ignore_ascii_case(src));
-        let display_name = account.map_or(src.as_str(), |a| a.name.as_str());
-        let kind = account.map_or_else(|| provider_kind_from_key(src), |a| a.provider);
+    if state.sources_collapsed {
+        return;
+    }
+    for acc in &state.accounts {
+        let src = &acc.id;
+        let count = sources.get(src).copied().unwrap_or(0);
+        let is_generic = matches!(
+            acc.name.trim(),
+            "Google Contacts" | "Microsoft 365" | "Apple iCloud"
+        );
+        let display_name = match acc.account_email.as_deref().map(str::trim) {
+            Some(email) if !email.is_empty() && is_generic => email,
+            _ => acc.name.as_str(),
+        };
+        let hover_text = match acc.account_email.as_deref().map(str::trim) {
+            Some(email) if !email.is_empty() && !email.eq_ignore_ascii_case(acc.name.trim()) => {
+                format!("{} ({email})", acc.name)
+            }
+            _ => acc.name.clone(),
+        };
+        let kind = acc.provider;
         let selected = state.nav == NavSection::Source(src.clone());
 
         let width = ui.available_width();
@@ -559,7 +618,7 @@ fn render_sources_section(
                 format!("{display_name} ({count})"),
             )
         });
-        if resp.clicked() {
+        if resp.on_hover_text(hover_text).clicked() {
             *action = Some(SidebarAction::Navigate(NavSection::Source(src.clone())));
         }
     }

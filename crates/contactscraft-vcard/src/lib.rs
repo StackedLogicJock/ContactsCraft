@@ -9,8 +9,8 @@ pub mod types;
 pub mod vcard;
 
 pub use carddav::{
-    CardDavResource, extract_addressbook_home_href, extract_principal_href,
-    parse_carddav_multistatus,
+    CardDavMultistatus, CardDavResource, extract_addressbook_home_href, extract_principal_href,
+    parse_carddav_multistatus, parse_carddav_multistatus_full,
 };
 pub use csv_codec::{CSV_TEMPLATE_HEADERS, parse_csv, write_contacts_csv};
 pub use signature::{ParsedSignature, parse_signature};

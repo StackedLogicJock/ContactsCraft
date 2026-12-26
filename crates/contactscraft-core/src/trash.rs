@@ -34,7 +34,12 @@ fn tombstone_age_days(deleted_at: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
 /// Create a full tombstone snapshot for a deleted contact.
 #[must_use]
 pub fn create_tombstone(contact: &CanonicalContact, now: DateTime<Utc>) -> DeletedContactTombstone {
-    let mut provider_ids: BTreeMap<String, String> = contact.source_accounts.clone();
+    let mut provider_ids: BTreeMap<String, String> = contact
+        .source_accounts
+        .iter()
+        .filter(|(key, _)| !contact.links.get(*key).is_some_and(|l| l.read_only))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     for (key, link) in &contact.links {
         if !link.read_only && !link.remote_id.trim().is_empty() {
             provider_ids

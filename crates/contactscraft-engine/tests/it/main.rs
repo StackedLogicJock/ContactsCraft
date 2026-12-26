@@ -132,6 +132,7 @@ fn sqlite_round_trip_trash_hygiene_and_account_cap() -> Result<(), Box<dyn std::
                     auto_sync_minutes: 15,
                     account_profile: contactscraft_core::AccountProfile::All,
                     scoped_groups: Vec::new(),
+                    account_email: None,
                     last_error: None,
                 },
             })?;
@@ -147,6 +148,7 @@ fn sqlite_round_trip_trash_hygiene_and_account_cap() -> Result<(), Box<dyn std::
                     auto_sync_minutes: 15,
                     account_profile: contactscraft_core::AccountProfile::All,
                     scoped_groups: Vec::new(),
+                    account_email: None,
                     last_error: None,
                 },
             }),
@@ -255,6 +257,7 @@ fn save_account_credentials_and_status_are_redacted() -> Result<(), Box<dyn std:
             auto_sync_minutes: 15,
             account_profile: contactscraft_core::AccountProfile::Personal,
             scoped_groups: Vec::new(),
+            account_email: None,
             last_error: None,
         },
     })?;
@@ -458,6 +461,7 @@ fn engine_rejects_duplicate_account_syncs_groups_and_bumps_hygiene_timestamp()
         auto_sync_minutes: 15,
         account_profile: contactscraft_core::AccountProfile::All,
         scoped_groups: Vec::new(),
+        account_email: None,
         last_error: None,
     };
     engine.dispatch(Command::AddAccount {
@@ -656,6 +660,7 @@ fn rejects_duplicate_account_connections() -> Result<(), Box<dyn std::error::Err
         auto_sync_minutes: 15,
         account_profile: contactscraft_core::AccountProfile::All,
         scoped_groups: Vec::new(),
+        account_email: None,
         last_error: None,
     };
 
@@ -715,5 +720,282 @@ fn rejects_duplicate_account_connections() -> Result<(), Box<dyn std::error::Err
     engine.dispatch(Command::AddAccount {
         account: make_acc("google-1", "Personal iCloud", ProviderKind::Google),
     })?;
+    Ok(())
+}
+
+#[test]
+fn linkedin_csv_import_preserves_fields_and_deduplicates_reimport()
+-> Result<(), Box<dyn std::error::Error>> {
+    let base = make_temp_dir("linkedin_reimport")?;
+    let read_dir = base.join("read");
+    let write_dir = base.join("write");
+    fs::create_dir_all(&read_dir)?;
+    fs::create_dir_all(&write_dir)?;
+
+    let in_csv = read_dir.join("Connections.csv");
+    fs::copy(fixture_path("sample_linkedin_connections.csv"), &in_csv)?;
+
+    let roots = AutomationRoots::new(&read_dir, &write_dir)?;
+    let mut engine = Engine::open(
+        &base.join("hub.db"),
+        base.join("backups"),
+        Some(roots),
+        Box::new(InMemoryCredentialStore::default()),
+    )?;
+
+    let CommandOutput::Imported(first) = engine.dispatch(Command::ImportFile {
+        path: in_csv.clone(),
+    })?
+    else {
+        return Err("expected first import report".into());
+    };
+    assert_eq!(first.imported, 3);
+    assert_eq!(first.skipped, 0);
+
+    let CommandOutput::Contacts { contacts } = engine.dispatch(Command::ListContacts {
+        query: None,
+        group_id: None,
+        profile: None,
+    })?
+    else {
+        return Err("expected contacts list".into());
+    };
+    assert_eq!(contacts.len(), 3);
+
+    let elena = contacts
+        .iter()
+        .find(|c| c.first_name == "Elena" && c.last_name == "Rostova")
+        .ok_or("missing Elena Rostova")?;
+    assert_eq!(elena.company.as_deref(), Some("Northstar Systems"));
+    assert_eq!(elena.title.as_deref(), Some("VP of Product"));
+    assert_eq!(elena.emails[0].email, "elena.rostova@northstar.io");
+    assert!(
+        elena
+            .notes
+            .as_deref()
+            .is_some_and(|n| n.contains("https://www.linkedin.com/in/elena-rostova-example"))
+    );
+
+    let priya = contacts
+        .iter()
+        .find(|c| c.first_name == "Priya" && c.last_name == "Nair")
+        .ok_or("missing Priya Nair")?;
+    assert_eq!(priya.company.as_deref(), Some("Kestrel AI"));
+    assert!(priya.emails.is_empty());
+
+    // Re-importing the exact same Connections.csv skips all 3 duplicates.
+    let CommandOutput::Imported(second) = engine.dispatch(Command::ImportFile { path: in_csv })?
+    else {
+        return Err("expected second import report".into());
+    };
+    assert_eq!(second.imported, 0);
+    assert_eq!(second.skipped, 3);
+
+    let CommandOutput::Contacts { contacts: after } = engine.dispatch(Command::ListContacts {
+        query: None,
+        group_id: None,
+        profile: None,
+    })?
+    else {
+        return Err("expected contacts list after reimport".into());
+    };
+    assert_eq!(after.len(), 3);
+
+    fs::remove_dir_all(&base)?;
+    Ok(())
+}
+
+#[test]
+fn merge_overrides_tombstone_bulk_update_and_empty_stub_trash()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::BTreeMap;
+
+    let base = make_temp_dir("merge_bulk_stub")?;
+    let mut engine = Engine::open(
+        &base.join("hub.db"),
+        base.join("backups"),
+        None,
+        Box::new(InMemoryCredentialStore::default()),
+    )?;
+
+    let mut links_a = BTreeMap::new();
+    links_a.insert(
+        "google-main".to_owned(),
+        contactscraft_core::ProviderLink {
+            provider: ProviderKind::Google,
+            remote_id: "people/keep-a".to_owned(),
+            etag: Some("etag-a".to_owned()),
+            last_synced_hash: None,
+            last_synced_avatar_hash: None,
+            last_pushed_photo_hash: None,
+            last_pushed_at: None,
+            raw_vcard: None,
+            read_only: false,
+            read_only_reason: None,
+            metadata: BTreeMap::new(),
+        },
+    );
+    let mut links_b = BTreeMap::new();
+    links_b.insert(
+        "google-main".to_owned(),
+        contactscraft_core::ProviderLink {
+            provider: ProviderKind::Google,
+            remote_id: "people/dup-b".to_owned(),
+            etag: Some("etag-b".to_owned()),
+            last_synced_hash: None,
+            last_synced_avatar_hash: None,
+            last_pushed_photo_hash: None,
+            last_pushed_at: None,
+            raw_vcard: None,
+            read_only: false,
+            read_only_reason: None,
+            metadata: BTreeMap::new(),
+        },
+    );
+
+    let CommandOutput::Contact(a) = engine.dispatch(Command::CreateContact {
+        contact: Box::new(CanonicalContact {
+            id: Uuid::new_v4(),
+            first_name: "Jordan".to_owned(),
+            last_name: "Lake".to_owned(),
+            company: Some("Alpha Co".to_owned()),
+            emails: vec![EmailEntry {
+                label: "Work".to_owned(),
+                email: "jordan@example.org".to_owned(),
+            }],
+            links: links_a,
+            ..CanonicalContact::default()
+        }),
+    })?
+    else {
+        return Err("expected contact a".into());
+    };
+    let CommandOutput::Contact(b) = engine.dispatch(Command::CreateContact {
+        contact: Box::new(CanonicalContact {
+            id: Uuid::new_v4(),
+            first_name: "Jordan".to_owned(),
+            last_name: "Lake".to_owned(),
+            company: Some("Beta Labs".to_owned()),
+            title: Some("Lead".to_owned()),
+            emails: vec![EmailEntry {
+                label: "Work".to_owned(),
+                email: "jordan@example.org".to_owned(),
+            }],
+            links: links_b,
+            ..CanonicalContact::default()
+        }),
+    })?
+    else {
+        return Err("expected contact b".into());
+    };
+
+    // Merge with field-picker override choosing Beta Labs as company.
+    let overrides = contactscraft_core::MergeFieldOverrides {
+        first_name: None,
+        last_name: None,
+        nick_name: None,
+        company: Some("Beta Labs".to_owned()),
+        title: None,
+        notes: None,
+        profile: None,
+        avatar_owner_id: None,
+    };
+    // Verify merge_contacts queues a remote deletion tombstone for dropped duplicate remote ID.
+    let direct_outcome = contactscraft_core::merge_contacts(
+        &[*a.clone(), *b.clone()],
+        Some(a.id),
+        Some(&overrides),
+        chrono::Utc::now(),
+    )?;
+    assert!(direct_outcome.remote_deletion_tombstones.iter().any(|t| {
+        t.provider_ids
+            .get("google-main")
+            .is_some_and(|v| v == "people/dup-b")
+    }));
+
+    let CommandOutput::Contact(merged) = engine.dispatch(Command::MergeContacts {
+        contact_ids: vec![a.id, b.id],
+        primary_id: Some(a.id),
+        overrides: Some(overrides),
+    })?
+    else {
+        return Err("expected merged contact".into());
+    };
+    assert_eq!(merged.company.as_deref(), Some("Beta Labs"));
+    assert_eq!(merged.title.as_deref(), Some("Lead"));
+
+    // Dropped remote ID is queued as a tombstone in 90-day Trash.
+    let CommandOutput::Trash { items } = engine.dispatch(Command::ListTrash)? else {
+        return Err("expected trash list".into());
+    };
+    assert!(
+        items.iter().any(|t| t.contact_id == b.id.to_string()),
+        "expected tombstone for dropped contact b in trash"
+    );
+
+    // Bulk update updates company, pinned, and group membership.
+    let CommandOutput::Group(grp) = engine.dispatch(Command::CreateGroup {
+        name: "VIPs".to_owned(),
+        provider: contactscraft_core::GroupProviderKind::All,
+        member_ids: Vec::new(),
+    })?
+    else {
+        return Err("expected created group".into());
+    };
+    let CommandOutput::BulkUpdated { updated_count } =
+        engine.dispatch(Command::BulkUpdateContacts {
+            contact_ids: vec![merged.id],
+            company: Some("Gamma Corp".to_owned()),
+            title: None,
+            profile: Some(contactscraft_core::ContactProfile::Work),
+            pinned: Some(true),
+            add_group_ids: vec![grp.id],
+            remove_group_ids: Vec::new(),
+            clear_notes: false,
+        })?
+    else {
+        return Err("expected bulk update".into());
+    };
+    assert_eq!(updated_count, 1);
+
+    let CommandOutput::Contact(reloaded) =
+        engine.dispatch(Command::GetContact { id: merged.id })?
+    else {
+        return Err("expected reloaded contact".into());
+    };
+    assert_eq!(reloaded.company.as_deref(), Some("Gamma Corp"));
+    assert_eq!(reloaded.profile, contactscraft_core::ContactProfile::Work);
+    assert!(reloaded.pinned);
+    assert!(reloaded.groups.contains(&grp.id));
+
+    // Empty stub hygiene fix sends the stub to 90-day Trash.
+    let CommandOutput::Contact(stub) = engine.dispatch(Command::CreateContact {
+        contact: Box::new(CanonicalContact {
+            id: Uuid::new_v4(),
+            ..CanonicalContact::default()
+        }),
+    })?
+    else {
+        return Err("expected stub contact".into());
+    };
+    let CommandOutput::HygieneApplied {
+        changed,
+        deleted_to_trash,
+    } = engine.dispatch(Command::ApplyHygieneFix {
+        contact_id: stub.id,
+        issue_type: HygieneIssueType::EmptyStub,
+    })?
+    else {
+        return Err("expected hygiene applied".into());
+    };
+    assert!(changed);
+    assert!(deleted_to_trash);
+    assert!(
+        engine
+            .dispatch(Command::GetContact { id: stub.id })
+            .is_err()
+    );
+
+    fs::remove_dir_all(&base)?;
     Ok(())
 }

@@ -268,3 +268,113 @@ fn quoted_colon_param_crlf_sanitization_and_csv_single_phone()
     assert_eq!(cols.get(4).copied(), Some(""));
     Ok(())
 }
+
+#[test]
+fn vcard_crlf_folding_ablabel_quoted_printable_and_compact_bday()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. CRLF + 75-octet UTF-8-safe folding with multi-byte Unicode and embedded photo.
+    let contact = ParsedContact {
+        uid: Some("44444444-4444-4444-8444-444444444444".to_owned()),
+        first_name: "Jürgen".to_owned(),
+        last_name: "Müller".to_owned(),
+        notes: Some(
+            "Café résumé — 東京 — naïve — über — "
+                .repeat(5)
+                .trim()
+                .to_owned(),
+        ),
+        photo: Some(contactscraft_vcard::ParsedPhoto {
+            bytes: vec![0xAA; 90],
+            media_type: "image/jpeg".to_owned(),
+        }),
+        ..ParsedContact::default()
+    };
+    let serialized = serialize_contact_vcard(&contact, VcardVersion::V3_0);
+    assert!(serialized.contains("\r\n"));
+    for physical in serialized.split("\r\n") {
+        assert!(
+            physical.len() <= 75,
+            "physical line exceeded 75 bytes ({}): {physical}",
+            physical.len()
+        );
+    }
+    let reparsed = parse_vcards(&serialized)?;
+    assert_eq!(reparsed.len(), 1);
+    assert_eq!(reparsed[0].first_name, "Jürgen");
+    assert_eq!(reparsed[0].notes, contact.notes);
+    assert_eq!(reparsed[0].photo.as_ref().map(|p| p.bytes.len()), Some(90));
+
+    // 2. Apple itemN.X-ABLabel binding, QUOTED-PRINTABLE (UTF-8 + soft break + Latin-1),
+    //    and compact/timestamp BDAY normalization.
+    let tricky = concat!(
+        "BEGIN:VCARD\r\n",
+        "VERSION:3.0\r\n",
+        "N;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:=4D=C3=BCller;=4A=C3=BCrgen;;;\r\n",
+        "FN;CHARSET=ISO-8859-1;ENCODING=QUOTED-PRINTABLE:Caf=E9\r\n",
+        "NOTE;ENCODING=QUOTED-PRINTABLE:Line1=\r\nContinued\r\n",
+        "item1.EMAIL:work@example.org\r\n",
+        "item1.X-ABLabel:_$!<Work>!$_\r\n",
+        "item2.TEL:+14155550101\r\n",
+        "item2.X-ABLabel:Assistant\r\n",
+        "item3.ADR:;;77 Studio Way;Berlin;;;DE\r\n",
+        "item3.X-ABLabel:Studio\r\n",
+        "BDAY:19850322\r\n",
+        "END:VCARD\r\n",
+        "BEGIN:VCARD\r\n",
+        "VERSION:4.0\r\n",
+        "FN:Month Day\r\n",
+        "BDAY:--0322\r\n",
+        "END:VCARD\r\n",
+        "BEGIN:VCARD\r\n",
+        "VERSION:4.0\r\n",
+        "FN:Timestamp Bday\r\n",
+        "BDAY:1985-03-22T00:00:00Z\r\n",
+        "END:VCARD\r\n",
+    );
+    let cards = parse_vcards(tricky)?;
+    assert_eq!(cards.len(), 3);
+    assert_eq!(cards[0].last_name, "Müller");
+    assert_eq!(cards[0].first_name, "Jürgen");
+    assert_eq!(cards[0].notes.as_deref(), Some("Line1Continued"));
+    assert_eq!(cards[0].emails[0].label, "Work");
+    assert_eq!(cards[0].phones[0].label, "Assistant");
+    assert_eq!(cards[0].addresses[0].label, "Studio");
+    assert_eq!(cards[0].birthday.as_deref(), Some("1985-03-22"));
+    assert_eq!(cards[1].birthday.as_deref(), Some("--03-22"));
+    assert_eq!(cards[2].birthday.as_deref(), Some("1985-03-22"));
+
+    let latin_only = "BEGIN:VCARD\r\nVERSION:2.1\r\nFN;CHARSET=ISO-8859-1;ENCODING=QUOTED-PRINTABLE:Caf=E9\r\nEND:VCARD\r\n";
+    let latin_cards = parse_vcards(latin_only)?;
+    assert_eq!(latin_cards[0].first_name, "Café");
+    Ok(())
+}
+
+#[test]
+fn linkedin_csv_bom_preamble_url_and_quoted_commas() -> Result<(), Box<dyn std::error::Error>> {
+    let raw = concat!(
+        "\u{feff}Notes:\n",
+        "\"When exporting your connections, some emails may be missing.\"\n",
+        "\n",
+        "First Name,Last Name,URL,Email Address,Company,Position,Connected On\n",
+        "Elena,Rostova,https://www.linkedin.com/in/elena-example,elena@example.org,\"Northstar, Inc.\",\"VP, Product\",15 Nov 2024\n",
+        "Priya,Nair,https://www.linkedin.com/in/priya-example,,Kestrel AI,Principal Architect,22 Aug 2024\n",
+    );
+    let contacts = parse_csv(raw)?;
+    assert_eq!(contacts.len(), 2);
+    assert_eq!(contacts[0].company.as_deref(), Some("Northstar, Inc."));
+    assert_eq!(contacts[0].title.as_deref(), Some("VP, Product"));
+    assert!(
+        contacts[0]
+            .notes
+            .as_deref()
+            .is_some_and(|n| n.contains("LinkedIn: https://www.linkedin.com/in/elena-example"))
+    );
+    assert!(contacts[1].emails.is_empty());
+    assert!(
+        contacts[1]
+            .notes
+            .as_deref()
+            .is_some_and(|n| n.contains("LinkedIn: https://www.linkedin.com/in/priya-example"))
+    );
+    Ok(())
+}

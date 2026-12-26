@@ -278,8 +278,130 @@ pub enum UiIcon {
     Sparkles,
     RefreshCw,
     Sliders,
+    Settings,
+    Download,
+    Upload,
     ChevronRight,
     ChevronDown,
+}
+
+/// Paint the V1 ContactsCraft app emblem (indigo rounded square, white address book with lavender tabs, and sky-blue sync badge).
+pub fn paint_app_logo(ui: &mut Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    paint_app_logo_in_rect(ui, rect);
+}
+
+/// Paint the V1 ContactsCraft app emblem inside an existing square `rect`.
+pub fn paint_app_logo_in_rect(ui: &Ui, rect: Rect) {
+    let p = ui.painter();
+    let s = rect.width().min(rect.height());
+    let pt = |x: f32, y: f32| pos2(rect.left() + s * x, rect.top() + s * y);
+
+    // Rounded indigo-blue background approximating the V1 gradient (#3B82F6 -> #4F46E5 -> #1E3A8A).
+    let bg_rect = rect.shrink(s * 0.03);
+    let bg_cr = CornerRadius::same((s * 0.22).max(4.0) as u8);
+    p.rect_filled(bg_rect, bg_cr, Color32::from_rgb(79, 70, 229));
+    // Subtle top-left blue highlight band for depth.
+    let highlight =
+        Rect::from_min_max(bg_rect.min, pos2(bg_rect.right(), bg_rect.top() + s * 0.42));
+    p.rect_filled(
+        highlight,
+        CornerRadius {
+            nw: (s * 0.22).max(4.0) as u8,
+            ne: (s * 0.22).max(4.0) as u8,
+            sw: 0,
+            se: 0,
+        },
+        Color32::from_rgba_unmultiplied(59, 130, 246, 120),
+    );
+
+    // White address book card.
+    let book = Rect::from_min_max(pt(0.258, 0.195), pt(0.680, 0.758));
+    p.rect_filled(
+        book,
+        CornerRadius::same((s * 0.075).max(1.5) as u8),
+        Color32::WHITE,
+    );
+
+    // Three right-edge lavender index tabs.
+    let tab_cr = CornerRadius::same((s * 0.025).max(1.0) as u8);
+    p.rect_filled(
+        Rect::from_min_max(pt(0.680, 0.266), pt(0.742, 0.367)),
+        tab_cr,
+        Color32::from_rgb(224, 231, 255),
+    );
+    p.rect_filled(
+        Rect::from_min_max(pt(0.680, 0.398), pt(0.742, 0.500)),
+        tab_cr,
+        Color32::from_rgb(199, 210, 254),
+    );
+    p.rect_filled(
+        Rect::from_min_max(pt(0.680, 0.531), pt(0.742, 0.633)),
+        tab_cr,
+        Color32::from_rgb(199, 210, 254),
+    );
+
+    // Dark-indigo person head & shoulders.
+    let person = Color32::from_rgb(49, 46, 129);
+    p.circle_filled(pt(0.469, 0.383), s * 0.082, person);
+    let body = Rect::from_min_max(pt(0.328, 0.500), pt(0.609, 0.625));
+    p.rect_filled(
+        body,
+        CornerRadius {
+            nw: (s * 0.11).max(2.0) as u8,
+            ne: (s * 0.11).max(2.0) as u8,
+            sw: (s * 0.02).max(1.0) as u8,
+            se: (s * 0.02).max(1.0) as u8,
+        },
+        person,
+    );
+
+    // Sky-blue circular sync badge in the bottom-right corner.
+    let bc = pt(0.695, 0.695);
+    let br = s * 0.155;
+    p.circle_filled(bc, br, Color32::from_rgb(14, 165, 233));
+    p.circle_stroke(
+        bc,
+        br,
+        Stroke::new((s * 0.032).max(1.0), Color32::from_rgb(30, 58, 138)),
+    );
+    let arrow_sw = (s * 0.036).max(1.0);
+    let ar = br * 0.50;
+    paint_arc(p, bc, ar, -0.85 * PI, -0.15 * PI, arrow_sw, Color32::WHITE);
+    paint_arc(p, bc, ar, 0.15 * PI, 0.85 * PI, arrow_sw, Color32::WHITE);
+}
+
+/// Paint a smooth animated circular sync spinner and request continuous repaint while visible.
+pub fn paint_spinner(ui: &mut Ui, size: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    paint_spinner_in_rect(ui, rect, color);
+}
+
+/// Paint a smooth animated circular sync spinner inside an existing square `rect`.
+pub fn paint_spinner_in_rect(ui: &Ui, rect: Rect, color: Color32) {
+    let t = ui.ctx().input(|i| i.time) as f32;
+    let angle = t * 5.2;
+    let radius = (rect.width().min(rect.height()) * 0.36).max(2.5);
+    let sw = (rect.width().min(rect.height()) * 0.14).clamp(1.3, 2.2);
+    // Faint background track.
+    ui.painter().circle_stroke(
+        rect.center(),
+        radius,
+        Stroke::new(
+            sw,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 55),
+        ),
+    );
+    paint_arc(
+        ui.painter(),
+        rect.center(),
+        radius,
+        angle,
+        angle + 1.45 * PI,
+        sw,
+        color,
+    );
+    ui.ctx().request_repaint();
 }
 
 /// Allocate a square `size × size` box and paint a crisp `UiIcon`.
@@ -595,6 +717,49 @@ fn paint_action_ui_icon(
             p.line_segment([pt(0.16, 0.68), pt(0.84, 0.68)], stroke);
             p.circle_filled(pt(0.66, 0.68), s * 0.10, color);
         }
+        UiIcon::Settings => {
+            let c = rect.center();
+            p.circle_stroke(c, s * 0.17, stroke);
+            p.circle_stroke(c, s * 0.30, stroke);
+            for i in 0..8 {
+                let a = (i as f32) * (PI * 0.25);
+                let inner = pos2(c.x + a.cos() * (s * 0.30), c.y + a.sin() * (s * 0.30));
+                let outer = pos2(c.x + a.cos() * (s * 0.43), c.y + a.sin() * (s * 0.43));
+                p.line_segment([inner, outer], Stroke::new(stroke.width * 1.15, color));
+            }
+        }
+        UiIcon::Download => {
+            p.line_segment([pt(0.50, 0.16), pt(0.50, 0.62)], stroke);
+            p.add(Shape::line(
+                vec![pt(0.30, 0.44), pt(0.50, 0.64), pt(0.70, 0.44)],
+                stroke,
+            ));
+            p.add(Shape::line(
+                vec![
+                    pt(0.18, 0.66),
+                    pt(0.18, 0.82),
+                    pt(0.82, 0.82),
+                    pt(0.82, 0.66),
+                ],
+                stroke,
+            ));
+        }
+        UiIcon::Upload => {
+            p.line_segment([pt(0.50, 0.64), pt(0.50, 0.18)], stroke);
+            p.add(Shape::line(
+                vec![pt(0.30, 0.36), pt(0.50, 0.16), pt(0.70, 0.36)],
+                stroke,
+            ));
+            p.add(Shape::line(
+                vec![
+                    pt(0.18, 0.66),
+                    pt(0.18, 0.82),
+                    pt(0.82, 0.82),
+                    pt(0.82, 0.66),
+                ],
+                stroke,
+            ));
+        }
         UiIcon::ChevronRight => {
             p.add(Shape::line(
                 vec![pt(0.38, 0.24), pt(0.66, 0.50), pt(0.38, 0.76)],
@@ -609,6 +774,23 @@ fn paint_action_ui_icon(
         }
         _ => {}
     }
+}
+
+/// Paint a crisp LinkedIn badge (`#0A66C2` rounded square with white `in` letters).
+pub fn paint_linkedin_badge(ui: &mut Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same((size * 0.22).max(3.0) as u8),
+        Color32::from_rgb(10, 102, 194),
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "in",
+        crate::theme::semibold_font((size * 0.56).max(9.0)),
+        Color32::WHITE,
+    );
 }
 
 /// Paint a crisp vector magnifying-glass search icon (replaces missing `⌕` glyph).

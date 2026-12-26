@@ -215,8 +215,6 @@ struct NormalizedPayload<'a> {
     emails: Vec<(String, String)>,
     phones: Vec<(String, String)>,
     addresses: Vec<(String, String, String, String, String, String)>,
-    groups: Vec<String>,
-    pinned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     avatar_hash: Option<&'a str>,
 }
@@ -270,9 +268,6 @@ fn compute_hash_inner(contact: &CanonicalContact, include_avatar: bool) -> Strin
         .collect();
     addresses.sort();
 
-    let mut groups: Vec<String> = contact.groups.iter().map(ToString::to_string).collect();
-    groups.sort();
-
     let payload = NormalizedPayload {
         first_name: contact.first_name.trim().to_ascii_lowercase(),
         last_name: contact.last_name.trim().to_ascii_lowercase(),
@@ -310,8 +305,6 @@ fn compute_hash_inner(contact: &CanonicalContact, include_avatar: bool) -> Strin
         emails,
         phones,
         addresses,
-        groups,
-        pinned: contact.pinned,
         avatar_hash: if include_avatar {
             Some(contact.avatar_hash.as_deref().unwrap_or(""))
         } else {

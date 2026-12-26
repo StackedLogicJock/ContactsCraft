@@ -70,18 +70,12 @@ impl DesktopTray {
 }
 
 fn build_icon() -> Option<Icon> {
-    const SIZE: u32 = 16;
-    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let border = x == 0 || y == 0 || x == SIZE - 1 || y == SIZE - 1;
-            let (r, g, b) = if border {
-                (47, 74, 184)
-            } else {
-                (76, 110, 245)
-            };
-            rgba.extend_from_slice(&[r, g, b, 255]);
-        }
-    }
-    Icon::from_rgba(rgba, SIZE, SIZE).ok()
+    const ICON_PNG: &[u8] =
+        include_bytes!("../../../assets/app-icon/hicolor/64x64/apps/contactscraft.png");
+    let img = image::load_from_memory(ICON_PNG).ok()?;
+    let resized = img
+        .resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    let (w, h) = resized.dimensions();
+    Icon::from_rgba(resized.into_raw(), w, h).ok()
 }

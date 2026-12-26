@@ -357,13 +357,13 @@ pub fn apply_theme(
             .insert(TextStyle::Heading, semibold_font(17.0));
         style
             .text_styles
-            .insert(TextStyle::Body, FontId::proportional(13.0));
+            .insert(TextStyle::Body, FontId::proportional(12.5));
         style
             .text_styles
-            .insert(TextStyle::Button, FontId::proportional(12.5));
+            .insert(TextStyle::Button, semibold_font(12.0));
         style
             .text_styles
-            .insert(TextStyle::Small, FontId::proportional(11.0));
+            .insert(TextStyle::Small, FontId::proportional(11.5));
         style
             .text_styles
             .insert(TextStyle::Monospace, FontId::monospace(12.0));
@@ -395,7 +395,7 @@ pub fn primary_button(ui: &mut Ui, label: &str, palette: &ThemePalette) -> egui:
     ui.add(
         egui::Button::new(
             RichText::new(label)
-                .font(semibold_font(12.5))
+                .font(semibold_font(12.0))
                 .color(palette.on_accent),
         )
         .fill(palette.accent)
@@ -408,11 +408,15 @@ pub fn primary_button(ui: &mut Ui, label: &str, palette: &ThemePalette) -> egui:
 /// Render a danger-tinted action button.
 pub fn danger_button(ui: &mut Ui, label: &str, palette: &ThemePalette) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(label).color(palette.bad))
-            .fill(palette.bad_soft)
-            .stroke(Stroke::new(1.0, palette.border))
-            .corner_radius(CornerRadius::same(7))
-            .min_size(Vec2::new(0.0, 28.0)),
+        egui::Button::new(
+            RichText::new(label)
+                .font(semibold_font(12.0))
+                .color(palette.bad),
+        )
+        .fill(palette.bad_soft)
+        .stroke(Stroke::new(1.0, palette.border))
+        .corner_radius(CornerRadius::same(7))
+        .min_size(Vec2::new(0.0, 28.0)),
     )
 }
 

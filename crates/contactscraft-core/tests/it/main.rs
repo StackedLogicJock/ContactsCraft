@@ -327,6 +327,7 @@ fn dry_run_plan_scoping_and_mass_delete_guard() -> Result<(), Box<dyn std::error
         auto_sync_minutes: 15,
         account_profile: AccountProfile::Work,
         scoped_groups: vec!["WorkTeam".to_owned()],
+        account_email: None,
         last_error: None,
     };
 
@@ -414,6 +415,7 @@ fn ninety_day_trash_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
         auto_sync_minutes: 15,
         account_profile: AccountProfile::All,
         scoped_groups: Vec::new(),
+        account_email: None,
         last_error: None,
     };
     let restored = restore_from_trash(&mut tombstones, recent.id, &[push_acc], &[], now)

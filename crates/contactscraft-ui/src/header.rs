@@ -1,13 +1,11 @@
-//! Sleek top header bar matching V1: unified search + ⌘K, Display popover, Exports, Dry-Run/Sync pill, and primary + New CTA.
+//! Sleek top header bar matching V1: unified search + ⌘K, Exports, Imports, Sync pill, Settings popover, and primary + New CTA.
 
 use contactscraft_engine::ExportFormat;
 use egui::{CornerRadius, Margin, Panel, RichText, Stroke, TextEdit, Ui, Vec2};
 
 use crate::i18n::Catalog;
-use crate::icons::{UiIcon, paint_search_icon, paint_ui_icon_in_rect};
-use crate::state::{
-    ALL_COLUMNS, ActiveModal, ColumnId, ContactDraft, HostAction, SortColumn, SortDir, UiState,
-};
+use crate::icons::{UiIcon, paint_search_icon, paint_spinner, paint_ui_icon_in_rect};
+use crate::state::{ActiveModal, ContactDraft, HostAction, SortColumn, SortDir, UiState};
 use crate::theme::{
     NameFormat, RowDensity, ThemeMode, ThemePalette, primary_button, semibold_font,
 };
@@ -41,15 +39,13 @@ pub fn render_header_bar(
             let has_dups = !state.duplicates.is_empty();
             let has_pending = state.dry_run.total > 0 && !state.sync_running;
             let compact_threshold = match (has_dups, has_pending) {
-                (true, true) => 1040.0,
-                (true, false) | (false, true) => 920.0,
-                (false, false) => 820.0,
+                (true, true) => 880.0,
+                (true, false) | (false, true) => 780.0,
+                (false, false) => 700.0,
             };
             let compact_header = avail_w < compact_threshold;
-            let right_est = 370.0
-                + if compact_header { 0.0 } else { 205.0 }
-                + if has_dups { 104.0 } else { 0.0 }
-                + if has_pending { 105.0 } else { 0.0 };
+            let right_est =
+                315.0 + if has_dups { 104.0 } else { 0.0 } + if has_pending { 112.0 } else { 0.0 };
             ui.spacing_mut().item_spacing.x = 5.0;
             ui.spacing_mut().button_padding.x = 8.0;
             ui.horizontal(|ui| {
@@ -72,19 +68,21 @@ fn render_search_cluster(
     palette: &ThemePalette,
     out: &mut HeaderOutput,
 ) {
-    let search_w = (avail_w - right_est - 96.0).clamp(110.0, 210.0);
+    let search_w = (avail_w - right_est - 96.0).clamp(130.0, 260.0);
     let search_frame = egui::Frame::NONE
         .fill(palette.panel)
         .stroke(Stroke::new(1.0, palette.border))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 4));
+        .inner_margin(Margin::symmetric(10, 3));
     search_frame.show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.set_height(22.0);
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             paint_search_icon(ui, 14.0, palette.text_muted);
             let resp = ui.add(
                 TextEdit::singleline(&mut state.search_query)
                     .id(egui::Id::unique("cc_search_input"))
                     .hint_text(catalog.tr("Search contacts..."))
+                    .align(egui::Align2::LEFT_CENTER)
                     .frame(egui::Frame::NONE)
                     .desired_width(search_w),
             );
@@ -164,6 +162,8 @@ fn render_right_actions(
         out.open_modal = Some(ActiveModal::Help);
     }
 
+    render_display_menu(ui, state, catalog, palette);
+
     if primary_button(ui, catalog.tr("+ New"), palette)
         .on_hover_text("New Contact (N)")
         .clicked()
@@ -172,7 +172,6 @@ fn render_right_actions(
     }
 
     render_sync_buttons(ui, state, compact_header, catalog, palette, out);
-    render_display_menu(ui, state, catalog, palette);
     render_data_menus(ui, state, compact_header, catalog, palette, out);
 
     if !state.duplicates.is_empty() {
@@ -201,60 +200,116 @@ fn render_right_actions(
     }
 }
 
+fn icon_pill_button(
+    ui: &mut Ui,
+    icon: UiIcon,
+    label: &str,
+    fg: egui::Color32,
+    fill: egui::Color32,
+    border: egui::Color32,
+) -> egui::Response {
+    let font = semibold_font(12.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), fg);
+    let pad_x = 10.0;
+    let icon_sz = 13.0;
+    let gap = 6.0;
+    let w = pad_x + icon_sz + gap + galley.size().x + pad_x;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), egui::Sense::click());
+    let bg = if resp.hovered() && fill != egui::Color32::TRANSPARENT {
+        egui::Color32::from_rgb(
+            fill.r().saturating_add(10),
+            fill.g().saturating_add(10),
+            fill.b().saturating_add(10),
+        )
+    } else {
+        fill
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(7),
+        bg,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + pad_x + icon_sz * 0.5, rect.center().y),
+        Vec2::splat(icon_sz),
+    );
+    paint_ui_icon_in_rect(ui, icon_rect, icon, fg);
+    ui.painter().text(
+        egui::pos2(icon_rect.right() + gap, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        fg,
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    resp
+}
+
 fn render_sync_buttons(
     ui: &mut Ui,
     state: &UiState,
-    compact_header: bool,
+    _compact_header: bool,
     catalog: &Catalog,
     palette: &ThemePalette,
     out: &mut HeaderOutput,
 ) {
     let pending = state.dry_run.total;
-    if pending > 0 && !state.sync_running {
-        let label = format!("↻ {} ({pending})", catalog.tr("Sync Now"));
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new(label)
-                        .font(semibold_font(12.0))
-                        .color(palette.warn),
-                )
-                .fill(palette.warn_soft)
-                .stroke(Stroke::new(1.0, palette.warn))
-                .corner_radius(CornerRadius::same(7))
-                .min_size(Vec2::new(0.0, 28.0)),
-            )
-            .on_hover_text("Run sync now (S)")
-            .clicked()
+    if state.sync_running {
+        egui::Frame::NONE
+            .fill(palette.accent_soft)
+            .stroke(Stroke::new(1.0, palette.accent))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    paint_spinner(ui, 13.0, palette.accent_text);
+                    ui.label(
+                        RichText::new("Syncing...")
+                            .font(semibold_font(12.0))
+                            .color(palette.accent_text),
+                    );
+                });
+            });
+    } else if pending > 0 {
+        let label = format!("{} ({pending})", catalog.tr("Sync Now"));
+        if icon_pill_button(
+            ui,
+            UiIcon::RefreshCw,
+            &label,
+            palette.warn,
+            palette.warn_soft,
+            palette.warn,
+        )
+        .on_hover_text("Run sync now (S)")
+        .clicked()
         {
             out.host_actions.push(HostAction::TriggerSync {
                 provider: None,
                 force: false,
             });
         }
-        render_pending_changes_popover(
-            ui,
-            state,
-            catalog,
-            palette,
-            &mut out.host_actions,
-            &mut out.open_modal,
-        );
+        render_pending_changes_popover(ui, state, catalog, palette, &mut out.host_actions);
     } else {
-        let label = if state.sync_running {
-            "Syncing..."
-        } else {
-            catalog.tr("Sync Now")
-        };
         let sync_hint = if state.accounts.is_empty() {
             "Connect a sync source first"
         } else {
             "Sync connected sources (S)"
         };
-        if ui
-            .add_enabled(!state.sync_running, egui::Button::new(label))
-            .on_hover_text(sync_hint)
-            .clicked()
+        if icon_pill_button(
+            ui,
+            UiIcon::RefreshCw,
+            catalog.tr("Sync Now"),
+            palette.text,
+            palette.control,
+            palette.border,
+        )
+        .on_hover_text(sync_hint)
+        .clicked()
         {
             if state.accounts.is_empty() {
                 out.open_modal = Some(ActiveModal::AddAccount);
@@ -264,14 +319,6 @@ fn render_sync_buttons(
                     force: false,
                 });
             }
-        }
-        if !compact_header
-            && ui
-                .button(catalog.tr("Dry-Run"))
-                .on_hover_text("Inspect pending outbound changes")
-                .clicked()
-        {
-            out.open_modal = Some(ActiveModal::DryRunPreview);
         }
     }
 }
@@ -283,7 +330,6 @@ pub fn render_pending_changes_popover(
     catalog: &Catalog,
     palette: &ThemePalette,
     host_actions: &mut Vec<HostAction>,
-    open_modal: &mut Option<ActiveModal>,
 ) {
     let pending = state.dry_run.total;
     if pending == 0 {
@@ -394,7 +440,7 @@ pub fn render_pending_changes_popover(
                     if state.dry_run.items.len() > 40 {
                         ui.label(
                             RichText::new(format!(
-                                "...and {} more (open Full Dry-Run to view all)",
+                                "...and {} more pending changes",
                                 state.dry_run.items.len() - 40
                             ))
                             .small()
@@ -413,12 +459,6 @@ pub fn render_pending_changes_popover(
                 });
                 ui.close();
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Full Dry-Run...").clicked() {
-                    *open_modal = Some(ActiveModal::DryRunPreview);
-                    ui.close();
-                }
-            });
         });
     });
 }
@@ -426,12 +466,46 @@ pub fn render_pending_changes_popover(
 fn render_data_menus(
     ui: &mut Ui,
     state: &UiState,
-    compact_header: bool,
+    _compact_header: bool,
     catalog: &Catalog,
     palette: &ThemePalette,
     out: &mut HeaderOutput,
 ) {
-    ui.menu_button(catalog.tr("Export"), |ui| {
+    let resp = icon_pill_button(
+        ui,
+        UiIcon::Download,
+        "Import / Export",
+        palette.text,
+        palette.control,
+        palette.border,
+    );
+    egui::Popup::menu(&resp).show(|ui| {
+        ui.set_min_width(230.0);
+        ui.label(
+            RichText::new("IMPORT CONTACTS")
+                .font(semibold_font(10.0))
+                .color(palette.text_muted),
+        );
+        if ui.button("CSV or vCard (.csv, .vcf)...").clicked() {
+            out.host_actions.push(HostAction::PickImportFile);
+            ui.close();
+        }
+        if ui
+            .button("LinkedIn Connections (Connections.csv)...")
+            .clicked()
+        {
+            out.open_modal = Some(ActiveModal::LinkedInImport);
+            ui.close();
+        }
+        if ui
+            .button(format!("{} (Parse Signature)...", catalog.tr("Smart Fill")))
+            .clicked()
+        {
+            out.open_modal = Some(ActiveModal::SmartFill);
+            ui.close();
+        }
+
+        ui.separator();
         ui.label(
             RichText::new(format!("EXPORT ALL {} CONTACTS", state.contacts.len()))
                 .font(semibold_font(10.0))
@@ -447,56 +521,7 @@ fn render_data_menus(
                 .push(HostAction::PickExportFile(ExportFormat::Vcf));
             ui.close();
         }
-        if compact_header {
-            ui.separator();
-            if ui.button("Import CSV / vCard...").clicked() {
-                out.host_actions.push(HostAction::PickImportFile);
-                ui.close();
-            }
-            if ui.button("Import LinkedIn CSV...").clicked() {
-                out.open_modal = Some(ActiveModal::LinkedInImport);
-                ui.close();
-            }
-            if ui.button(catalog.tr("Smart Fill")).clicked() {
-                out.open_modal = Some(ActiveModal::SmartFill);
-                ui.close();
-            }
-            if ui.button(catalog.tr("Dry-Run")).clicked() {
-                out.open_modal = Some(ActiveModal::DryRunPreview);
-                ui.close();
-            }
-        }
     });
-
-    if !compact_header {
-        ui.menu_button(catalog.tr("Import"), |ui| {
-            ui.label(
-                RichText::new("IMPORT CONTACTS")
-                    .font(semibold_font(10.0))
-                    .color(palette.text_muted),
-            );
-            if ui.button("CSV or vCard (.csv, .vcf)...").clicked() {
-                out.host_actions.push(HostAction::PickImportFile);
-                ui.close();
-            }
-            if ui
-                .button("LinkedIn Connections (Connections.csv)...")
-                .clicked()
-            {
-                out.open_modal = Some(ActiveModal::LinkedInImport);
-                ui.close();
-            }
-        });
-    }
-
-    if !compact_header
-        && ui
-            .button(catalog.tr("Smart Fill"))
-            .on_hover_text("Parse contact from email signature")
-            .clicked()
-    {
-        out.open_modal = Some(ActiveModal::SmartFill);
-    }
 }
 
 fn render_display_menu(
@@ -505,7 +530,43 @@ fn render_display_menu(
     catalog: &Catalog,
     palette: &ThemePalette,
 ) {
-    ui.menu_button("Display", |ui| {
+    let (btn_rect, btn_resp) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
+    let menu_open = egui::Popup::is_id_open(ui.ctx(), btn_resp.id);
+    let fill = if menu_open {
+        palette.accent_soft
+    } else if btn_resp.hovered() {
+        palette.hover
+    } else {
+        palette.control
+    };
+    let stroke = if menu_open {
+        Stroke::new(1.0, palette.accent)
+    } else {
+        Stroke::new(1.0, palette.border)
+    };
+    ui.painter().rect(
+        btn_rect,
+        CornerRadius::same(7),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    paint_ui_icon_in_rect(
+        ui,
+        btn_rect.shrink(6.0),
+        UiIcon::Settings,
+        if menu_open {
+            palette.accent_text
+        } else if btn_resp.hovered() {
+            palette.text
+        } else {
+            palette.text_muted
+        },
+    );
+    btn_resp
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Display & Settings"));
+    let btn_resp = btn_resp.on_hover_text("Display & Settings");
+    egui::Popup::menu(&btn_resp).show(|ui| {
         ui.set_min_width(220.0);
         ui.label(
             RichText::new("APPEARANCE")
@@ -569,30 +630,5 @@ fn render_display_menu(
                 };
             }
         });
-
-        ui.separator();
-        ui.label(
-            RichText::new("VISIBLE COLUMNS")
-                .font(semibold_font(10.0))
-                .color(palette.text_muted),
-        );
-        for &col in ALL_COLUMNS {
-            if col == ColumnId::Name {
-                let mut locked = true;
-                ui.add_enabled(false, egui::Checkbox::new(&mut locked, col.label()));
-                continue;
-            }
-            let mut visible = state.visible_columns.contains(&col);
-            if ui.checkbox(&mut visible, col.label()).changed() {
-                if visible {
-                    state.visible_columns.push(col);
-                    state
-                        .visible_columns
-                        .sort_by_key(|c| ALL_COLUMNS.iter().position(|x| x == c));
-                } else {
-                    state.visible_columns.retain(|c| *c != col);
-                }
-            }
-        }
     });
 }

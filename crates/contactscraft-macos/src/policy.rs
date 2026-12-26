@@ -34,14 +34,34 @@ pub struct BridgedContainer {
     pub is_default: bool,
 }
 
+/// Return `true` when `container` represents a known read-only system container.
+#[must_use]
+pub fn is_read_only_container(container: &BridgedContainer) -> bool {
+    let low = container.name.trim().to_ascii_lowercase();
+    [
+        "found in apps",
+        "siri",
+        "suggestions",
+        "birthdays",
+        "holidays",
+    ]
+    .iter()
+    .any(|marker| low.contains(marker))
+}
+
 /// Return `true` when `container` represents Apple's primary iCloud CardDAV container.
 #[must_use]
 pub fn is_apple_icloud_container(container: &BridgedContainer) -> bool {
-    if container.kind != ContainerKind::CardDav {
+    if container.kind != ContainerKind::CardDav || is_read_only_container(container) {
         return false;
     }
     let low = container.name.trim().to_ascii_lowercase();
-    matches!(low.as_str(), "card" | "icloud" | "icloud contacts") || low.contains("icloud")
+    matches!(
+        low.as_str(),
+        "icloud" | "icloud contacts" | "apple" | "mobileme"
+    ) || low.contains("icloud")
+        || low.contains("mobileme")
+        || ((low == "card" || low.is_empty()) && container.is_default)
 }
 
 /// Infer which cloud provider (if any) a macOS Contacts container mirrors.
@@ -111,7 +131,7 @@ pub fn select_primary_write_container(
     if !enabled_cloud_providers.contains("icloud") {
         let icloud_candidates: Vec<&BridgedContainer> = containers
             .iter()
-            .filter(|c| is_apple_icloud_container(c))
+            .filter(|c| is_apple_icloud_container(c) && !is_read_only_container(c))
             .collect();
         if let Some(primary) = icloud_candidates
             .iter()
@@ -125,7 +145,7 @@ pub fn select_primary_write_container(
 
     let local_candidates: Vec<&BridgedContainer> = containers
         .iter()
-        .filter(|c| c.kind == ContainerKind::Local)
+        .filter(|c| c.kind == ContainerKind::Local && !is_read_only_container(c))
         .collect();
     local_candidates
         .iter()
@@ -160,6 +180,37 @@ pub fn classify_macos_save_error(domain: &str, code: i64) -> MacOsSaveErrorKind 
         ("CNErrorDomain", 200) => MacOsSaveErrorKind::RecordNotFound,
         _ => MacOsSaveErrorKind::Other,
     }
+}
+
+/// Classify a `Contacts.framework` save error using domain/code first, falling back to
+/// nested/formatted error text (e.g. wrapped `NSUnderlyingError` descriptions).
+#[must_use]
+pub fn classify_macos_save_error_with_text(
+    domain: &str,
+    code: i64,
+    text: &str,
+) -> MacOsSaveErrorKind {
+    let direct = classify_macos_save_error(domain, code);
+    if direct != MacOsSaveErrorKind::Other {
+        return direct;
+    }
+    let low = text.to_ascii_lowercase();
+    if low.contains("code=134092")
+        || (low.contains("134092")
+            && (low.contains("nscocoaerrordomain") || low.contains("underlying")))
+    {
+        return MacOsSaveErrorKind::MirroredOrFaultingContainer;
+    }
+    if low.contains("code=206") || low.contains("skipped_read_only") {
+        return MacOsSaveErrorKind::SkippedReadOnly;
+    }
+    if low.contains("code=205") || low.contains("read_only_container") {
+        return MacOsSaveErrorKind::ReadOnlyContainer;
+    }
+    if low.contains("code=200") && low.contains("cnerrordomain") {
+        return MacOsSaveErrorKind::RecordNotFound;
+    }
+    MacOsSaveErrorKind::Other
 }
 
 /// Return the canonical `read_only_reason` string stored on skipped links.
