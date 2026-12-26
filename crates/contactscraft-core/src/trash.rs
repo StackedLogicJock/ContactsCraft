@@ -167,7 +167,7 @@ pub fn restore_from_trash(
             && acc.sync_direction.pushes()
             && contact_matches_account_scope(acc, &restored, groups)
         {
-            let key = acc.provider.as_key().to_owned();
+            let key = acc.id.trim().to_ascii_lowercase();
             if !restored.dirty_providers.contains(&key) {
                 restored.dirty_providers.push(key.clone());
             }

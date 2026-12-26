@@ -1,8 +1,9 @@
 //! SQLite persistence layer (`rusqlite` bundled, WAL mode) plus read-only V1 `hub_state.json` import.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use contactscraft_core::{
@@ -10,7 +11,7 @@ use contactscraft_core::{
     IgnoredPairs, SmartFilter,
 };
 use contactscraft_sync::HubState;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::commands::{ActivityEvent, EngineError};
@@ -82,10 +83,15 @@ CREATE TABLE IF NOT EXISTS activity_log (
     timestamp TEXT NOT NULL,
     json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sync_lease (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    owner TEXT NOT NULL,
+    acquired_at TEXT NOT NULL
+);
 "#;
 
 impl HubStore {
-    /// Open or create a WAL-mode SQLite database at `path`.
+    /// Open or create a WAL-mode SQLite database at `path` with busy timeout and normal sync.
     pub fn open(path: &Path) -> Result<Self, EngineError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
@@ -93,11 +99,79 @@ impl HubStore {
         }
         let conn = Connection::open(path)
             .map_err(|e| EngineError::Storage(format!("failed opening sqlite db: {e}")))?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|e| EngineError::Storage(format!("failed setting busy_timeout: {e}")))?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|e| EngineError::Storage(format!("failed enabling WAL mode: {e}")))?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(|e| EngineError::Storage(format!("failed setting synchronous mode: {e}")))?;
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|e| EngineError::Storage(format!("failed initializing schema: {e}")))?;
         Ok(Self { conn })
+    }
+
+    /// Return SQLite's monotonic `PRAGMA data_version` counter (increments on external commits).
+    pub fn data_version(&self) -> Result<i64, EngineError> {
+        self.conn
+            .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .map_err(|e| EngineError::Storage(e.to_string()))
+    }
+
+    /// Acquire the cross-process single-flight sync lease if unheld or stale.
+    pub fn try_acquire_sync_lease(
+        &mut self,
+        owner: &str,
+        now: DateTime<Utc>,
+        stale_after_secs: i64,
+    ) -> Result<bool, EngineError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| EngineError::Storage(e.to_string()))?;
+        let existing: Option<(String, String)> = match tx.query_row(
+            "SELECT owner, acquired_at FROM sync_lease WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ) {
+            Ok(pair) => Some(pair),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(EngineError::Storage(e.to_string())),
+        };
+        if let Some((cur_owner, cur_ts)) = existing
+            && cur_owner != owner
+        {
+            let is_fresh = DateTime::parse_from_rfc3339(&cur_ts)
+                .map(|dt| now.signed_duration_since(dt.to_utc()).num_seconds() < stale_after_secs)
+                .unwrap_or(false);
+            if is_fresh {
+                return Ok(false);
+            }
+        }
+        tx.execute(
+            "INSERT INTO sync_lease (id, owner, acquired_at) VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET owner = excluded.owner, acquired_at = excluded.acquired_at",
+            params![owner, now.to_rfc3339()],
+        )
+        .map_err(|e| EngineError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| EngineError::Storage(e.to_string()))?;
+        Ok(true)
+    }
+
+    /// Release the cross-process sync lease if held by `owner`.
+    pub fn release_sync_lease(&mut self, owner: &str) -> Result<(), EngineError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| EngineError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM sync_lease WHERE id = 1 AND owner = ?1",
+            params![owner],
+        )
+        .map_err(|e| EngineError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| EngineError::Storage(e.to_string()))?;
+        Ok(())
     }
 
     /// Open an isolated in-memory SQLite database (used by tests and default GUI shell).
@@ -220,11 +294,11 @@ impl HubStore {
         Ok(())
     }
 
-    /// Persist the entire workspace atomically inside a single SQLite transaction.
+    /// Persist the entire workspace atomically inside a single `BEGIN IMMEDIATE` transaction.
     pub fn save_workspace(&mut self, ws: &LoadedWorkspace) -> Result<(), EngineError> {
         let tx = self
             .conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| EngineError::Storage(e.to_string()))?;
 
         Self::replace_json_table(
@@ -312,10 +386,13 @@ impl HubStore {
             .map_err(|e| EngineError::Validation(format!("invalid legacy json: {e}")))?;
 
         let mut ws = self.load_workspace()?;
+        let mut contact_ids: HashSet<_> = ws.hub.contacts.iter().map(|c| c.id).collect();
         let mut contacts_imported = 0usize;
         if let Some(arr) = raw.get("contacts").and_then(serde_json::Value::as_array) {
             for item in arr {
-                if let Ok(mut c) = serde_json::from_value::<CanonicalContact>(item.clone()) {
+                if let Ok(mut c) = serde_json::from_value::<CanonicalContact>(item.clone())
+                    && contact_ids.insert(c.id)
+                {
                     if c.updated_at.is_none() {
                         c.updated_at = Some(now);
                     }
@@ -324,19 +401,26 @@ impl HubStore {
                 }
             }
         }
+        let mut group_ids: HashSet<_> = ws.hub.groups.iter().map(|g| g.id).collect();
         let mut groups_imported = 0usize;
         if let Some(arr) = raw.get("groups").and_then(serde_json::Value::as_array) {
             for item in arr {
-                if let Ok(g) = serde_json::from_value::<ContactGroup>(item.clone()) {
+                if let Ok(g) = serde_json::from_value::<ContactGroup>(item.clone())
+                    && group_ids.insert(g.id)
+                {
                     ws.hub.groups.push(g);
                     groups_imported += 1;
                 }
             }
         }
+        let mut account_ids: HashSet<String> =
+            ws.hub.accounts.iter().map(|a| a.id.clone()).collect();
         let mut accounts_imported = 0usize;
         if let Some(arr) = raw.get("accounts").and_then(serde_json::Value::as_array) {
             for item in arr {
-                if let Ok(a) = serde_json::from_value::<AccountConfig>(item.clone()) {
+                if let Ok(a) = serde_json::from_value::<AccountConfig>(item.clone())
+                    && account_ids.insert(a.id.clone())
+                {
                     ws.hub.accounts.push(a);
                     accounts_imported += 1;
                 }

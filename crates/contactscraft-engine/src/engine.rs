@@ -18,7 +18,8 @@ use contactscraft_core::{
 };
 use contactscraft_sync::{
     GoogleConnector, HubSyncEngine, ICloudConnector, M365Connector, ProviderClient,
-    ProviderCredentials, SyncRunParams, V1Provider,
+    ProviderCredentials, SyncError, SyncRunParams, V1Provider, build_oauth_http_client,
+    oauth_token_url, refresh_oauth_token,
 };
 use contactscraft_vcard::{
     VcardVersion, parse_csv, parse_signature, parse_vcards, serialize_contact_vcard,
@@ -38,6 +39,7 @@ use crate::store::{HubStore, LoadedWorkspace};
 pub struct Engine {
     store: HubStore,
     workspace: LoadedWorkspace,
+    last_data_version: i64,
     backup_settings: BackupSettings,
     automation_roots: Option<AutomationRoots>,
     credentials: Box<dyn CredentialStore>,
@@ -84,9 +86,11 @@ impl Engine {
             auto_backup_before_sync: true,
             backup_dir: std::env::temp_dir().join("contactscraft_backups"),
         };
+        let last_data_version = store.data_version().unwrap_or(0);
         Self {
             store,
             workspace: LoadedWorkspace::default(),
+            last_data_version,
             backup_settings,
             automation_roots: None,
             credentials: Box::new(InMemoryCredentialStore::default()),
@@ -104,9 +108,11 @@ impl Engine {
     ) -> Result<Self, EngineError> {
         let store = HubStore::open(db_path)?;
         let workspace = store.load_workspace()?;
+        let last_data_version = store.data_version().unwrap_or(0);
         Ok(Self {
             store,
             workspace,
+            last_data_version,
             backup_settings: BackupSettings {
                 retention_count: 30,
                 auto_backup_before_sync: true,
@@ -117,6 +123,21 @@ impl Engine {
             connectors: HashMap::new(),
             sync_engine: HubSyncEngine::new(),
         })
+    }
+
+    /// Reload workspace state from SQLite and update the tracked `PRAGMA data_version`.
+    pub fn reload(&mut self) -> Result<(), EngineError> {
+        self.workspace = self.store.load_workspace()?;
+        self.last_data_version = self.store.data_version().unwrap_or(self.last_data_version);
+        Ok(())
+    }
+
+    fn sync_if_db_changed(&mut self) -> Result<(), EngineError> {
+        let ver = self.store.data_version()?;
+        if ver != self.last_data_version {
+            self.reload()?;
+        }
+        Ok(())
     }
 
     /// Attach `AutomationRoots` enforcing Rule 18 path sandboxing.
@@ -145,7 +166,9 @@ impl Engine {
 
     /// Persist current workspace state to SQLite.
     fn persist(&mut self) -> Result<(), EngineError> {
-        self.store.save_workspace(&self.workspace)
+        self.store.save_workspace(&self.workspace)?;
+        self.last_data_version = self.store.data_version().unwrap_or(self.last_data_version);
+        Ok(())
     }
 
     fn record_activity(
@@ -191,6 +214,7 @@ impl Engine {
 
     /// Dispatch a synchronous registered command.
     pub fn dispatch(&mut self, command: Command) -> Result<CommandOutput, EngineError> {
+        self.sync_if_db_changed()?;
         match command {
             Command::Health => Ok(CommandOutput::Health(HealthReport {
                 app: "ContactsCraft".to_owned(),
@@ -367,92 +391,232 @@ impl Engine {
                 provider_filter,
                 force,
             } => {
-                if self.backup_settings.auto_backup_before_sync
-                    && !self.workspace.hub.contacts.is_empty()
-                {
-                    let _ = create_snapshot(
-                        BackupProvider::Unified,
-                        BackupReason::PreSync,
-                        &self.workspace.hub.contacts,
-                        &self.backup_settings,
-                        Utc::now(),
-                    );
-                }
-                let enabled_cloud_providers: HashSet<String> = self
-                    .workspace
-                    .hub
-                    .accounts
-                    .iter()
-                    .filter(|a| {
-                        a.enabled
-                            && matches!(
-                                a.provider,
-                                ProviderKind::Google | ProviderKind::ICloud | ProviderKind::M365
-                            )
-                    })
-                    .map(|a| a.provider.as_key().to_owned())
-                    .collect();
-
-                let mut effective_connectors = self.connectors.clone();
-                let mut creds = self.credentials.load_all()?;
-                for acc in &self.workspace.hub.accounts {
-                    if !acc.enabled {
-                        continue;
-                    }
-                    if !effective_connectors.contains_key(&acc.id) {
-                        let default_client: Option<Arc<dyn ProviderClient>> = match acc.provider {
-                            ProviderKind::Google => Some(Arc::new(GoogleConnector::default())),
-                            ProviderKind::ICloud => Some(Arc::new(ICloudConnector::default())),
-                            ProviderKind::M365 => Some(Arc::new(M365Connector::default())),
-                            ProviderKind::MacOs => {
-                                Some(Arc::new(contactscraft_macos::MacOsContactsConnector::new(
-                                    enabled_cloud_providers.clone(),
-                                )))
-                            }
-                            ProviderKind::Local => None,
-                        };
-                        if let Some(client) = default_client {
-                            effective_connectors.insert(acc.id.clone(), client);
-                        }
-                    }
-                    if acc.provider == ProviderKind::MacOs && !creds.contains_key(&acc.id) {
-                        creds.insert(acc.id.clone(), ProviderCredentials::LocalOs);
-                    }
-                }
-
-                let report = self
-                    .sync_engine
-                    .sync_with_connectors(
-                        &mut self.workspace.hub,
-                        &effective_connectors,
-                        &creds,
-                        SyncRunParams {
-                            provider_filter: provider_filter.as_deref(),
-                            force,
-                            now: Utc::now(),
-                        },
-                    )
-                    .await?;
-                for acc in &mut self.workspace.hub.accounts {
-                    if let Some(acc_report) = report.accounts.get(&acc.id) {
-                        acc.last_error = acc_report.error.clone();
-                    }
-                }
-                self.persist()?;
-                self.record_activity(
-                    "sync",
-                    "sync_completed",
-                    &format!(
-                        "Synced {} account(s): {} pulled, {} pushed, {} conflicts",
-                        report.active_accounts, report.pulled, report.pushed, report.conflicts
-                    ),
-                    provider_filter.as_deref().unwrap_or("all"),
-                    Vec::new(),
-                );
-                Ok(CommandOutput::SyncResult(Box::new(report)))
+                self.run_sync_command(provider_filter.as_deref(), force)
+                    .await
             }
             other => self.dispatch(other),
         }
+    }
+
+    async fn run_sync_command(
+        &mut self,
+        provider_filter: Option<&str>,
+        force: bool,
+    ) -> Result<CommandOutput, EngineError> {
+        let lease_owner = Uuid::new_v4().to_string();
+        if !self
+            .store
+            .try_acquire_sync_lease(&lease_owner, Utc::now(), 900)?
+        {
+            return Err(EngineError::Sync(SyncError::Busy));
+        }
+
+        let res = self.run_sync_inner(provider_filter, force).await;
+        let _ = self.store.release_sync_lease(&lease_owner);
+        res
+    }
+
+    fn build_sync_connectors_and_creds(
+        &self,
+        creds: &mut HashMap<String, ProviderCredentials>,
+    ) -> HashMap<String, Arc<dyn ProviderClient>> {
+        let enabled_cloud_providers: HashSet<String> = self
+            .workspace
+            .hub
+            .accounts
+            .iter()
+            .filter(|a| {
+                a.enabled
+                    && matches!(
+                        a.provider,
+                        ProviderKind::Google | ProviderKind::ICloud | ProviderKind::M365
+                    )
+            })
+            .map(|a| a.provider.as_key().to_owned())
+            .collect();
+
+        let mut effective_connectors = self.connectors.clone();
+        for acc in &self.workspace.hub.accounts {
+            if !acc.enabled {
+                continue;
+            }
+            if !effective_connectors.contains_key(&acc.id) {
+                let default_client: Option<Arc<dyn ProviderClient>> = match acc.provider {
+                    ProviderKind::Google => Some(Arc::new(GoogleConnector::default())),
+                    ProviderKind::ICloud => Some(Arc::new(ICloudConnector::default())),
+                    ProviderKind::M365 => Some(Arc::new(M365Connector::default())),
+                    ProviderKind::MacOs => {
+                        Some(Arc::new(contactscraft_macos::MacOsContactsConnector::new(
+                            enabled_cloud_providers.clone(),
+                        )))
+                    }
+                    ProviderKind::Local => None,
+                };
+                if let Some(client) = default_client {
+                    effective_connectors.insert(acc.id.clone(), client);
+                }
+            }
+            if acc.provider == ProviderKind::MacOs && !creds.contains_key(&acc.id) {
+                creds.insert(acc.id.clone(), ProviderCredentials::LocalOs);
+            }
+        }
+        effective_connectors
+    }
+
+    async fn refresh_expired_oauth_creds(
+        &mut self,
+        provider_filter: Option<&str>,
+        creds: &mut HashMap<String, ProviderCredentials>,
+    ) -> BTreeMap<String, String> {
+        let mut refresh_errors = BTreeMap::new();
+        let accounts = self.workspace.hub.accounts.clone();
+        let now = Utc::now();
+        for acc in &accounts {
+            if !acc.enabled
+                || !provider_filter.is_none_or(|f| acc.id == f || acc.provider.as_key() == f)
+            {
+                continue;
+            }
+            let Some(current) = creds.get(&acc.id).cloned() else {
+                continue;
+            };
+            if !current.is_token_expired(now, 300) {
+                continue;
+            }
+            let tenant_id = match &current {
+                ProviderCredentials::OAuth2 { tenant_id, .. } => tenant_id.as_deref(),
+                _ => continue,
+            };
+            let (Ok(token_url), Ok(http)) = (
+                oauth_token_url(acc.provider, tenant_id),
+                build_oauth_http_client(),
+            ) else {
+                continue;
+            };
+            match refresh_oauth_token(&http, &token_url, &current, now).await {
+                Ok(refreshed) => {
+                    if self.credentials.set(&acc.id, refreshed.clone()).is_ok() {
+                        creds.insert(acc.id.clone(), refreshed);
+                    }
+                }
+                Err(err) => {
+                    refresh_errors.insert(acc.id.clone(), err.to_string());
+                }
+            }
+        }
+        refresh_errors
+    }
+
+    fn merge_concurrent_local_edits(&mut self, latest: LoadedWorkspace) {
+        let synced_contact_ids: HashSet<Uuid> =
+            self.workspace.hub.contacts.iter().map(|c| c.id).collect();
+        for latest_contact in latest.hub.contacts {
+            if !synced_contact_ids.contains(&latest_contact.id) {
+                self.workspace.hub.contacts.push(latest_contact);
+            } else if let Some(slot) = self
+                .workspace
+                .hub
+                .contacts
+                .iter_mut()
+                .find(|c| c.id == latest_contact.id)
+                && latest_contact.updated_at > slot.updated_at
+            {
+                let mut merged = latest_contact;
+                for (k, v) in &slot.links {
+                    merged.links.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                for (k, v) in &slot.source_accounts {
+                    merged
+                        .source_accounts
+                        .entry(k.clone())
+                        .or_insert_with(|| v.clone());
+                }
+                *slot = merged;
+            }
+        }
+        let synced_group_ids: HashSet<Uuid> =
+            self.workspace.hub.groups.iter().map(|g| g.id).collect();
+        for g in latest.hub.groups {
+            if !synced_group_ids.contains(&g.id) {
+                self.workspace.hub.groups.push(g);
+            }
+        }
+        let synced_filter_ids: HashSet<String> = self
+            .workspace
+            .smart_filters
+            .iter()
+            .map(|f| f.id.clone())
+            .collect();
+        for f in latest.smart_filters {
+            if !synced_filter_ids.contains(&f.id) {
+                self.workspace.smart_filters.push(f);
+            }
+        }
+    }
+
+    async fn run_sync_inner(
+        &mut self,
+        provider_filter: Option<&str>,
+        force: bool,
+    ) -> Result<CommandOutput, EngineError> {
+        self.reload()?;
+        let pre_sync_version = self.store.data_version()?;
+
+        if self.backup_settings.auto_backup_before_sync && !self.workspace.hub.contacts.is_empty() {
+            let _ = create_snapshot(
+                BackupProvider::Unified,
+                BackupReason::PreSync,
+                &self.workspace.hub.contacts,
+                &self.backup_settings,
+                Utc::now(),
+            );
+        }
+
+        let mut creds = self.credentials.load_all()?;
+        let refresh_errors = self
+            .refresh_expired_oauth_creds(provider_filter, &mut creds)
+            .await;
+        let effective_connectors = self.build_sync_connectors_and_creds(&mut creds);
+
+        let report = self
+            .sync_engine
+            .sync_with_connectors(
+                &mut self.workspace.hub,
+                &effective_connectors,
+                &creds,
+                SyncRunParams {
+                    provider_filter,
+                    force,
+                    now: Utc::now(),
+                },
+            )
+            .await?;
+
+        if self.store.data_version()? != pre_sync_version
+            && let Ok(latest) = self.store.load_workspace()
+        {
+            self.merge_concurrent_local_edits(latest);
+        }
+
+        for acc in &mut self.workspace.hub.accounts {
+            if let Some(err) = refresh_errors.get(&acc.id) {
+                acc.last_error = Some(err.clone());
+            } else if let Some(acc_report) = report.accounts.get(&acc.id) {
+                acc.last_error = acc_report.error.clone();
+            }
+        }
+        self.persist()?;
+        self.record_activity(
+            "sync",
+            "sync_completed",
+            &format!(
+                "Synced {} account(s): {} pulled, {} pushed, {} conflicts",
+                report.active_accounts, report.pulled, report.pushed, report.conflicts
+            ),
+            provider_filter.unwrap_or("all"),
+            Vec::new(),
+        );
+        Ok(CommandOutput::SyncResult(Box::new(report)))
     }
 
     fn list_contacts(
@@ -521,7 +685,7 @@ impl Engine {
         contact.updated_at = Some(Utc::now());
         for acc in &self.workspace.hub.accounts {
             if acc.enabled && acc.sync_direction.pushes() {
-                let key = acc.provider.as_key().to_owned();
+                let key = acc.id.trim().to_ascii_lowercase();
                 if !contact.create_in_providers.contains(&key) {
                     contact.create_in_providers.push(key);
                 }
@@ -1060,7 +1224,7 @@ impl Engine {
                 .accounts
                 .iter()
                 .filter(|a| a.enabled && a.sync_direction.pushes())
-                .map(|a| a.provider.as_key().to_owned())
+                .map(|a| a.id.trim().to_ascii_lowercase())
                 .collect();
             for c in &mut self.workspace.hub.contacts {
                 c.create_in_providers = push_keys.clone();
@@ -1150,10 +1314,18 @@ impl Engine {
             }
         }
 
+        let push_keys: Vec<String> = self
+            .workspace
+            .hub
+            .accounts
+            .iter()
+            .filter(|a| a.enabled && a.sync_direction.pushes())
+            .map(|a| a.id.trim().to_ascii_lowercase())
+            .collect();
         let mut imported = 0usize;
         let mut skipped = 0usize;
         for raw in parsed {
-            let cand = CanonicalContact::from_parsed(raw, now);
+            let mut cand = CanonicalContact::from_parsed(raw, now);
             let email_dup = cand
                 .emails
                 .iter()
@@ -1184,6 +1356,7 @@ impl Engine {
             if !cname.is_empty() && cname != "unknown" {
                 existing_names.push(cname);
             }
+            cand.create_in_providers = push_keys.clone();
             self.workspace.hub.contacts.push(cand);
             imported += 1;
         }

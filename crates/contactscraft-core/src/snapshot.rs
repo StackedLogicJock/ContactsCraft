@@ -52,7 +52,11 @@ pub fn filter_contacts_for_provider(
     let key = provider.as_dir_name();
     contacts
         .iter()
-        .filter(|c| c.links.contains_key(key) || c.source_accounts.contains_key(key))
+        .filter(|c| {
+            c.links.contains_key(key)
+                || c.source_accounts.contains_key(key)
+                || c.links.values().any(|link| link.provider.as_key() == key)
+        })
         .collect()
 }
 

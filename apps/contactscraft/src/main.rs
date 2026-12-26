@@ -95,11 +95,12 @@ impl DesktopShell {
                 }
                 BackgroundSyncEvent::Completed(msg) => {
                     self.app.set_sync_running(false);
-                    self.app.refresh();
+                    self.app.reload();
                     self.app.notify(msg);
                 }
                 BackgroundSyncEvent::Error(err) => {
                     self.app.set_sync_running(false);
+                    self.app.reload();
                     self.app.notify(err);
                 }
                 BackgroundSyncEvent::OpenUrl(url) => {
@@ -107,7 +108,7 @@ impl DesktopShell {
                 }
                 BackgroundSyncEvent::OAuthCompleted(message) => {
                     self.app.set_oauth_in_progress(None);
-                    self.app.refresh();
+                    self.app.reload();
                     self.app.notify(message);
                 }
                 BackgroundSyncEvent::OAuthFailed(err) => {
@@ -189,8 +190,9 @@ fn main() -> ExitCode {
     let result = eframe::run_native(
         "ContactsCraft",
         options,
-        Box::new(move |_cc| {
-            let bg_sync = BackgroundSyncHandle::spawn(db_path, backup_dir, creds_path);
+        Box::new(move |cc| {
+            let bg_sync =
+                BackgroundSyncHandle::spawn(db_path, backup_dir, creds_path, cc.egui_ctx.clone());
             let tray = DesktopTray::try_new();
             Ok(Box::new(DesktopShell {
                 app: ContactsCraftApp::new(engine),

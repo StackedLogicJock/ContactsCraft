@@ -625,3 +625,439 @@ fn v1_provider_icloud_serde_canonical_and_alias() -> Result<(), Box<dyn std::err
     );
     Ok(())
 }
+
+struct FlexibleMockClient {
+    provider: ProviderKind,
+    pull_records: Vec<RemoteContactRecord>,
+    push_response: PushResult,
+    delete_response: bool,
+    pushes: Arc<Mutex<Vec<String>>>,
+    deletes: Arc<Mutex<Vec<String>>>,
+}
+
+impl ProviderClient for FlexibleMockClient {
+    fn provider(&self) -> ProviderKind {
+        self.provider
+    }
+
+    fn pull<'a>(
+        &'a self,
+        _creds: &'a ProviderCredentials,
+        _sync_token: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PullResult, SyncError>> {
+        let records = self.pull_records.clone();
+        Box::pin(async move {
+            Ok(PullResult {
+                records,
+                ..PullResult::default()
+            })
+        })
+    }
+
+    fn push<'a>(
+        &'a self,
+        _creds: &'a ProviderCredentials,
+        contact: &'a CanonicalContact,
+        _existing_link: Option<&'a ProviderLink>,
+        _existing_remote: &'a [RemoteContactRecord],
+        _group_names: &'a [String],
+    ) -> BoxFuture<'a, Result<PushResult, SyncError>> {
+        if let Ok(mut g) = self.pushes.lock() {
+            g.push(contact.first_name.clone());
+        }
+        let resp = self.push_response.clone();
+        Box::pin(async move { Ok(resp) })
+    }
+
+    fn delete_contact<'a>(
+        &'a self,
+        _creds: &'a ProviderCredentials,
+        remote_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, SyncError>> {
+        if let Ok(mut g) = self.deletes.lock() {
+            g.push(remote_id.to_owned());
+        }
+        let ok = self.delete_response;
+        Box::pin(async move { Ok(ok) })
+    }
+}
+
+#[tokio::test]
+async fn local_wins_push_preserves_edit_and_readonly_links()
+-> Result<(), Box<dyn std::error::Error>> {
+    let now = Utc::now();
+    let older = now - chrono::Duration::hours(2);
+    let newer = now - chrono::Duration::minutes(5);
+    let pushes = Arc::new(Mutex::new(Vec::new()));
+    let client = Arc::new(FlexibleMockClient {
+        provider: ProviderKind::Google,
+        pull_records: vec![RemoteContactRecord {
+            provider: Some(ProviderKind::Google),
+            remote_id: "people/42".to_owned(),
+            etag: Some("etag-new".to_owned()),
+            first_name: "RemoteName".to_owned(),
+            last_name: "Old".to_owned(),
+            emails: vec![EmailEntry {
+                label: "Work".to_owned(),
+                email: "alice@example.org".to_owned(),
+            }],
+            updated_at: Some(older),
+            ..RemoteContactRecord::default()
+        }],
+        push_response: PushResult {
+            remote_id: "people/42".to_owned(),
+            etag: Some("etag-after".to_owned()),
+            raw_vcard: None,
+            conflict: false,
+            synced_avatar_hash: None,
+            skipped: false,
+            skip_reason: None,
+            metadata: BTreeMap::new(),
+        },
+        delete_response: true,
+        pushes: Arc::clone(&pushes),
+        deletes: Arc::new(Mutex::new(Vec::new())),
+    });
+
+    let mut local = CanonicalContact {
+        id: Uuid::new_v4(),
+        first_name: "LocalWins".to_owned(),
+        last_name: "Edit".to_owned(),
+        emails: vec![EmailEntry {
+            label: "Work".to_owned(),
+            email: "alice@example.org".to_owned(),
+        }],
+        updated_at: Some(newer),
+        last_pushed_at: Some(older),
+        ..CanonicalContact::default()
+    };
+    local.links.insert(
+        "google-1".to_owned(),
+        ProviderLink {
+            provider: ProviderKind::Google,
+            remote_id: "people/42".to_owned(),
+            etag: Some("etag-old".to_owned()),
+            last_synced_hash: Some("stale".to_owned()),
+            last_synced_avatar_hash: None,
+            last_pushed_photo_hash: None,
+            last_pushed_at: Some(older),
+            raw_vcard: None,
+            read_only: false,
+            read_only_reason: None,
+            metadata: BTreeMap::new(),
+        },
+    );
+
+    let mut state = HubState {
+        accounts: vec![AccountConfig {
+            id: "google-1".to_owned(),
+            name: "Google".to_owned(),
+            provider: ProviderKind::Google,
+            enabled: true,
+            sync_direction: SyncDirection::TwoWay,
+            auto_sync_minutes: 15,
+            account_profile: AccountProfile::All,
+            scoped_groups: Vec::new(),
+            last_error: None,
+        }],
+        contacts: vec![local],
+        ..HubState::default()
+    };
+    let mut connectors: HashMap<String, Arc<dyn ProviderClient>> = HashMap::new();
+    connectors.insert("google-1".to_owned(), client);
+    let mut creds = HashMap::new();
+    creds.insert("google-1".to_owned(), oauth_creds());
+
+    let engine = HubSyncEngine::new();
+    let report = engine
+        .sync_with_connectors(
+            &mut state,
+            &connectors,
+            &creds,
+            SyncRunParams {
+                provider_filter: None,
+                force: false,
+                now,
+            },
+        )
+        .await?;
+    assert_eq!(state.contacts[0].first_name, "LocalWins");
+    assert_eq!(report.pushed, 1);
+    assert_eq!(
+        *pushes.lock().map_err(|e| e.to_string())?,
+        vec!["LocalWins"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pre_pull_deletion_and_tombstone_prevents_resurrection()
+-> Result<(), Box<dyn std::error::Error>> {
+    let deletes = Arc::new(Mutex::new(Vec::new()));
+    let client = Arc::new(FlexibleMockClient {
+        provider: ProviderKind::Google,
+        pull_records: vec![RemoteContactRecord {
+            provider: Some(ProviderKind::Google),
+            remote_id: "people/deleted".to_owned(),
+            first_name: "Ghost".to_owned(),
+            last_name: "User".to_owned(),
+            ..RemoteContactRecord::default()
+        }],
+        push_response: PushResult {
+            remote_id: "people/unused".to_owned(),
+            etag: None,
+            raw_vcard: None,
+            conflict: false,
+            synced_avatar_hash: None,
+            skipped: false,
+            skip_reason: None,
+            metadata: BTreeMap::new(),
+        },
+        delete_response: true,
+        pushes: Arc::new(Mutex::new(Vec::new())),
+        deletes: Arc::clone(&deletes),
+    });
+
+    let mut provider_ids = BTreeMap::new();
+    provider_ids.insert("google-1".to_owned(), "people/deleted".to_owned());
+    let mut state = HubState {
+        accounts: vec![AccountConfig {
+            id: "google-1".to_owned(),
+            name: "Google".to_owned(),
+            provider: ProviderKind::Google,
+            enabled: true,
+            sync_direction: SyncDirection::TwoWay,
+            auto_sync_minutes: 15,
+            account_profile: AccountProfile::All,
+            scoped_groups: Vec::new(),
+            last_error: None,
+        }],
+        deleted_contacts: vec![contactscraft_core::DeletedContactTombstone {
+            contact_id: Uuid::new_v4().to_string(),
+            display_name: Some("Ghost User".to_owned()),
+            first_name: Some("Ghost".to_owned()),
+            last_name: Some("User".to_owned()),
+            company: None,
+            emails: Vec::new(),
+            phones: Vec::new(),
+            provider_ids,
+            links: BTreeMap::new(),
+            deleted_provider_ids: BTreeMap::new(),
+            deleted_at: Utc::now(),
+            snapshot: None,
+        }],
+        ..HubState::default()
+    };
+
+    let mut connectors: HashMap<String, Arc<dyn ProviderClient>> = HashMap::new();
+    connectors.insert("google-1".to_owned(), client);
+    let mut creds = HashMap::new();
+    creds.insert("google-1".to_owned(), oauth_creds());
+
+    let report = HubSyncEngine::new()
+        .sync_with_connectors(
+            &mut state,
+            &connectors,
+            &creds,
+            SyncRunParams {
+                provider_filter: None,
+                force: false,
+                now: Utc::now(),
+            },
+        )
+        .await?;
+    assert_eq!(report.deleted, 1);
+    assert!(state.contacts.is_empty());
+    assert_eq!(
+        *deletes.lock().map_err(|e| e.to_string())?,
+        vec!["people/deleted"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_account_same_provider_pushes_to_both_accounts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let p1 = Arc::new(Mutex::new(Vec::new()));
+    let p2 = Arc::new(Mutex::new(Vec::new()));
+    let c1 = Arc::new(FlexibleMockClient {
+        provider: ProviderKind::Google,
+        pull_records: Vec::new(),
+        push_response: PushResult {
+            remote_id: "people/a".to_owned(),
+            etag: Some("e1".to_owned()),
+            raw_vcard: None,
+            conflict: false,
+            synced_avatar_hash: None,
+            skipped: false,
+            skip_reason: None,
+            metadata: BTreeMap::new(),
+        },
+        delete_response: true,
+        pushes: Arc::clone(&p1),
+        deletes: Arc::new(Mutex::new(Vec::new())),
+    });
+    let c2 = Arc::new(FlexibleMockClient {
+        provider: ProviderKind::Google,
+        pull_records: Vec::new(),
+        push_response: PushResult {
+            remote_id: "people/b".to_owned(),
+            etag: Some("e2".to_owned()),
+            raw_vcard: None,
+            conflict: false,
+            synced_avatar_hash: None,
+            skipped: false,
+            skip_reason: None,
+            metadata: BTreeMap::new(),
+        },
+        delete_response: true,
+        pushes: Arc::clone(&p2),
+        deletes: Arc::new(Mutex::new(Vec::new())),
+    });
+
+    let mut state = HubState {
+        accounts: vec![
+            AccountConfig {
+                id: "google-a".to_owned(),
+                name: "Google A".to_owned(),
+                provider: ProviderKind::Google,
+                enabled: true,
+                sync_direction: SyncDirection::TwoWay,
+                auto_sync_minutes: 15,
+                account_profile: AccountProfile::All,
+                scoped_groups: Vec::new(),
+                last_error: None,
+            },
+            AccountConfig {
+                id: "google-b".to_owned(),
+                name: "Google B".to_owned(),
+                provider: ProviderKind::Google,
+                enabled: true,
+                sync_direction: SyncDirection::TwoWay,
+                auto_sync_minutes: 15,
+                account_profile: AccountProfile::All,
+                scoped_groups: Vec::new(),
+                last_error: None,
+            },
+        ],
+        contacts: vec![CanonicalContact {
+            id: Uuid::new_v4(),
+            first_name: "Shared".to_owned(),
+            last_name: "Person".to_owned(),
+            create_in_providers: vec!["google".to_owned()],
+            ..CanonicalContact::default()
+        }],
+        ..HubState::default()
+    };
+    let mut connectors: HashMap<String, Arc<dyn ProviderClient>> = HashMap::new();
+    connectors.insert("google-a".to_owned(), c1);
+    connectors.insert("google-b".to_owned(), c2);
+    let mut creds = HashMap::new();
+    creds.insert("google-a".to_owned(), oauth_creds());
+    creds.insert("google-b".to_owned(), oauth_creds());
+
+    let report = HubSyncEngine::new()
+        .sync_with_connectors(
+            &mut state,
+            &connectors,
+            &creds,
+            SyncRunParams {
+                provider_filter: None,
+                force: false,
+                now: Utc::now(),
+            },
+        )
+        .await?;
+    assert_eq!(report.pushed, 2);
+    assert_eq!(p1.lock().map_err(|e| e.to_string())?.len(), 1);
+    assert_eq!(p2.lock().map_err(|e| e.to_string())?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn push_conflict_and_readonly_delete_false_handled_properly()
+-> Result<(), Box<dyn std::error::Error>> {
+    let client = Arc::new(FlexibleMockClient {
+        provider: ProviderKind::MacOs,
+        pull_records: Vec::new(),
+        push_response: PushResult {
+            remote_id: "cn-1".to_owned(),
+            etag: None,
+            raw_vcard: None,
+            conflict: true,
+            synced_avatar_hash: None,
+            skipped: false,
+            skip_reason: None,
+            metadata: BTreeMap::new(),
+        },
+        delete_response: false,
+        pushes: Arc::new(Mutex::new(Vec::new())),
+        deletes: Arc::new(Mutex::new(Vec::new())),
+    });
+
+    let mut provider_ids = BTreeMap::new();
+    provider_ids.insert("macos-local".to_owned(), "cn-ro".to_owned());
+    let mut state = HubState {
+        accounts: vec![AccountConfig {
+            id: "macos-local".to_owned(),
+            name: "Local macOS Contacts".to_owned(),
+            provider: ProviderKind::MacOs,
+            enabled: true,
+            sync_direction: SyncDirection::TwoWay,
+            auto_sync_minutes: 15,
+            account_profile: AccountProfile::All,
+            scoped_groups: Vec::new(),
+            last_error: None,
+        }],
+        contacts: vec![CanonicalContact {
+            id: Uuid::new_v4(),
+            first_name: "Conflict".to_owned(),
+            last_name: "Card".to_owned(),
+            create_in_providers: vec!["macos-local".to_owned()],
+            ..CanonicalContact::default()
+        }],
+        deleted_contacts: vec![contactscraft_core::DeletedContactTombstone {
+            contact_id: Uuid::new_v4().to_string(),
+            display_name: Some("RO".to_owned()),
+            first_name: Some("RO".to_owned()),
+            last_name: None,
+            company: None,
+            emails: Vec::new(),
+            phones: Vec::new(),
+            provider_ids,
+            links: BTreeMap::new(),
+            deleted_provider_ids: BTreeMap::new(),
+            deleted_at: Utc::now(),
+            snapshot: None,
+        }],
+        ..HubState::default()
+    };
+
+    let mut connectors: HashMap<String, Arc<dyn ProviderClient>> = HashMap::new();
+    connectors.insert("macos-local".to_owned(), client);
+    let mut creds = HashMap::new();
+    creds.insert("macos-local".to_owned(), ProviderCredentials::LocalOs);
+
+    let report = HubSyncEngine::new()
+        .sync_with_connectors(
+            &mut state,
+            &connectors,
+            &creds,
+            SyncRunParams {
+                provider_filter: None,
+                force: false,
+                now: Utc::now(),
+            },
+        )
+        .await?;
+    assert_eq!(report.conflicts, 1);
+    assert_eq!(report.pushed, 0);
+    assert_eq!(report.deleted, 0);
+    assert_eq!(report.accounts["macos-local"].skipped, 1);
+    assert!(
+        state.deleted_contacts[0]
+            .provider_ids
+            .contains_key("macos-local")
+    );
+    Ok(())
+}

@@ -136,6 +136,14 @@ impl ContactsCraftApp {
         Ok(out)
     }
 
+    /// Reload workspace state from SQLite and refresh all cached view snapshots.
+    pub fn reload(&mut self) {
+        if let Err(err) = self.engine.reload() {
+            self.state.live_status = err.to_string();
+        }
+        self.refresh();
+    }
+
     /// Reload all cached view snapshots from the command-first engine.
     pub fn refresh(&mut self) {
         if let Ok(CommandOutput::Contacts { contacts }) =

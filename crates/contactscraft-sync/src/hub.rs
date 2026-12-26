@@ -1,7 +1,8 @@
 //! 3-way baseline `HubSyncEngine` with single-flight lock, echo suppression,
-//! mass-deletion safety guard, and account scoping.
+//! pre-pull deletions, tombstone non-resurrection, mass-deletion safety guard,
+//! conflict reporting, and multi-account scoping.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -15,8 +16,8 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::types::{
-    AccountSyncReport, ProviderClient, ProviderCredentials, PullResult, RemoteContactRecord,
-    SyncCycleReport, SyncError,
+    AccountSyncReport, ProviderClient, ProviderCredentials, PullResult, PushResult,
+    RemoteContactRecord, SyncCycleReport, SyncError,
 };
 
 /// Mutable canonical state synchronized by `HubSyncEngine`.
@@ -111,6 +112,27 @@ fn find_matching_contact_idx(
     })
 }
 
+fn is_remote_id_tombstoned(
+    deleted: &[DeletedContactTombstone],
+    link_key: &str,
+    provider_key: &str,
+    remote_id: &str,
+) -> bool {
+    if remote_id.trim().is_empty() {
+        return false;
+    }
+    deleted.iter().any(|tomb| {
+        tomb.provider_ids.get(link_key).map(String::as_str) == Some(remote_id)
+            || tomb.provider_ids.get(provider_key).map(String::as_str) == Some(remote_id)
+            || tomb.deleted_provider_ids.get(link_key).map(String::as_str) == Some(remote_id)
+            || tomb
+                .deleted_provider_ids
+                .get(provider_key)
+                .map(String::as_str)
+                == Some(remote_id)
+    })
+}
+
 fn is_baseline_unchanged(
     existing: &ProviderLink,
     matched: &CanonicalContact,
@@ -146,12 +168,14 @@ fn is_baseline_unchanged(
         && avatar_unchanged
 }
 
+/// Apply remote fields to `target`. Returns `true` when remote won and was applied,
+/// or `false` when local state won and should be pushed back in Phase 3.
 fn merge_remote_record(
     target: &mut CanonicalContact,
     rec: &RemoteContactRecord,
     provider: ProviderKind,
     existing_link: Option<&ProviderLink>,
-) {
+) -> bool {
     let link_pushed = existing_link
         .and_then(|l| l.last_pushed_at)
         .or(target.last_pushed_at);
@@ -164,7 +188,7 @@ fn merge_remote_record(
         _ => provider_priority(ProviderKind::Local) > provider_priority(provider) && unpushed_local,
     };
     if local_wins {
-        return;
+        return false;
     }
 
     if !rec.first_name.trim().is_empty() {
@@ -200,22 +224,51 @@ fn merge_remote_record(
     if let Some(ts) = rec.updated_at {
         target.updated_at = Some(ts);
     }
+    true
 }
 
 fn count_planned_deletions(state: &HubState, pulls: &BTreeMap<String, PullResult>) -> usize {
     let mut count = 0usize;
-    for (link_key, pull) in pulls {
-        for rid in &pull.deleted_remote_ids {
-            for c in &state.contacts {
-                let matches = c.links.get(link_key).is_some_and(|l| &l.remote_id == rid)
-                    || c.source_accounts.get(link_key).is_some_and(|id| id == rid);
-                if matches && !c.pinned && c.links.len() <= 1 {
-                    count += 1;
+    for contact in &state.contacts {
+        if contact.pinned {
+            continue;
+        }
+        let mut all_keys: HashSet<&str> = contact.links.keys().map(String::as_str).collect();
+        all_keys.extend(contact.source_accounts.keys().map(String::as_str));
+        let mut removed_keys: HashSet<&str> = HashSet::new();
+
+        for (link_key, pull) in pulls {
+            for rid in &pull.deleted_remote_ids {
+                let matches = contact
+                    .links
+                    .get(link_key)
+                    .is_some_and(|l| &l.remote_id == rid)
+                    || contact
+                        .source_accounts
+                        .get(link_key)
+                        .is_some_and(|id| id == rid);
+                if matches {
+                    removed_keys.insert(link_key.as_str());
                 }
             }
         }
+        if !removed_keys.is_empty() && removed_keys.len() >= all_keys.len() {
+            count += 1;
+        }
     }
     count
+}
+
+fn clear_provider_queue_flags(
+    list: &mut Vec<String>,
+    link_key: &str,
+    provider_key: &str,
+    clear_generic_provider_key: bool,
+) {
+    list.retain(|entry| {
+        let low = entry.trim().to_ascii_lowercase();
+        low != link_key && !(clear_generic_provider_key && low == provider_key)
+    });
 }
 
 fn apply_pull_result(
@@ -227,6 +280,7 @@ fn apply_pull_result(
 ) {
     let link_key = account.id.trim().to_ascii_lowercase();
     let provider = account.provider;
+    let provider_key = provider.as_key();
 
     for rid in &pull.deleted_remote_ids {
         let mut remaining = Vec::with_capacity(state.contacts.len());
@@ -249,7 +303,14 @@ fn apply_pull_result(
     }
 
     for rec in &pull.records {
-        if rec.deleted {
+        if rec.deleted
+            || is_remote_id_tombstoned(
+                &state.deleted_contacts,
+                &link_key,
+                provider_key,
+                &rec.remote_id,
+            )
+        {
             continue;
         }
         let candidate = remote_to_canonical(rec, now);
@@ -278,33 +339,44 @@ fn apply_pull_result(
             }
 
             let prev_link = matched.links.get(&link_key).cloned();
-            merge_remote_record(matched, rec, provider, prev_link.as_ref());
+            let remote_applied = merge_remote_record(matched, rec, provider, prev_link.as_ref());
             let mut metadata = prev_link
                 .as_ref()
                 .map(|l| l.metadata.clone())
                 .unwrap_or_default();
             metadata.insert("last_synced_remote_hash".to_owned(), remote_content_hash);
+
+            let baseline_hash = if remote_applied {
+                compute_contact_hash(matched)
+            } else {
+                // Local edits won: keep the remote baseline hash so Phase 3 pushes local state.
+                remote_hash.clone()
+            };
+            let prev_avatar = prev_link
+                .as_ref()
+                .and_then(|l| l.last_synced_avatar_hash.clone());
             let link = ProviderLink {
                 provider,
                 remote_id: rec.remote_id.clone(),
                 etag: rec.etag.clone(),
-                last_synced_hash: Some(compute_contact_hash(matched)),
-                last_synced_avatar_hash: rec
-                    .avatar_hash
-                    .clone()
-                    .or_else(|| prev_link.and_then(|l| l.last_synced_avatar_hash)),
-                last_pushed_photo_hash: None,
-                last_pushed_at: Some(now),
+                last_synced_hash: Some(baseline_hash),
+                last_synced_avatar_hash: rec.avatar_hash.clone().or(prev_avatar),
+                last_pushed_photo_hash: prev_link
+                    .as_ref()
+                    .and_then(|l| l.last_pushed_photo_hash.clone()),
+                last_pushed_at: prev_link.as_ref().and_then(|l| l.last_pushed_at),
                 raw_vcard: rec.raw_vcard.clone(),
-                read_only: false,
-                read_only_reason: None,
+                read_only: prev_link.as_ref().is_some_and(|l| l.read_only),
+                read_only_reason: prev_link.as_ref().and_then(|l| l.read_only_reason.clone()),
                 metadata,
             };
             matched.links.insert(link_key.clone(), link);
             matched
                 .source_accounts
                 .insert(link_key.clone(), rec.remote_id.clone());
-            report.pulled += 1;
+            if remote_applied {
+                report.pulled += 1;
+            }
         } else {
             let mut created = candidate;
             let mut metadata = BTreeMap::new();
@@ -318,7 +390,7 @@ fn apply_pull_result(
                     last_synced_hash: Some(remote_hash),
                     last_synced_avatar_hash: rec.avatar_hash.clone(),
                     last_pushed_photo_hash: None,
-                    last_pushed_at: Some(now),
+                    last_pushed_at: None,
                     raw_vcard: rec.raw_vcard.clone(),
                     read_only: false,
                     read_only_reason: None,
@@ -351,7 +423,8 @@ fn record_skipped_push(
     contact: &mut CanonicalContact,
     acc: &AccountConfig,
     link_key: &str,
-    res: crate::types::PushResult,
+    clear_generic: bool,
+    res: PushResult,
 ) {
     let Some(reason) = res.skip_reason else {
         return;
@@ -377,14 +450,57 @@ fn record_skipped_push(
             },
         );
     }
-    contact.dirty_providers.retain(|p| {
-        let low = p.to_ascii_lowercase();
-        low != link_key && low != acc.provider.as_key()
-    });
-    contact.create_in_providers.retain(|p| {
-        let low = p.to_ascii_lowercase();
-        low != link_key && low != acc.provider.as_key()
-    });
+    let pkey = acc.provider.as_key();
+    clear_provider_queue_flags(&mut contact.dirty_providers, link_key, pkey, clear_generic);
+    clear_provider_queue_flags(
+        &mut contact.create_in_providers,
+        link_key,
+        pkey,
+        clear_generic,
+    );
+}
+
+fn record_push_success(
+    contact: &mut CanonicalContact,
+    acc: &AccountConfig,
+    link_key: &str,
+    clear_generic: bool,
+    now: DateTime<Utc>,
+    res: PushResult,
+) {
+    let new_hash = compute_contact_hash(contact);
+    let av_hash = res
+        .synced_avatar_hash
+        .clone()
+        .or_else(|| contact.avatar_hash.clone());
+    contact.links.insert(
+        link_key.to_owned(),
+        ProviderLink {
+            provider: acc.provider,
+            remote_id: res.remote_id.clone(),
+            etag: res.etag,
+            last_synced_hash: Some(new_hash),
+            last_synced_avatar_hash: av_hash.clone(),
+            last_pushed_photo_hash: av_hash,
+            last_pushed_at: Some(now),
+            raw_vcard: res.raw_vcard,
+            read_only: false,
+            read_only_reason: None,
+            metadata: res.metadata,
+        },
+    );
+    contact
+        .source_accounts
+        .insert(link_key.to_owned(), res.remote_id);
+    contact.last_pushed_at = Some(now);
+    let pkey = acc.provider.as_key();
+    clear_provider_queue_flags(&mut contact.dirty_providers, link_key, pkey, clear_generic);
+    clear_provider_queue_flags(
+        &mut contact.create_in_providers,
+        link_key,
+        pkey,
+        clear_generic,
+    );
 }
 
 fn should_push_contact(
@@ -397,8 +513,7 @@ fn should_push_contact(
     }
     let link_key = account.id.trim().to_ascii_lowercase();
     let provider_key = account.provider.as_key();
-    let existing = contact.links.get(&link_key);
-    if let Some(link) = existing {
+    if let Some(link) = contact.links.get(&link_key) {
         if link.read_only {
             return false;
         }
@@ -419,6 +534,139 @@ fn should_push_contact(
             let low = k.trim().to_ascii_lowercase();
             low == provider_key || low == link_key
         })
+}
+
+fn provider_account_counts(accounts: &[AccountConfig]) -> HashMap<ProviderKind, usize> {
+    let mut counts = HashMap::new();
+    for acc in accounts {
+        *counts.entry(acc.provider).or_insert(0) += 1;
+    }
+    counts
+}
+
+async fn execute_pre_pull_deletions(
+    state: &mut HubState,
+    active_accounts: &[AccountConfig],
+    connectors: &HashMap<String, Arc<dyn ProviderClient>>,
+    credentials: &HashMap<String, ProviderCredentials>,
+    report: &mut SyncCycleReport,
+) {
+    let counts = provider_account_counts(&state.accounts);
+    for acc in active_accounts {
+        if !acc.sync_direction.pushes() {
+            continue;
+        }
+        let (Some(client), Some(creds)) = (connectors.get(&acc.id), credentials.get(&acc.id))
+        else {
+            continue;
+        };
+        let link_key = acc.id.trim().to_ascii_lowercase();
+        let pkey = acc.provider.as_key();
+        let clear_generic = counts.get(&acc.provider).copied().unwrap_or(0) <= 1;
+
+        for dg in &mut state.deleted_groups {
+            if let Some(rid) = dg
+                .remote_ids
+                .get(&link_key)
+                .or_else(|| dg.remote_ids.get(pkey))
+                .cloned()
+                && client.delete_group(creds, &rid).await.is_ok()
+            {
+                dg.remote_ids.remove(&link_key);
+                if clear_generic {
+                    dg.remote_ids.remove(pkey);
+                }
+                dg.deleted_provider_ids.insert(link_key.clone(), rid);
+            }
+        }
+
+        let acc_report =
+            report
+                .accounts
+                .entry(acc.id.clone())
+                .or_insert_with(|| AccountSyncReport {
+                    account_id: acc.id.clone(),
+                    ..AccountSyncReport::default()
+                });
+        for tomb in &mut state.deleted_contacts {
+            let Some(rid) = tomb
+                .provider_ids
+                .get(&link_key)
+                .or_else(|| tomb.provider_ids.get(pkey))
+                .cloned()
+            else {
+                continue;
+            };
+            match client.delete_contact(creds, &rid).await {
+                Ok(true) => {
+                    tomb.provider_ids.remove(&link_key);
+                    if clear_generic {
+                        tomb.provider_ids.remove(pkey);
+                    }
+                    tomb.deleted_provider_ids.insert(link_key.clone(), rid);
+                    acc_report.deleted += 1;
+                }
+                Ok(false) => {
+                    acc_report.skipped += 1;
+                }
+                Err(err) => {
+                    acc_report.error = Some(err.to_string());
+                }
+            }
+        }
+    }
+}
+
+struct PushAccountCtx<'a> {
+    acc: &'a AccountConfig,
+    client: &'a Arc<dyn ProviderClient>,
+    creds: &'a ProviderCredentials,
+    remote_snapshot: &'a [RemoteContactRecord],
+    clear_generic: bool,
+    now: DateTime<Utc>,
+}
+
+async fn execute_account_push(
+    state: &mut HubState,
+    ctx: PushAccountCtx<'_>,
+    acc_report: &mut AccountSyncReport,
+) {
+    let link_key = ctx.acc.id.trim().to_ascii_lowercase();
+    let groups_snapshot = state.groups.clone();
+    for contact in &mut state.contacts {
+        if !should_push_contact(contact, ctx.acc, &groups_snapshot) {
+            continue;
+        }
+        let existing_link = contact.links.get(&link_key).cloned();
+        let group_names = contact_group_names(contact, &groups_snapshot);
+        match ctx
+            .client
+            .push(
+                ctx.creds,
+                contact,
+                existing_link.as_ref(),
+                ctx.remote_snapshot,
+                &group_names,
+            )
+            .await
+        {
+            Ok(res) if res.skipped => {
+                acc_report.skipped += 1;
+                record_skipped_push(contact, ctx.acc, &link_key, ctx.clear_generic, res);
+            }
+            Ok(res) if res.conflict => {
+                acc_report.conflicts += 1;
+            }
+            Ok(res) => {
+                record_push_success(contact, ctx.acc, &link_key, ctx.clear_generic, ctx.now, res);
+                acc_report.pushed += 1;
+            }
+            Err(err) => {
+                acc_report.conflicts += 1;
+                acc_report.error = Some(err.to_string());
+            }
+        }
+    }
 }
 
 /// Parameters passed to `HubSyncEngine::sync_with_connectors`.
@@ -463,35 +711,28 @@ impl HubSyncEngine {
             ..SyncCycleReport::default()
         };
 
-        // Pre-pull: propagate deleted group tombstones on push-capable accounts.
-        for acc in &active_accounts {
-            if !acc.sync_direction.pushes() {
-                continue;
-            }
-            let Some(client) = connectors.get(&acc.id) else {
-                continue;
-            };
-            let Some(creds) = credentials.get(&acc.id) else {
-                continue;
-            };
-            for dg in &mut state.deleted_groups {
-                if let Some(rid) = dg.remote_ids.get(acc.provider.as_key()).cloned()
-                    && client.delete_group(creds, &rid).await.is_ok()
-                {
-                    dg.remote_ids.remove(acc.provider.as_key());
-                    dg.deleted_provider_ids
-                        .insert(acc.provider.as_key().to_owned(), rid);
-                }
-            }
-        }
+        // Pre-pull: execute outbound group and contact tombstones before pulling so locally
+        // deleted items cannot be resurrected.
+        execute_pre_pull_deletions(
+            state,
+            &active_accounts,
+            connectors,
+            credentials,
+            &mut report,
+        )
+        .await;
 
         // Phase 1: Pull from pull-capable accounts.
         let mut pull_results: BTreeMap<String, PullResult> = BTreeMap::new();
         for acc in &active_accounts {
-            let mut acc_report = AccountSyncReport {
-                account_id: acc.id.clone(),
-                ..AccountSyncReport::default()
-            };
+            let acc_report =
+                report
+                    .accounts
+                    .entry(acc.id.clone())
+                    .or_insert_with(|| AccountSyncReport {
+                        account_id: acc.id.clone(),
+                        ..AccountSyncReport::default()
+                    });
             if acc.sync_direction.pulls() {
                 match (connectors.get(&acc.id), credentials.get(&acc.id)) {
                     (Some(client), Some(creds)) => {
@@ -513,10 +754,9 @@ impl HubSyncEngine {
                     }
                 }
             }
-            report.accounts.insert(acc.id.clone(), acc_report);
         }
 
-        // Enforce mass-deletion guard BEFORE mutating state.
+        // Enforce mass-deletion guard BEFORE mutating state from pulls.
         let planned_deletions = count_planned_deletions(state, &pull_results);
         check_mass_deletion_guard(planned_deletions, params.force).map_err(|err| match err {
             contactscraft_core::CoreError::MassDeletionBlocked { planned, threshold } => {
@@ -535,7 +775,8 @@ impl HubSyncEngine {
             }
         }
 
-        // Phase 3: Push outbound mutations and deletions.
+        // Phase 3: Push outbound mutations.
+        let counts = provider_account_counts(&state.accounts);
         for acc in &active_accounts {
             if !acc.sync_direction.pushes() {
                 continue;
@@ -544,12 +785,12 @@ impl HubSyncEngine {
             else {
                 continue;
             };
-            let link_key = acc.id.trim().to_ascii_lowercase();
+            let key = acc.id.trim().to_ascii_lowercase();
             let remote_snapshot = pull_results
-                .get(&link_key)
+                .get(&key)
                 .map(|p| p.records.as_slice())
                 .unwrap_or(&[]);
-            let groups_snapshot = state.groups.clone();
+            let clear_generic = counts.get(&acc.provider).copied().unwrap_or(0) <= 1;
             let acc_report =
                 report
                     .accounts
@@ -558,86 +799,19 @@ impl HubSyncEngine {
                         account_id: acc.id.clone(),
                         ..AccountSyncReport::default()
                     });
-
-            for contact in &mut state.contacts {
-                if !should_push_contact(contact, acc, &groups_snapshot) {
-                    continue;
-                }
-                let existing_link = contact.links.get(&link_key).cloned();
-                let group_names = contact_group_names(contact, &groups_snapshot);
-                match client
-                    .push(
-                        creds,
-                        contact,
-                        existing_link.as_ref(),
-                        remote_snapshot,
-                        &group_names,
-                    )
-                    .await
-                {
-                    Ok(res) if res.skipped => {
-                        acc_report.skipped += 1;
-                        record_skipped_push(contact, acc, &link_key, res);
-                    }
-                    Ok(res) => {
-                        let new_hash = compute_contact_hash(contact);
-                        let av_hash = res
-                            .synced_avatar_hash
-                            .clone()
-                            .or_else(|| contact.avatar_hash.clone());
-                        contact.links.insert(
-                            link_key.clone(),
-                            ProviderLink {
-                                provider: acc.provider,
-                                remote_id: res.remote_id.clone(),
-                                etag: res.etag,
-                                last_synced_hash: Some(new_hash),
-                                last_synced_avatar_hash: av_hash.clone(),
-                                last_pushed_photo_hash: av_hash,
-                                last_pushed_at: Some(params.now),
-                                raw_vcard: res.raw_vcard,
-                                read_only: false,
-                                read_only_reason: None,
-                                metadata: res.metadata,
-                            },
-                        );
-                        contact
-                            .source_accounts
-                            .insert(link_key.clone(), res.remote_id);
-                        contact.last_pushed_at = Some(params.now);
-                        contact.dirty_providers.retain(|p| {
-                            let low = p.to_ascii_lowercase();
-                            low != link_key && low != acc.provider.as_key()
-                        });
-                        contact.create_in_providers.retain(|p| {
-                            let low = p.to_ascii_lowercase();
-                            low != link_key && low != acc.provider.as_key()
-                        });
-                        acc_report.pushed += 1;
-                    }
-                    Err(err) => {
-                        acc_report.conflicts += 1;
-                        acc_report.error = Some(err.to_string());
-                    }
-                }
-            }
-
-            for tomb in &mut state.deleted_contacts {
-                let Some(rid) = tomb
-                    .provider_ids
-                    .get(&link_key)
-                    .or_else(|| tomb.provider_ids.get(acc.provider.as_key()))
-                    .cloned()
-                else {
-                    continue;
-                };
-                if client.delete_contact(creds, &rid).await.is_ok() {
-                    tomb.provider_ids.remove(&link_key);
-                    tomb.provider_ids.remove(acc.provider.as_key());
-                    tomb.deleted_provider_ids.insert(link_key.clone(), rid);
-                    acc_report.deleted += 1;
-                }
-            }
+            execute_account_push(
+                state,
+                PushAccountCtx {
+                    acc,
+                    client,
+                    creds,
+                    remote_snapshot,
+                    clear_generic,
+                    now: params.now,
+                },
+                acc_report,
+            )
+            .await;
         }
 
         for acc_report in report.accounts.values() {

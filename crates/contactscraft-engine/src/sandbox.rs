@@ -1,5 +1,7 @@
 //! Canonicalized automation read/write root sandboxing (ArtCraft Rule 18).
 
+use std::ffi::OsString;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::commands::EngineError;
@@ -53,8 +55,8 @@ impl AutomationRoots {
         Ok(canon)
     }
 
-    /// Verify that `path` (or its existing parent directory when creating a new file) resolves
-    /// inside `write_root` with no parent-traversal escape.
+    /// Verify that `path` (or its deepest existing ancestor when creating nested directories or a
+    /// new file) resolves inside `write_root` without parent traversal or symlink escapes.
     pub fn check_write_path(&self, path: &Path) -> Result<PathBuf, EngineError> {
         let candidate = resolve_candidate(path, &self.write_root)?;
         if has_parent_dir_component(&candidate) {
@@ -64,7 +66,16 @@ impl AutomationRoots {
                 root: self.write_root.clone(),
             });
         }
-        if candidate.exists() {
+
+        // Check target itself without following symlinks so dangling symlinks are rejected.
+        if let Ok(meta) = fs::symlink_metadata(&candidate) {
+            if meta.file_type().is_symlink() {
+                return Err(EngineError::PathOutsideRoot {
+                    access: "write",
+                    path: path.to_path_buf(),
+                    root: self.write_root.clone(),
+                });
+            }
             let canon = candidate
                 .canonicalize()
                 .map_err(|source| EngineError::InvalidPath {
@@ -80,30 +91,51 @@ impl AutomationRoots {
             }
             return Ok(canon);
         }
-        let parent = candidate.parent().ok_or_else(|| EngineError::InvalidPath {
-            path: path.to_path_buf(),
-            reason: "path has no parent directory".to_owned(),
-        })?;
-        let file_name = candidate
-            .file_name()
-            .ok_or_else(|| EngineError::InvalidPath {
+
+        // Walk upward to the deepest existing ancestor, collecting clean relative tail names.
+        let mut cursor = candidate.as_path();
+        let mut tail: Vec<OsString> = Vec::new();
+        while fs::symlink_metadata(cursor).is_err() {
+            let Some(name) = cursor.file_name() else {
+                return Err(EngineError::InvalidPath {
+                    path: path.to_path_buf(),
+                    reason: "no existing ancestor directory found".to_owned(),
+                });
+            };
+            tail.push(name.to_os_string());
+            cursor = cursor.parent().ok_or_else(|| EngineError::InvalidPath {
                 path: path.to_path_buf(),
-                reason: "path has no file name".to_owned(),
+                reason: "path has no parent directory".to_owned(),
             })?;
-        let canon_parent = parent
-            .canonicalize()
-            .map_err(|source| EngineError::InvalidPath {
-                path: path.to_path_buf(),
-                reason: source.to_string(),
-            })?;
-        if !canon_parent.starts_with(&self.write_root) {
+        }
+
+        if fs::symlink_metadata(cursor).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(EngineError::PathOutsideRoot {
                 access: "write",
                 path: path.to_path_buf(),
                 root: self.write_root.clone(),
             });
         }
-        Ok(canon_parent.join(file_name))
+
+        let canon_ancestor = cursor
+            .canonicalize()
+            .map_err(|source| EngineError::InvalidPath {
+                path: path.to_path_buf(),
+                reason: source.to_string(),
+            })?;
+        if !canon_ancestor.starts_with(&self.write_root) {
+            return Err(EngineError::PathOutsideRoot {
+                access: "write",
+                path: path.to_path_buf(),
+                root: self.write_root.clone(),
+            });
+        }
+
+        let mut resolved = canon_ancestor;
+        for part in tail.into_iter().rev() {
+            resolved.push(part);
+        }
+        Ok(resolved)
     }
 }
 

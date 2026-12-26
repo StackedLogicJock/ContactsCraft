@@ -52,10 +52,24 @@ pub struct BackgroundSyncHandle {
     _worker: Option<JoinHandle<()>>,
 }
 
+fn emit_event(
+    tx: &Sender<BackgroundSyncEvent>,
+    egui_ctx: &eframe::egui::Context,
+    event: BackgroundSyncEvent,
+) {
+    let _ = tx.send(event);
+    egui_ctx.request_repaint();
+}
+
 impl BackgroundSyncHandle {
     /// Start the background sync worker targeting `db_path` and `backup_dir`.
     #[must_use]
-    pub fn spawn(db_path: PathBuf, backup_dir: PathBuf, creds_path: PathBuf) -> Self {
+    pub fn spawn(
+        db_path: PathBuf,
+        backup_dir: PathBuf,
+        creds_path: PathBuf,
+        egui_ctx: eframe::egui::Context,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<BackgroundSyncCommand>();
         let (evt_tx, evt_rx) = mpsc::channel::<BackgroundSyncEvent>();
 
@@ -66,9 +80,13 @@ impl BackgroundSyncHandle {
                     .enable_all()
                     .build()
                 else {
-                    let _ = evt_tx.send(BackgroundSyncEvent::Error(
-                        "failed starting background sync runtime".to_owned(),
-                    ));
+                    emit_event(
+                        &evt_tx,
+                        &egui_ctx,
+                        BackgroundSyncEvent::Error(
+                            "failed starting background sync runtime".to_owned(),
+                        ),
+                    );
                     return;
                 };
 
@@ -80,32 +98,32 @@ impl BackgroundSyncHandle {
                             break;
                         }
                         Ok(BackgroundSyncCommand::SyncNow { provider, force }) => {
-                            run_sync_once(
-                                &rt,
-                                &db_path,
-                                &backup_dir,
-                                &creds_path,
-                                provider,
-                                force,
-                                &evt_tx,
-                            );
+                            let ctx = SyncJobCtx {
+                                rt: &rt,
+                                db_path: &db_path,
+                                backup_dir: &backup_dir,
+                                creds_path: &creds_path,
+                                evt_tx: &evt_tx,
+                                egui_ctx: &egui_ctx,
+                            };
+                            run_sync_once(&ctx, provider, force);
                             last_auto_sync = Some(Utc::now());
                         }
                         Ok(BackgroundSyncCommand::StartOAuth(params)) => {
-                            run_oauth_once(&rt, &creds_path, params, &evt_tx);
+                            run_oauth_once(&rt, &creds_path, params, &evt_tx, &egui_ctx);
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if is_auto_sync_due(&db_path, &backup_dir, &creds_path, last_auto_sync)
                             {
-                                run_sync_once(
-                                    &rt,
-                                    &db_path,
-                                    &backup_dir,
-                                    &creds_path,
-                                    None,
-                                    false,
-                                    &evt_tx,
-                                );
+                                let ctx = SyncJobCtx {
+                                    rt: &rt,
+                                    db_path: &db_path,
+                                    backup_dir: &backup_dir,
+                                    creds_path: &creds_path,
+                                    evt_tx: &evt_tx,
+                                    egui_ctx: &egui_ctx,
+                                };
+                                run_sync_once(&ctx, None, false);
                                 last_auto_sync = Some(Utc::now());
                             }
                         }
@@ -186,15 +204,12 @@ fn run_oauth_once(
     creds_path: &Path,
     params: OAuthStartParams,
     evt_tx: &Sender<BackgroundSyncEvent>,
+    egui_ctx: &eframe::egui::Context,
 ) {
-    let result = rt.block_on(execute_oauth_flow(creds_path, &params, evt_tx));
+    let result = rt.block_on(execute_oauth_flow(creds_path, &params, evt_tx, egui_ctx));
     match result {
-        Ok(msg) => {
-            let _ = evt_tx.send(BackgroundSyncEvent::OAuthCompleted(msg));
-        }
-        Err(err) => {
-            let _ = evt_tx.send(BackgroundSyncEvent::OAuthFailed(err));
-        }
+        Ok(msg) => emit_event(evt_tx, egui_ctx, BackgroundSyncEvent::OAuthCompleted(msg)),
+        Err(err) => emit_event(evt_tx, egui_ctx, BackgroundSyncEvent::OAuthFailed(err)),
     }
 }
 
@@ -202,6 +217,7 @@ async fn execute_oauth_flow(
     creds_path: &Path,
     params: &OAuthStartParams,
     evt_tx: &Sender<BackgroundSyncEvent>,
+    egui_ctx: &eframe::egui::Context,
 ) -> Result<String, String> {
     let listener = LoopbackOAuthListener::bind()
         .await
@@ -226,7 +242,7 @@ async fn execute_oauth_flow(
         }
     };
 
-    let _ = evt_tx.send(BackgroundSyncEvent::OpenUrl(auth_url));
+    emit_event(evt_tx, egui_ctx, BackgroundSyncEvent::OpenUrl(auth_url));
     let redirect_uri = listener.redirect_uri().to_owned();
     let code = listener
         .wait_for_code(&pkce.state, Duration::from_secs(300))
@@ -259,29 +275,34 @@ async fn execute_oauth_flow(
     Ok(format!("Connected account {}", params.account_id))
 }
 
-fn run_sync_once(
-    rt: &tokio::runtime::Runtime,
-    db_path: &Path,
-    backup_dir: &Path,
-    creds_path: &Path,
-    provider: Option<String>,
-    force: bool,
-    evt_tx: &Sender<BackgroundSyncEvent>,
-) {
-    let _ = evt_tx.send(BackgroundSyncEvent::Started);
+struct SyncJobCtx<'a> {
+    rt: &'a tokio::runtime::Runtime,
+    db_path: &'a Path,
+    backup_dir: &'a Path,
+    creds_path: &'a Path,
+    evt_tx: &'a Sender<BackgroundSyncEvent>,
+    egui_ctx: &'a eframe::egui::Context,
+}
+
+fn run_sync_once(ctx: &SyncJobCtx<'_>, provider: Option<String>, force: bool) {
+    emit_event(ctx.evt_tx, ctx.egui_ctx, BackgroundSyncEvent::Started);
     let mut engine = match Engine::open(
-        db_path,
-        backup_dir.to_path_buf(),
+        ctx.db_path,
+        ctx.backup_dir.to_path_buf(),
         None,
-        Box::new(FileCredentialStore::new(creds_path.to_path_buf())),
+        Box::new(FileCredentialStore::new(ctx.creds_path.to_path_buf())),
     ) {
         Ok(e) => e,
         Err(err) => {
-            let _ = evt_tx.send(BackgroundSyncEvent::Error(err.to_string()));
+            emit_event(
+                ctx.evt_tx,
+                ctx.egui_ctx,
+                BackgroundSyncEvent::Error(err.to_string()),
+            );
             return;
         }
     };
-    let res = rt.block_on(engine.dispatch_async(Command::SyncRun {
+    let res = ctx.rt.block_on(engine.dispatch_async(Command::SyncRun {
         provider_filter: provider,
         force,
     }));
@@ -291,13 +312,25 @@ fn run_sync_once(
                 "Sync finished: {} pulled, {} pushed, {} conflicts",
                 report.pulled, report.pushed, report.conflicts
             );
-            let _ = evt_tx.send(BackgroundSyncEvent::Completed(msg));
+            emit_event(
+                ctx.evt_tx,
+                ctx.egui_ctx,
+                BackgroundSyncEvent::Completed(msg),
+            );
         }
         Ok(_) => {
-            let _ = evt_tx.send(BackgroundSyncEvent::Completed("Sync finished".to_owned()));
+            emit_event(
+                ctx.evt_tx,
+                ctx.egui_ctx,
+                BackgroundSyncEvent::Completed("Sync finished".to_owned()),
+            );
         }
         Err(err) => {
-            let _ = evt_tx.send(BackgroundSyncEvent::Error(err.to_string()));
+            emit_event(
+                ctx.evt_tx,
+                ctx.egui_ctx,
+                BackgroundSyncEvent::Error(err.to_string()),
+            );
         }
     }
 }

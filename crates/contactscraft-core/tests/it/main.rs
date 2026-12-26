@@ -540,3 +540,41 @@ fn provider_enum_serde_canonical_names_and_legacy_aliases() -> Result<(), Box<dy
     );
     Ok(())
 }
+
+#[test]
+fn snapshot_filters_contacts_by_link_provider_for_account_ids()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = make_temp_dir("snap_account_id")?;
+    let settings = BackupSettings {
+        retention_count: 5,
+        auto_backup_before_sync: true,
+        backup_dir: dir.clone(),
+    };
+    let mut c = make_contact("Morgan", "Lee", "morgan@example.org", "");
+    c.links.insert(
+        "google-1234abcd".to_owned(),
+        ProviderLink {
+            provider: ProviderKind::Google,
+            remote_id: "people/1".to_owned(),
+            etag: Some("e1".to_owned()),
+            last_synced_hash: None,
+            last_synced_avatar_hash: None,
+            last_pushed_photo_hash: None,
+            last_pushed_at: None,
+            raw_vcard: None,
+            read_only: false,
+            read_only_reason: None,
+            metadata: BTreeMap::new(),
+        },
+    );
+    let snap = create_snapshot(
+        BackupProvider::Google,
+        BackupReason::Manual,
+        &[c],
+        &settings,
+        fixed_now()?,
+    )?;
+    assert_eq!(snap.contact_count, 1);
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}

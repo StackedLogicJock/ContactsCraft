@@ -296,3 +296,151 @@ fn save_account_credentials_and_status_are_redacted() -> Result<(), Box<dyn std:
     assert!(events.iter().all(|e| !e.detail.contains(secret)));
     Ok(())
 }
+
+#[test]
+fn dual_engine_reload_and_no_stale_overwrite() -> Result<(), Box<dyn std::error::Error>> {
+    let base = make_temp_dir("dual_engine")?;
+    let db_path = base.join("hub.db");
+    let backup_dir = base.join("backups");
+
+    let mut ui_engine = Engine::open(
+        &db_path,
+        backup_dir.clone(),
+        None,
+        Box::new(InMemoryCredentialStore::default()),
+    )?;
+    let mut bg_engine = Engine::open(
+        &db_path,
+        backup_dir,
+        None,
+        Box::new(InMemoryCredentialStore::default()),
+    )?;
+
+    let bg_contact = CanonicalContact {
+        id: Uuid::new_v4(),
+        first_name: "FromBackground".to_owned(),
+        last_name: "Sync".to_owned(),
+        ..CanonicalContact::default()
+    };
+    bg_engine.dispatch(Command::CreateContact {
+        contact: Box::new(bg_contact.clone()),
+    })?;
+
+    // UI engine detects external DB commit automatically via PRAGMA data_version.
+    let ui_contact = CanonicalContact {
+        id: Uuid::new_v4(),
+        first_name: "FromUi".to_owned(),
+        last_name: "Edit".to_owned(),
+        ..CanonicalContact::default()
+    };
+    ui_engine.dispatch(Command::CreateContact {
+        contact: Box::new(ui_contact.clone()),
+    })?;
+
+    let CommandOutput::Contacts { contacts } = bg_engine.dispatch(Command::ListContacts {
+        query: None,
+        group_id: None,
+        profile: None,
+    })?
+    else {
+        return Err("expected contacts list".into());
+    };
+    assert_eq!(contacts.len(), 2);
+    assert!(contacts.iter().any(|c| c.id == bg_contact.id));
+    assert!(contacts.iter().any(|c| c.id == ui_contact.id));
+
+    fs::remove_dir_all(&base)?;
+    Ok(())
+}
+
+#[test]
+fn sandbox_rejects_dangling_symlink_and_allows_nested_write_dir()
+-> Result<(), Box<dyn std::error::Error>> {
+    let base = make_temp_dir("sandbox_nested")?;
+    let read_dir = base.join("read");
+    let write_dir = base.join("write");
+    let outside_dir = base.join("outside");
+    fs::create_dir_all(&read_dir)?;
+    fs::create_dir_all(&write_dir)?;
+    fs::create_dir_all(&outside_dir)?;
+
+    let roots = AutomationRoots::new(&read_dir, &write_dir)?;
+    let nested = write_dir.join("deep/sub/dir/export.vcf");
+    let checked = roots.check_write_path(&nested)?;
+    assert!(checked.starts_with(roots.write_root()));
+
+    #[cfg(unix)]
+    {
+        let dangling = write_dir.join("escape.vcf");
+        std::os::unix::fs::symlink(outside_dir.join("never_existed.vcf"), &dangling)?;
+        assert!(matches!(
+            roots.check_write_path(&dangling),
+            Err(EngineError::PathOutsideRoot {
+                access: "write",
+                ..
+            })
+        ));
+    }
+
+    fs::remove_dir_all(&base)?;
+    Ok(())
+}
+
+#[test]
+fn file_credential_store_concurrent_writes_and_owner_only_mode()
+-> Result<(), Box<dyn std::error::Error>> {
+    use contactscraft_engine::{CredentialStore, FileCredentialStore};
+
+    let base = make_temp_dir("creds_concurrent")?;
+    let cred_path = base.join("credentials.json");
+
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let p = cred_path.clone();
+        handles.push(std::thread::spawn(move || -> Result<(), EngineError> {
+            let mut store = FileCredentialStore::new(p);
+            store.set(
+                &format!("acct-{i}"),
+                contactscraft_engine::ProviderCredentials::AppPassword {
+                    apple_id: format!("u{i}@example.com"),
+                    app_password: format!("pw-{i}"),
+                },
+            )
+        }));
+    }
+    for h in handles {
+        h.join().map_err(|_| "thread panicked")??;
+    }
+
+    let verifier = FileCredentialStore::new(cred_path.clone());
+    let all = verifier.load_all()?;
+    assert_eq!(all.len(), 8);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&cred_path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    fs::remove_dir_all(&base)?;
+    Ok(())
+}
+
+#[test]
+fn sync_lease_blocks_concurrent_sync_across_engines() -> Result<(), Box<dyn std::error::Error>> {
+    let base = make_temp_dir("sync_lease")?;
+    let db_path = base.join("hub.db");
+    let mut store_a = contactscraft_engine::HubStore::open(&db_path)?;
+    let mut store_b = contactscraft_engine::HubStore::open(&db_path)?;
+    let now = chrono::Utc::now();
+
+    assert!(store_a.try_acquire_sync_lease("owner-a", now, 900)?);
+    assert!(!store_b.try_acquire_sync_lease("owner-b", now, 900)?);
+    store_a.release_sync_lease("owner-a")?;
+    assert!(store_b.try_acquire_sync_lease("owner-b", now, 900)?);
+    store_b.release_sync_lease("owner-b")?;
+
+    fs::remove_dir_all(&base)?;
+    Ok(())
+}
