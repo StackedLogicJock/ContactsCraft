@@ -60,15 +60,22 @@ def _configure_environment() -> None:
             os.environ["CONTACTSCRAFT_FRONTEND_DIR"] = bundle_app
 
 
-def _wait_for_server(url: str, timeout_seconds: float = 15.0) -> None:
+def _wait_for_server(
+    url: str,
+    server_thread: Optional[threading.Thread] = None,
+    timeout_seconds: float = 15.0,
+) -> bool:
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
+        if server_thread is not None and not server_thread.is_alive():
+            return False
         try:
             with urllib.request.urlopen(url, timeout=1.0) as resp:
                 if resp.status == 200:
-                    return
+                    return True
         except Exception:
             time.sleep(0.15)
+    return False
 
 
 def _resolve_icon_path() -> Optional[str]:
@@ -110,7 +117,11 @@ def main() -> None:
 
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
-    _wait_for_server(f"{base_url}/health")
+    if not _wait_for_server(f"{base_url}/health", server_thread=thread):
+        print(f"ContactsCraft backend failed to start on {base_url} (port may already be in use).", file=sys.stderr)
+        server.should_exit = True
+        thread.join(timeout=2.0)
+        return
 
     def _stop_server() -> None:
         server.should_exit = True
@@ -119,6 +130,7 @@ def main() -> None:
         started = run_tray_loop(base_url, on_quit=_stop_server, icon_path=icon_path)
         if started:
             server.should_exit = True
+            thread.join(timeout=5.0)
             return
 
     try:
@@ -140,20 +152,26 @@ def main() -> None:
         webview.start()
         if tray_icon is not None:
             try:
+                stop_poll = getattr(tray_icon, "_contactscraft_stop_poll", None)
+                if stop_poll is not None:
+                    stop_poll.set()
                 tray_icon.stop()
             except Exception:
                 pass
         server.should_exit = True
+        thread.join(timeout=5.0)
     except ImportError:
         webbrowser.open(base_url)
         if not no_tray and run_tray_loop(base_url, on_quit=_stop_server, icon_path=icon_path):
             server.should_exit = True
+            thread.join(timeout=5.0)
             return
         try:
             while thread.is_alive():
                 thread.join(timeout=0.5)
         except KeyboardInterrupt:
             server.should_exit = True
+            thread.join(timeout=5.0)
 
 
 if __name__ == "__main__":

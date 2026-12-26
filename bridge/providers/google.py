@@ -6,8 +6,10 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import tempfile
 import time
 import uuid
+import weakref
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import httpx
@@ -55,6 +57,39 @@ GOOGLE_BATCH_CREATE_CHUNK_SIZE: int = 200
 GOOGLE_BATCH_GET_CHUNK_SIZE: int = 50
 GOOGLE_BATCH_DELETE_CHUNK_SIZE: int = 500
 _LAST_UNBATCHED_CALL_TS: float = 0.0
+_PACE_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+def _get_pace_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _PACE_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _PACE_LOCKS[loop] = lock
+    return lock
+
+
+def _atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{path.name}_", suffix=".tmp", dir=str(path.parent))
+    try:
+        try:
+            os.chmod(tmp_name, mode)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp_name, str(path))
+        try:
+            os.chmod(str(path), mode)
+        except OSError:
+            pass
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 USER_CONTACT_GROUP_TYPE = "USER_CONTACT_GROUP"
 SYSTEM_CONTACT_GROUP_TYPE = "SYSTEM_CONTACT_GROUP"
 MY_CONTACTS_RESOURCE = "contactGroups/myContacts"
@@ -376,12 +411,13 @@ async def _google_request(
     """Central Google People API HTTP wrapper with ~0.75s unbatched pacing and HTTP 429 exponential backoff."""
     global _LAST_UNBATCHED_CALL_TS
     if pace:
-        now = time.monotonic()
-        if _LAST_UNBATCHED_CALL_TS > 0.0:
-            elapsed = now - _LAST_UNBATCHED_CALL_TS
-            if elapsed < GOOGLE_UNBATCHED_PACING_SECONDS:
-                await asyncio.sleep(GOOGLE_UNBATCHED_PACING_SECONDS - elapsed)
-        _LAST_UNBATCHED_CALL_TS = time.monotonic()
+        async with _get_pace_lock():
+            now = time.monotonic()
+            if _LAST_UNBATCHED_CALL_TS > 0.0:
+                elapsed = now - _LAST_UNBATCHED_CALL_TS
+                if elapsed < GOOGLE_UNBATCHED_PACING_SECONDS:
+                    await asyncio.sleep(GOOGLE_UNBATCHED_PACING_SECONDS - elapsed)
+            _LAST_UNBATCHED_CALL_TS = time.monotonic()
 
     is_create_post = method.upper() == "POST" and (
         ":createContact" in url or ":batchCreateContacts" in url
@@ -1971,12 +2007,7 @@ def start_browser_oauth(
     )
 
     resolved_token_path = Path(token_path) if token_path else DEFAULT_GOOGLE_TOKEN_PATH
-    resolved_token_path.parent.mkdir(parents=True, exist_ok=True)
-    resolved_token_path.write_text(creds.to_json(), encoding="utf-8")
-    try:
-        os.chmod(str(resolved_token_path), 0o600)
-    except OSError:
-        pass
+    _atomic_write_text(resolved_token_path, creds.to_json())
 
     access_token = str(creds.token or "")
     email = _fetch_google_profile_email(access_token)
@@ -2349,6 +2380,7 @@ async def fetch_google_photo_bytes(
     target_size: int = 800,
     auth_headers: Optional[Dict[str, str]] = None,
     cache_key: Optional[str] = None,
+    force_refresh: bool = False,
 ) -> Optional[bytes]:
     """Download a Google People photo (=s800 first, follow redirects, optional Bearer fallback) and cache under bridge/.state/photos/."""
     cleaned = (photo_url or "").strip()
@@ -2356,11 +2388,12 @@ async def fetch_google_photo_bytes(
         return None
 
     url_cache_key = cache_key or cleaned
-    cached = read_cached_photo_bytes(cleaned)
-    if cached:
-        w, h = get_image_dimensions(cached)
-        if w > 0 and h > 0:
-            return cached
+    if not force_refresh:
+        cached = read_cached_photo_bytes(cleaned)
+        if cached:
+            w, h = get_image_dimensions(cached)
+            if w > 0 and h > 0:
+                return cached
 
     upgraded = upgrade_google_photo_url(cleaned, target_size=target_size)
     candidates = [upgraded] if upgraded == cleaned else [upgraded, cleaned]
@@ -2460,8 +2493,8 @@ class GooglePeopleClient:
                 str(token_file), scopes=GOOGLE_OAUTH_SCOPES
             )
             if creds.expired and creds.refresh_token and GoogleAuthRequest is not None:
-                creds.refresh(GoogleAuthRequest())
-                token_file.write_text(creds.to_json(), encoding="utf-8")
+                await asyncio.to_thread(creds.refresh, GoogleAuthRequest())
+                _atomic_write_text(token_file, creds.to_json())
             if getattr(creds, "token", None):
                 self.access_token = str(creds.token)
                 return self.access_token

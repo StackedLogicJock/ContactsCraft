@@ -5,7 +5,7 @@ from pydantic import BaseModel, EmailStr, Field
 ProviderType = Literal["macos", "icloud", "google", "m365", "local"]
 GroupProviderType = Literal["all", "macos", "icloud", "google", "m365", "local"]
 GroupOriginType = Literal["local", "sync", "import"]
-BackupProvider = Union[ProviderType, Literal["unified"]]
+BackupProvider = Literal["macos", "icloud", "google", "m365", "unified"]
 BackupReason = Literal["pre_sync", "pre_merge", "pre_import", "manual"]
 SyncDirection = Literal["two_way", "pull_only", "push_only", "pull", "push"]
 ContactProfile = Literal["shared", "work", "personal"]

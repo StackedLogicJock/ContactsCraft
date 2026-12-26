@@ -460,6 +460,7 @@ class MacOSContactsProvider(BaseSyncAdapter):
     provider: ProviderType = "macos"
 
     def __init__(self) -> None:
+        self._cache_lock = threading.RLock()
         self._store: Any = Contacts.CNContactStore.alloc().init() if Contacts is not None else None
         self._writable_ids_cache_key: Optional[Tuple[Tuple[str, ...], str]] = None
         self._writable_ids_cache_ts: float = 0.0
@@ -479,24 +480,29 @@ class MacOSContactsProvider(BaseSyncAdapter):
         self._logged_save_outcome_samples: int = 0
 
     def _reset_push_run_state(self) -> None:
-        self.matched_or_created_icloud_ids = set()
-        self._run_canonical_to_icloud_id = {}
-        self._merged_id_map = {}
-        self._dedup_done_container_ids = set()
-        self._logged_push_container_ids = set()
-        self._logged_add_container_ids = set()
-        self._logged_container_enumeration = False
-        self._logged_index_summary = False
-        self._logged_save_outcome_samples = 0
+        with self._cache_lock:
+            self.matched_or_created_icloud_ids = set()
+            self._run_canonical_to_icloud_id = {}
+            self._merged_id_map = {}
+            self._dedup_done_container_ids = set()
+            self._add_container_cache: Dict[str, Optional[str]] = {}
+            self._is_icloud_container_cache: Dict[str, bool] = {}
+            self._logged_push_container_ids = set()
+            self._logged_add_container_ids = set()
+            self._logged_container_enumeration = False
+            self._logged_index_summary = False
+            self._logged_save_outcome_samples = 0
 
     def _invalidate_caches(self) -> None:
-        self._writable_ids_cache = None
-        self._writable_ids_cache_key = None
-        self._writable_ids_cache_ts = 0.0
-        self._primary_index_cache = None
-        self._primary_index_cache_key = None
-        self._primary_index_cache_ts = 0.0
-        self._reset_push_run_state()
+        with self._cache_lock:
+            self._writable_ids_cache = None
+            self._writable_ids_cache_key = None
+            self._writable_ids_cache_ts = 0.0
+            self._primary_index_cache = None
+            self._primary_index_cache_key = None
+            self._primary_index_cache_ts = 0.0
+            self._resolved_primary_container_info = {}
+            self._reset_push_run_state()
 
     @staticmethod
     def is_available() -> bool:
@@ -1510,57 +1516,58 @@ class MacOSContactsProvider(BaseSyncAdapter):
         clean_rid = str(saved_remote_id or "").strip()
         if not clean_rid:
             return
-        self.matched_or_created_icloud_ids.add(clean_rid)
-        self._run_canonical_to_icloud_id[str(contact.id)] = clean_rid
-        if self._writable_ids_cache is not None:
-            self._writable_ids_cache.add(clean_rid)
-        if (
-            self._primary_index_cache is not None
-            and self._primary_index_cache_key == str(primary_container_id or "").strip()
-        ):
-            self._primary_index_cache["ids"].add(clean_rid)
-            if has_image:
-                self._primary_index_cache.setdefault("has_image", set()).add(clean_rid)
+        with self._cache_lock:
+            self.matched_or_created_icloud_ids.add(clean_rid)
+            self._run_canonical_to_icloud_id[str(contact.id)] = clean_rid
+            if self._writable_ids_cache is not None:
+                self._writable_ids_cache.add(clean_rid)
+            if (
+                self._primary_index_cache is not None
+                and self._primary_index_cache_key == str(primary_container_id or "").strip()
+            ):
+                self._primary_index_cache["ids"].add(clean_rid)
+                if has_image:
+                    self._primary_index_cache.setdefault("has_image", set()).add(clean_rid)
 
-            by_email: Dict[str, str] = self._primary_index_cache.setdefault("by_email", {})
-            by_email_all: Dict[str, List[str]] = self._primary_index_cache.setdefault("by_email_all", {})
-            c_emails: Set[str] = self._primary_index_cache.setdefault("emails_by_id", {}).setdefault(clean_rid, set())
-            for e in contact.emails or []:
-                norm_e = _normalize_email(getattr(e, "email", None))
-                if not norm_e:
-                    continue
-                c_emails.add(norm_e)
-                if norm_e not in by_email:
-                    by_email[norm_e] = clean_rid
-                bucket = by_email_all.setdefault(norm_e, [])
-                if clean_rid not in bucket:
-                    bucket.append(clean_rid)
+                by_email: Dict[str, str] = self._primary_index_cache.setdefault("by_email", {})
+                by_email_all: Dict[str, List[str]] = self._primary_index_cache.setdefault("by_email_all", {})
+                c_emails: Set[str] = self._primary_index_cache.setdefault("emails_by_id", {}).setdefault(clean_rid, set())
+                for e in contact.emails or []:
+                    norm_e = _normalize_email(getattr(e, "email", None))
+                    if not norm_e:
+                        continue
+                    c_emails.add(norm_e)
+                    if norm_e not in by_email:
+                        by_email[norm_e] = clean_rid
+                    bucket = by_email_all.setdefault(norm_e, [])
+                    if clean_rid not in bucket:
+                        bucket.append(clean_rid)
 
-            by_phone: Dict[str, str] = self._primary_index_cache.setdefault("by_phone", {})
-            by_phone_all: Dict[str, List[str]] = self._primary_index_cache.setdefault("by_phone_all", {})
-            c_phones: Set[str] = self._primary_index_cache.setdefault("phones_by_id", {}).setdefault(clean_rid, set())
-            for p in contact.phones or []:
-                norm_p = _normalize_phone_last10(getattr(p, "number", None))
-                if not norm_p:
-                    continue
-                c_phones.add(norm_p)
-                if norm_p not in by_phone:
-                    by_phone[norm_p] = clean_rid
-                bucket = by_phone_all.setdefault(norm_p, [])
-                if clean_rid not in bucket:
-                    bucket.append(clean_rid)
+                by_phone: Dict[str, str] = self._primary_index_cache.setdefault("by_phone", {})
+                by_phone_all: Dict[str, List[str]] = self._primary_index_cache.setdefault("by_phone_all", {})
+                c_phones: Set[str] = self._primary_index_cache.setdefault("phones_by_id", {}).setdefault(clean_rid, set())
+                for p in contact.phones or []:
+                    norm_p = _normalize_phone_last10(getattr(p, "number", None))
+                    if not norm_p:
+                        continue
+                    c_phones.add(norm_p)
+                    if norm_p not in by_phone:
+                        by_phone[norm_p] = clean_rid
+                    bucket = by_phone_all.setdefault(norm_p, [])
+                    if clean_rid not in bucket:
+                        bucket.append(clean_rid)
 
-            by_name: Dict[str, str] = self._primary_index_cache.setdefault("by_name", {})
-            by_name_all: Dict[str, List[str]] = self._primary_index_cache.setdefault("by_name_all", {})
-            variants = _normalize_name_variants(contact.first_name, contact.last_name)
-            if variants:
-                self._primary_index_cache.setdefault("names_by_id", {})[clean_rid] = variants
-            for norm_name in variants:
-                if norm_name not in by_name:
-                    by_name[norm_name] = clean_rid
-                bucket = by_name_all.setdefault(norm_name, [])
-                if clean_rid not in bucket:
-                    bucket.append(clean_rid)
+                by_name: Dict[str, str] = self._primary_index_cache.setdefault("by_name", {})
+                by_name_all: Dict[str, List[str]] = self._primary_index_cache.setdefault("by_name_all", {})
+                variants = _normalize_name_variants(contact.first_name, contact.last_name)
+                if variants:
+                    self._primary_index_cache.setdefault("names_by_id", {})[clean_rid] = variants
+                for norm_name in variants:
+                    if norm_name not in by_name:
+                        by_name[norm_name] = clean_rid
+                    bucket = by_name_all.setdefault(norm_name, [])
+                    if clean_rid not in bucket:
+                        bucket.append(clean_rid)
 
     def _get_me_contact_ids(self) -> Set[str]:
         """Best-effort lookup of the macOS 'My Card' contact identifier(s) to avoid deleting read-only Me cards."""
@@ -2979,8 +2986,22 @@ class MacOSContactsProvider(BaseSyncAdapter):
                 },
                 category="sync",
             )
-        add_container_id = self._resolve_add_container_identifier(primary_container_id)
-        primary_is_icloud = self._is_icloud_primary_container(primary_container_id)
+        with self._cache_lock:
+            add_cache = getattr(self, "_add_container_cache", {})
+            if primary_container_id in add_cache:
+                add_container_id = add_cache[primary_container_id]
+            else:
+                add_container_id = self._resolve_add_container_identifier(primary_container_id)
+                add_cache[primary_container_id] = add_container_id
+                self._add_container_cache = add_cache
+
+            icloud_cache = getattr(self, "_is_icloud_container_cache", {})
+            if primary_container_id in icloud_cache:
+                primary_is_icloud = icloud_cache[primary_container_id]
+            else:
+                primary_is_icloud = self._is_icloud_primary_container(primary_container_id)
+                icloud_cache[primary_container_id] = primary_is_icloud
+                self._is_icloud_container_cache = icloud_cache
 
         norm_mode = str(sync_mode or "").strip().lower()
         is_write_mode = (
@@ -4703,9 +4724,29 @@ class MacOSContactsProvider(BaseSyncAdapter):
             skip_providers,
             container_id,
         )
+        deleted_remote_ids: List[str] = []
+        raw_contacts = credentials.get("_contacts") if isinstance(credentials, dict) else None
+        if isinstance(raw_contacts, list) and raw_contacts:
+            active_rids = {
+                str(r.remote_id or "").strip()
+                for r in records
+                if not getattr(r, "deleted", False) and str(r.remote_id or "").strip()
+            }
+            for c in raw_contacts:
+                lnk = (getattr(c, "links", None) or {}).get("macos")
+                if not lnk or getattr(lnk, "read_only", False):
+                    continue
+                rid = str(getattr(lnk, "remote_id", "") or "").strip()
+                if not rid or rid in active_rids:
+                    continue
+                meta = getattr(lnk, "metadata", None) or {}
+                cname = str(meta.get("container_name") or "").strip().lower()
+                if skip_providers and any(sp in cname for sp in skip_providers):
+                    continue
+                deleted_remote_ids.append(rid)
         return PullResult(
             records=records,
-            deleted_remote_ids=[],
+            deleted_remote_ids=deleted_remote_ids,
             next_sync_token=sync_token,
             groups=pulled_groups,
         )

@@ -1146,6 +1146,38 @@ class TestFastAPIWithoutMacOS(unittest.TestCase):
                 self.assertEqual(c3.profile, "personal")
                 self.assertFalse(c3.pinned)
 
+    def test_empty_stub_hygiene_fix_uses_90_day_trash(self):
+        import bridge.server as server_mod
+        from bridge.models import ContactGroup
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "hub_state.json")
+            backup_dir = os.path.join(tmpdir, "backups")
+            ignored_path = os.path.join(tmpdir, "ignored.json")
+            stub = CanonicalContact(first_name="", last_name="", emails=[], phones=[])
+            grp = ContactGroup(name="Temp", members=[stub.id])
+            stub.groups = [grp.id]
+            isolated_engine = HubSyncEngine(
+                state_path=state_path,
+                backup_dir=backup_dir,
+                deduplicator=ContactDeduplicator(backup_dir=backup_dir, ignored_state_path=ignored_path),
+                adapters={},
+                seed_contacts=[stub],
+            )
+            isolated_engine.groups = [grp]
+            with patch.object(server_mod, "sync_engine", isolated_engine), patch.object(
+                server_mod, "groups_db", isolated_engine.groups
+            ):
+                client = TestClient(server_mod.app)
+                res = client.post(
+                    "/duplicates/fixes/apply",
+                    json={"contact_id": str(stub.id), "issue_type": "empty_stub"},
+                )
+                self.assertEqual(res.status_code, 200, res.text)
+                self.assertEqual(res.json()["deleted_count"], 1)
+                self.assertEqual(len(isolated_engine.contacts), 0)
+                self.assertEqual(grp.members, [])
+
 
 if __name__ == "__main__":
     unittest.main()

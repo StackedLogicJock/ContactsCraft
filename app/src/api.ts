@@ -48,6 +48,20 @@ let lastBridgeError: string | null = null;
 let hasCheckedHealth = false;
 let lastHealthFailureAt = 0;
 let pendingHealthCheck: Promise<{ mode: BridgeMode; health?: HealthResponse }> | null = null;
+const modeListeners = new Set<(mode: BridgeMode) => void>();
+
+const setBridgeMode = (nextMode: BridgeMode) => {
+  if (bridgeMode === nextMode) return;
+  bridgeMode = nextMode;
+  modeListeners.forEach((fn) => {
+    try { fn(nextMode); } catch { /* noop */ }
+  });
+};
+
+export const onBridgeModeChange = (listener: (mode: BridgeMode) => void): (() => void) => {
+  modeListeners.add(listener);
+  return () => { modeListeners.delete(listener); };
+};
 
 export const getBridgeMode = (): BridgeMode => bridgeMode;
 export const getBridgeUrl = (): string => configuredBridgeUrl;
@@ -122,7 +136,11 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-const withFallback = async <T>(liveFn: () => Promise<T>, localFn: () => T | Promise<T>): Promise<T> => {
+const withFallback = async <T>(
+  liveFn: () => Promise<T>,
+  localFn: () => T | Promise<T>,
+  isMutation = false,
+): Promise<T> => {
   if (bridgeMode !== 'live') {
     const recentlyFailed = hasCheckedHealth && Date.now() - lastHealthFailureAt < 1500;
     const mode = recentlyFailed && !strictLiveMode ? bridgeMode : (await checkHealth()).mode;
@@ -143,8 +161,8 @@ const withFallback = async <T>(liveFn: () => Promise<T>, localFn: () => T | Prom
         throw new Error(`Bridge request failed at ${activeBaseUrl}: ${err.message}`);
       }
       lastBridgeError = `Lost connection to bridge at ${activeBaseUrl}`;
-      bridgeMode = 'local';
-      if (strictLiveMode) throw new Error(lastBridgeError);
+      setBridgeMode('local');
+      if (strictLiveMode || isMutation) throw new Error(lastBridgeError);
       return await localFn();
     }
     throw err;
@@ -177,7 +195,7 @@ const isDemoModeQuery = (): boolean => {
 
 async function runHealthCheck(): Promise<{ mode: BridgeMode; health?: HealthResponse }> {
   if (isDemoModeQuery()) {
-    bridgeMode = 'local';
+    setBridgeMode('local');
     hasCheckedHealth = true;
     lastHealthFailureAt = 0;
     lastBridgeError = null;
@@ -187,27 +205,31 @@ async function runHealthCheck(): Promise<{ mode: BridgeMode; health?: HealthResp
     new Set([configuredBridgeUrl, DEFAULT_BRIDGE_URL, 'http://localhost:8765'].filter(Boolean)),
   );
 
-  for (const url of candidates) {
-    try {
-      const health = await probeHealthEndpoint(url);
-      if (health) {
-        activeBaseUrl = url;
-        bridgeMode = 'live';
-        lastBridgeError = null;
-        hasCheckedHealth = true;
-        lastHealthFailureAt = 0;
-        if (url !== configuredBridgeUrl) {
-          configuredBridgeUrl = url;
-          try { localStorage.setItem(BRIDGE_URL_KEY, url); } catch { /* noop */ }
-        }
-        return { mode: 'live', health };
+  const probeResults = await Promise.all(
+    candidates.map(async (url) => {
+      try {
+        const health = await probeHealthEndpoint(url);
+        return health ? { url, health } : null;
+      } catch {
+        return null;
       }
-    } catch {
-      /* try next candidate */
+    }),
+  );
+  const firstHealthy = probeResults.find((r): r is { url: string; health: HealthResponse } => r !== null);
+  if (firstHealthy) {
+    activeBaseUrl = firstHealthy.url;
+    setBridgeMode('live');
+    lastBridgeError = null;
+    hasCheckedHealth = true;
+    lastHealthFailureAt = 0;
+    if (firstHealthy.url !== configuredBridgeUrl) {
+      configuredBridgeUrl = firstHealthy.url;
+      try { localStorage.setItem(BRIDGE_URL_KEY, firstHealthy.url); } catch { /* noop */ }
     }
+    return { mode: 'live', health: firstHealthy.health };
   }
 
-  bridgeMode = 'local';
+  setBridgeMode('local');
   hasCheckedHealth = true;
   lastHealthFailureAt = Date.now();
   lastBridgeError = `Could not reach ContactsCraft Bridge at ${candidates.join(' or ')} (/health)`;
@@ -227,10 +249,10 @@ export const getContacts = (): Promise<CanonicalContact[]> =>
   withFallback(() => apiFetch<CanonicalContact[]>('/contacts'), localStore.getContacts);
 
 export const createContact = (contact: CanonicalContact): Promise<CanonicalContact> =>
-  withFallback(() => apiFetch<CanonicalContact>('/contacts', { method: 'POST', body: JSON.stringify(contact) }), () => localStore.createContact(contact));
+  withFallback(() => apiFetch<CanonicalContact>('/contacts', { method: 'POST', body: JSON.stringify(contact) }), () => localStore.createContact(contact), true);
 
 export const updateContact = (contactId: string, contact: CanonicalContact): Promise<CanonicalContact> =>
-  withFallback(() => apiFetch<CanonicalContact>(`/contacts/${encodeURIComponent(contactId)}`, { method: 'PUT', body: JSON.stringify(contact) }), () => localStore.updateContact(contactId, contact));
+  withFallback(() => apiFetch<CanonicalContact>(`/contacts/${encodeURIComponent(contactId)}`, { method: 'PUT', body: JSON.stringify(contact) }), () => localStore.updateContact(contactId, contact), true);
 
 const fileToDataUrl = (file: File): Promise<string> => new Promise((resolve, reject) => {
   const reader = new FileReader();
@@ -249,10 +271,20 @@ export const uploadContactAvatar = (contactId: string, file: File): Promise<Cano
       throw new BridgeHttpError(res.status, detail ? `${detail} (HTTP ${res.status})` : `Avatar upload failed (HTTP ${res.status})`);
     }
     return (await res.json()) as CanonicalContact;
-  }, async () => localStore.uploadContactAvatar(contactId, await fileToDataUrl(file)));
+  }, async () => localStore.uploadContactAvatar(contactId, await fileToDataUrl(file)), true);
 
 export const deleteContact = (contactId: string): Promise<{ status: string }> =>
-  withFallback(() => apiFetch<{ status: string }>(`/contacts/${encodeURIComponent(contactId)}`, { method: 'DELETE' }), () => localStore.deleteContact(contactId));
+  withFallback(() => apiFetch<{ status: string }>(`/contacts/${encodeURIComponent(contactId)}`, { method: 'DELETE' }), () => localStore.deleteContact(contactId), true);
+
+export const bulkDeleteContacts = (contactIds: string[], force = false): Promise<{ status: string; deleted_count: number }> =>
+  withFallback(
+    () => apiFetch<{ status: string; deleted_count: number }>(`/contacts/bulk-delete${force ? '?force=true' : ''}`, {
+      method: 'POST',
+      body: JSON.stringify({ contact_ids: contactIds }),
+    }),
+    () => localStore.bulkDeleteContacts(contactIds),
+    true,
+  );
 
 export const getTrash = (): Promise<TrashedContact[]> =>
   withFallback(() => apiFetch<TrashedContact[]>('/trash'), localStore.getTrash);
@@ -327,7 +359,7 @@ export const bulkUpdateContacts = (
 ): Promise<{ status: string; updated_count: number }> =>
   withFallback(() => apiFetch<{ status: string; updated_count: number }>('/contacts/bulk-update', {
     method: 'POST', body: JSON.stringify(payload),
-  }), () => localStore.bulkUpdateContacts(payload));
+  }), () => localStore.bulkUpdateContacts(payload), true);
 
 export const bulkTagContacts = (
   contactIds: string[],
@@ -335,7 +367,7 @@ export const bulkTagContacts = (
 ): Promise<{ status: string; count: number; added?: number; group?: ContactGroup }> =>
   withFallback(() => apiFetch<{ status: string; count: number; added?: number; group?: ContactGroup }>('/contacts/bulk-tag', {
     method: 'POST', body: JSON.stringify({ contact_ids: contactIds, group_id: groupId }),
-  }), () => localStore.bulkTagContacts(contactIds, groupId));
+  }), () => localStore.bulkTagContacts(contactIds, groupId), true);
 
 export const getDuplicates = (): Promise<DuplicateCluster[]> =>
   withFallback(() => apiFetch<DuplicateCluster[]>('/duplicates'), localStore.getDuplicates);
@@ -343,17 +375,17 @@ export const getDuplicates = (): Promise<DuplicateCluster[]> =>
 export const mergeContacts = (clusterId: string, resolvedContact?: CanonicalContact): Promise<CanonicalContact> =>
   withFallback(() => apiFetch<CanonicalContact>('/duplicates/merge', {
     method: 'POST', body: JSON.stringify({ cluster_id: clusterId, resolved_contact: resolvedContact }),
-  }), () => localStore.mergeContacts(clusterId, resolvedContact));
+  }), () => localStore.mergeContacts(clusterId, resolvedContact), true);
 
 export const ignoreDuplicate = (contactIds: string[]): Promise<IgnoreDuplicateResponse> =>
   withFallback(() => apiFetch<IgnoreDuplicateResponse>('/duplicates/ignore', {
     method: 'POST', body: JSON.stringify({ contact_ids: contactIds }),
-  }), () => localStore.ignoreDuplicate(contactIds));
+  }), () => localStore.ignoreDuplicate(contactIds), true);
 
 export const mergeExactDuplicates = (): Promise<MergeExactResponse> =>
   withFallback(() => apiFetch<MergeExactResponse>('/duplicates/merge-exact', {
     method: 'POST',
-  }), localStore.mergeExactDuplicates);
+  }), localStore.mergeExactDuplicates, true);
 
 export const getHygieneFixes = (): Promise<HygieneIssue[]> =>
   withFallback(() => apiFetch<HygieneIssue[]>('/duplicates/fixes'), localStore.getHygieneFixes);
@@ -364,7 +396,7 @@ export const applyHygieneFix = (
   withFallback(() => apiFetch<ApplyHygieneFixResponse>('/duplicates/fixes/apply', {
     method: 'POST',
     body: JSON.stringify(payload),
-  }), () => localStore.applyHygieneFix(payload));
+  }), () => localStore.applyHygieneFix(payload), true);
 
 export const getSyncStatus = (): Promise<SyncStatusSummary> =>
   withFallback(

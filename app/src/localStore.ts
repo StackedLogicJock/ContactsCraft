@@ -222,7 +222,7 @@ const computeDuplicates = (): DuplicateCluster[] => {
     clusters.push({
       cluster_id: `dup-${clusterKey}`,
       contacts: ids,
-      confidence: isExactSignal ? 0.96 : 0.85,
+      confidence: isExactSignal ? 1.0 : 0.85,
       reason,
     });
   }
@@ -524,6 +524,24 @@ export const localStore = {
     return { status: 'deleted' };
   },
 
+  bulkDeleteContacts: (contactIds: string[]): { status: string; deleted_count: number } => {
+    const idSet = new Set(contactIds);
+    const targets = contactsCache.filter((c) => idSet.has(c.id));
+    if (targets.length === 0) return { status: 'deleted', deleted_count: 0 };
+    contactsCache = contactsCache.filter((c) => !idSet.has(c.id));
+    saveContacts();
+    groupsCache = groupsCache.map((g) => ({ ...g, members: g.members.filter((id) => !idSet.has(id)) }));
+    saveGroups();
+    const nowIso = new Date().toISOString();
+    trashCache = [
+      ...targets.map((target) => ({ contact: structuredClone(target), deleted_at: nowIso })),
+      ...trashCache,
+    ];
+    saveTrash();
+    pushActivity('delete', `Deleted ${targets.length} contact${targets.length === 1 ? '' : 's'}`, targets.length);
+    return { status: 'deleted', deleted_count: targets.length };
+  },
+
   getTrash: (): TrashedContact[] => {
     const now = Date.now();
     const maxMs = 90 * 86400 * 1000;
@@ -551,9 +569,20 @@ export const localStore = {
     if (idx === -1) throw new Error('Trashed contact not found');
     const [entry] = trashCache.splice(idx, 1);
     saveTrash();
-    const restored = { ...entry.contact, last_modified: Date.now() / 1000 };
+    const validGroupIds = new Set(groupsCache.map((g) => g.id));
+    const restoredGroups = (entry.contact.groups ?? []).filter((gid) => validGroupIds.has(gid));
+    const restored = { ...entry.contact, groups: restoredGroups, last_modified: Date.now() / 1000 };
     contactsCache = [restored, ...contactsCache];
     saveContacts();
+    if (restoredGroups.length > 0) {
+      const restoredGroupSet = new Set(restoredGroups);
+      groupsCache = groupsCache.map((g) => (
+        restoredGroupSet.has(g.id) && !g.members.includes(restored.id)
+          ? { ...g, members: [...g.members, restored.id] }
+          : g
+      ));
+      saveGroups();
+    }
     pushActivity('restore', `Restored ${restored.first_name} ${restored.last_name}`.trim(), 1);
     return structuredClone(restored);
   },
@@ -899,6 +928,13 @@ export const localStore = {
       const before = contactsCache.length;
       contactsCache = contactsCache.filter((c) => c.id !== payload.contact_id);
       deleted = before - contactsCache.length;
+      if (deleted > 0) {
+        groupsCache = groupsCache.map((g) => ({
+          ...g,
+          members: g.members.filter((id) => id !== payload.contact_id),
+        }));
+        saveGroups();
+      }
     } else if (payload.contact_id && payload.issue_type === 'duplicate_fields') {
       contactsCache = contactsCache.map((c) => {
         if (c.id !== payload.contact_id) return c;
@@ -1076,6 +1112,7 @@ export const localStore = {
     snapshotsCache = {};
     settingsCache = structuredClone(DEFAULT_BACKUP_SETTINGS);
     activityCache = [];
+    trashCache = [];
     ignoredDupKeys = new Set();
     Object.values(KEYS).forEach((k) => {
       try { localStorage.removeItem(k); } catch { /* noop */ }

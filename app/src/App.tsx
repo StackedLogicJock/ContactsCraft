@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, AlertTriangle, CheckCircle2, X } from 'lucide-react';
 import {
-  bulkTagContacts, bulkUpdateContacts, checkHealth, createContact, deleteContact, deleteGroup, deleteSmartFilter,
+  bulkDeleteContacts, bulkTagContacts, bulkUpdateContacts, checkHealth, createContact, deleteContact, deleteGroup, deleteSmartFilter,
   getAccounts, getActivity, getBackups, getBridgeMode, getContacts, getDuplicates, getGroups, getHygieneFixes, getSmartFilters,
-  getSyncStatus, getTrash, importContactsFile, oauthConnectAccount, restoreBackup, triggerSync, updateContact, uploadContactAvatar,
+  getSyncStatus, getTrash, importContactsFile, oauthConnectAccount, onBridgeModeChange, restoreBackup, triggerSync, updateContact, uploadContactAvatar,
 } from './api';
 import {
   AccountConfig, ActivityEvent, BackupEntry, BridgeMode, CanonicalContact, ContactGroup,
@@ -157,6 +157,10 @@ const App: React.FC = () => {
   const [syncingTarget, setSyncingTarget] = useState<SyncingTarget>(null);
   const syncing = syncingTarget !== null;
   const syncingRef = useRef(false);
+  const savingRef = useRef(false);
+  const deletingRef = useRef(false);
+  const loadSeqRef = useRef(0);
+  const [sortedContactsOrder, setSortedContactsOrder] = useState<CanonicalContact[] | null>(null);
   const [pendingChanges, setPendingChanges] = useState(0);
   const [autoSyncEdits, setAutoSyncEdits] = useState<boolean>(() => loadStored(AUTO_SYNC_EDITS_KEY, false));
   const [lastMutationAt, setLastMutationAt] = useState(0);
@@ -238,7 +242,11 @@ const App: React.FC = () => {
   }, []);
 
   const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     const health = await checkHealth();
+    if (seq !== loadSeqRef.current) {
+      return { mode: getBridgeMode(), contacts: [], latestBackup: null as BackupEntry | null };
+    }
     setMode(health.mode);
     if (health.health?.platform) {
       setBridgePlatform(health.health.platform);
@@ -246,13 +254,31 @@ const App: React.FC = () => {
     const results = await Promise.allSettled([
       getContacts(), getGroups(), getSmartFilters(), getDuplicates(), getAccounts(), getActivity(), getBackups(), getSyncStatus(), getHygieneFixes(), getTrash(),
     ]);
+    if (seq !== loadSeqRef.current) {
+      const fulfilledContacts = results[0].status === 'fulfilled' ? results[0].value : [];
+      const fulfilledBackups = results[6].status === 'fulfilled' ? results[6].value : [];
+      return { mode: getBridgeMode(), contacts: fulfilledContacts, latestBackup: fulfilledBackups[0] ?? null };
+    }
     const [cRes, gRes, sfRes, dRes, aRes, actRes, bksRes, syncStatusRes, fixRes, trashRes] = results;
     const firstErr = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
     if (firstErr) {
       notify(firstErr.reason instanceof Error ? firstErr.reason.message : 'Failed to load some bridge data');
     }
     const c = cRes.status === 'fulfilled' ? cRes.value : [];
-    if (cRes.status === 'fulfilled') setContacts(cRes.value);
+    if (cRes.status === 'fulfilled') {
+      setContacts(cRes.value);
+      const validIds = new Set(cRes.value.map((item) => item.id));
+      setCheckedIds((prev) => {
+        if (prev.size === 0) return prev;
+        let changed = false;
+        const next = new Set<string>();
+        prev.forEach((id) => {
+          if (validIds.has(id)) next.add(id);
+          else changed = true;
+        });
+        return changed ? next : prev;
+      });
+    }
     if (gRes.status === 'fulfilled') setGroups(gRes.value);
     if (sfRes.status === 'fulfilled') setCustomFilters(sfRes.value);
     if (dRes.status === 'fulfilled') setDuplicates(dRes.value);
@@ -282,6 +308,7 @@ const App: React.FC = () => {
     notify(enabled ? 'Auto-sync edits enabled (10s delay)' : 'Auto-sync edits disabled');
   }, [notify]);
 
+  useEffect(() => onBridgeModeChange((nextMode) => setMode(nextMode)), []);
   useEffect(() => { loadAll(); }, [loadAll]);
   useEffect(() => { localStorage.setItem(PREFS_KEY, JSON.stringify(viewPrefs)); }, [viewPrefs]);
   useEffect(() => {
@@ -390,7 +417,7 @@ const App: React.FC = () => {
   );
 
   // Match the visual ordering of ContactsTable so ArrowUp/ArrowDown/J/K step sequentially
-  const keyboardOrderedContacts = useMemo(() => {
+  const fallbackSortedContacts = useMemo(() => {
     const dir = viewPrefs.sortBy === 'updated_at' ? -1 : 1;
     return [...filteredContacts].sort((a, b) => {
       if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
@@ -404,6 +431,8 @@ const App: React.FC = () => {
     });
   }, [filteredContacts, viewPrefs.nameFormat, viewPrefs.sortBy]);
 
+  const keyboardOrderedContacts = sortedContactsOrder ?? fallbackSortedContacts;
+
   const runSync = useCallback(async (opts?: {
     background?: boolean;
     target?: 'all' | string;
@@ -413,6 +442,7 @@ const App: React.FC = () => {
     if (syncingRef.current) return;
     const background = Boolean(opts?.background);
     const target: string = opts?.target ?? 'all';
+    const startedAt = Date.now();
     syncingRef.current = true;
     setSyncingTarget(target);
     try {
@@ -422,7 +452,7 @@ const App: React.FC = () => {
         if (!prev || isCreating) return prev;
         return refreshed.contacts.find((c) => c.id === prev.id) ?? prev;
       });
-      setLastMutationAt(0);
+      setLastMutationAt((prev) => (prev <= startedAt ? 0 : prev));
       if (background) {
         notify('Auto-synced local edits');
       } else {
@@ -430,6 +460,7 @@ const App: React.FC = () => {
         notify(summary.message, { tone: summary.tone, durationMs: 4500 });
       }
     } catch (err) {
+      setLastMutationAt((prev) => (prev <= startedAt ? 0 : prev));
       notify(err instanceof Error ? err.message : 'Sync failed', { tone: 'error', durationMs: 4500 });
     } finally {
       syncingRef.current = false;
@@ -531,6 +562,8 @@ const App: React.FC = () => {
   });
 
   const handleSave = async (draft: CanonicalContact) => {
+    if (savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     setConflictMsg(null);
     const cleaned = {
@@ -547,33 +580,53 @@ const App: React.FC = () => {
       notify(isCreating ? 'Contact created' : 'Contact saved');
     } catch (err) {
       if (err instanceof EtagConflictError) setConflictMsg(err.message);
-      else notify(err instanceof Error ? err.message : 'Save failed');
+      else notify(err instanceof Error ? err.message : 'Save failed', { tone: 'error' });
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
 
   const handleDelete = async (contactId: string) => {
-    await deleteContact(contactId);
-    clearSelection();
-    setCheckedIds((prev) => {
-      const n = new Set(prev);
-      n.delete(contactId);
-      return n;
-    });
-    const { latestBackup } = await loadAll();
-    markLocalMutation();
-    notify('Contact deleted', latestBackup);
+    if (deletingRef.current) return;
+    deletingRef.current = true;
+    try {
+      await deleteContact(contactId);
+      clearSelection();
+      setCheckedIds((prev) => {
+        const n = new Set(prev);
+        n.delete(contactId);
+        return n;
+      });
+      const { latestBackup } = await loadAll();
+      markLocalMutation();
+      notify('Contact deleted', latestBackup);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to delete contact', { tone: 'error' });
+      await loadAll();
+    } finally {
+      deletingRef.current = false;
+    }
   };
 
   const handleBulkDelete = async () => {
+    if (deletingRef.current) return;
     const ids = Array.from(checkedIds);
-    await Promise.all(ids.map((id) => deleteContact(id)));
-    if (selectedContact && checkedIds.has(selectedContact.id)) clearSelection();
-    setCheckedIds(new Set());
-    const { latestBackup } = await loadAll();
-    markLocalMutation();
-    notify(`Deleted ${ids.length} contact${ids.length === 1 ? '' : 's'}`, latestBackup);
+    if (ids.length === 0) return;
+    deletingRef.current = true;
+    try {
+      await bulkDeleteContacts(ids);
+      if (selectedContact && checkedIds.has(selectedContact.id)) clearSelection();
+      setCheckedIds(new Set());
+      const { latestBackup } = await loadAll();
+      markLocalMutation();
+      notify(`Deleted ${ids.length} contact${ids.length === 1 ? '' : 's'}`, latestBackup);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Bulk delete failed', { tone: 'error' });
+      await loadAll();
+    } finally {
+      deletingRef.current = false;
+    }
   };
 
   const handleUndoBackup = async (bk: BackupEntry) => {
@@ -750,9 +803,17 @@ const App: React.FC = () => {
       else n.add(id);
       return n;
     }),
-    onToggleCheckAll: () => setCheckedIds(
-      checkedIds.size === filteredContacts.length ? new Set() : new Set(filteredContacts.map((c) => c.id)),
-    ),
+    onToggleCheckAll: () => setCheckedIds((prev) => {
+      const allVisibleChecked = filteredContacts.length > 0 && filteredContacts.every((c) => prev.has(c.id));
+      const next = new Set(prev);
+      if (allVisibleChecked) {
+        filteredContacts.forEach((c) => next.delete(c.id));
+      } else {
+        filteredContacts.forEach((c) => next.add(c.id));
+      }
+      return next;
+    }),
+    onSortedOrderChange: setSortedContactsOrder,
     onTogglePin: handleTogglePin,
     onInlineUpdate: handleInlineUpdate,
     onCreateNew: () => startNewContact(false),

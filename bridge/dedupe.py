@@ -2,6 +2,8 @@ import datetime
 import json
 import os
 import re
+import tempfile
+import threading
 import uuid
 from itertools import combinations
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
@@ -94,27 +96,41 @@ def load_ignored_pairs(state_path: str = IGNORED_STATE_PATH) -> Set[Tuple[str, s
         return set()
 
 
+_IGNORED_PAIRS_LOCK = threading.Lock()
+
+
 def ignore_pair(
     contact_ids_or_a: Union[List[str], Tuple[str, ...], Set[str], str],
     id_b: Optional[str] = None,
     state_path: str = IGNORED_STATE_PATH,
 ) -> List[List[str]]:
     """Persist one or more ignored duplicate contact pairs to bridge/.state/ignored_duplicates.json."""
-    existing = load_ignored_pairs(state_path)
-    if isinstance(contact_ids_or_a, str):
-        if id_b is None:
-            raise ValueError("Second contact ID required when passing string IDs")
-        new_pairs = [_normalize_pair(contact_ids_or_a, id_b)]
-    else:
-        ids = [str(cid) for cid in contact_ids_or_a if cid]
-        new_pairs = [_normalize_pair(a, b) for a, b in combinations(ids, 2)]
+    with _IGNORED_PAIRS_LOCK:
+        existing = load_ignored_pairs(state_path)
+        if isinstance(contact_ids_or_a, str):
+            if id_b is None:
+                raise ValueError("Second contact ID required when passing string IDs")
+            new_pairs = [_normalize_pair(contact_ids_or_a, id_b)]
+        else:
+            ids = [str(cid) for cid in contact_ids_or_a if cid]
+            new_pairs = [_normalize_pair(a, b) for a, b in combinations(ids, 2)]
 
-    existing.update(new_pairs)
-    os.makedirs(os.path.dirname(state_path), exist_ok=True)
-    serialized = sorted([list(p) for p in existing])
-    with open(state_path, "w", encoding="utf-8") as f:
-        json.dump(serialized, f, indent=2)
-    return serialized
+        existing.update(new_pairs)
+        state_dir = os.path.dirname(state_path)
+        os.makedirs(state_dir, exist_ok=True)
+        serialized = sorted([list(p) for p in existing])
+        fd, tmp_path = tempfile.mkstemp(prefix="ignored_dups_", suffix=".tmp", dir=state_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(serialized, f, indent=2)
+            os.replace(tmp_path, state_path)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        return serialized
 
 
 def list_backups(backup_dir: str = DEFAULT_BACKUP_DIR) -> List[BackupEntry]:
@@ -338,35 +354,106 @@ class ContactDeduplicator:
                     parent[ra] = rb
 
         best_edge_by_root: Dict[int, Tuple[float, str]] = {}
+        id_strs = [str(c.id) for c in contacts]
 
-        for i in range(n):
-            for j in range(i + 1, n):
-                if _normalize_pair(str(contacts[i].id), str(contacts[j].id)) in ignored_pairs:
-                    continue
+        def _link_pair(a: int, b: int, confidence: float, reason: str) -> None:
+            if _normalize_pair(id_strs[a], id_strs[b]) in ignored_pairs:
+                return
+            ri, rj = find(a), find(b)
+            existing_i = best_edge_by_root.get(ri, (0.0, ""))
+            existing_j = best_edge_by_root.get(rj, (0.0, ""))
+            union(a, b)
+            new_root = find(a)
+            best_edge_by_root[new_root] = max(
+                existing_i, existing_j, (confidence, reason), key=lambda x: x[0]
+            )
 
-                reason: Optional[str] = None
-                confidence = 0.0
+        # Tier 1: Inverted indexes for exact email & phone matches (O(N))
+        email_buckets: Dict[str, List[int]] = {}
+        for idx, emails in enumerate(email_sets):
+            for em in emails:
+                email_buckets.setdefault(em, []).append(idx)
+        for bucket in email_buckets.values():
+            if len(bucket) < 2:
+                continue
+            anchor = bucket[0]
+            for other in bucket[1:]:
+                if find(anchor) != find(other) or best_edge_by_root.get(find(anchor), (0.0, ""))[0] < 1.0:
+                    _link_pair(anchor, other, 1.0, "Email match")
 
-                if email_sets[i].intersection(email_sets[j]):
-                    reason = "Email match"
-                    confidence = 1.0
-                elif phone_sets[i].intersection(phone_sets[j]):
-                    reason = "Phone match"
-                    confidence = 1.0
-                else:
-                    name_match = self._match_names(contacts[i], contacts[j])
-                    if name_match is not None:
-                        reason, confidence = name_match
+        phone_buckets: Dict[str, List[int]] = {}
+        for idx, phones in enumerate(phone_sets):
+            for ph in phones:
+                phone_buckets.setdefault(ph, []).append(idx)
+        for bucket in phone_buckets.values():
+            if len(bucket) < 2:
+                continue
+            anchor = bucket[0]
+            for other in bucket[1:]:
+                if find(anchor) != find(other) or best_edge_by_root.get(find(anchor), (0.0, ""))[0] < 1.0:
+                    _link_pair(anchor, other, 1.0, "Phone match")
 
-                if reason is not None:
+        # Tier 2: Precompute name tokens + inverted blocking keys for name matches
+        tokens_list: List[List[str]] = []
+        token_sets: List[frozenset] = []
+        joined_names: List[str] = []
+        prefix_buckets: Dict[str, List[int]] = {}
+        for idx, c in enumerate(contacts):
+            toks = self._normalize_name_tokens(c)
+            joined = " ".join(toks)
+            if not toks or len(joined) < 3:
+                tokens_list.append([])
+                token_sets.append(frozenset())
+                joined_names.append("")
+                continue
+            tokens_list.append(toks)
+            token_sets.append(frozenset(toks))
+            joined_names.append(joined)
+            seen_keys: Set[str] = set()
+            for tok in toks:
+                if len(tok) >= 2:
+                    seen_keys.add(f"p:{tok[:2]}")
+                elif tok:
+                    seen_keys.add(f"t:{tok}")
+            for key in seen_keys:
+                prefix_buckets.setdefault(key, []).append(idx)
+
+        seen_name_pairs: Set[Tuple[int, int]] = set()
+        for bucket in prefix_buckets.values():
+            m = len(bucket)
+            if m < 2 or m > 1000:
+                continue
+            for bi in range(m):
+                i = bucket[bi]
+                t1 = tokens_list[i]
+                n1 = joined_names[i]
+                ts1 = token_sets[i]
+                for bj in range(bi + 1, m):
+                    j = bucket[bj]
+                    pair_key = (i, j) if i < j else (j, i)
+                    if pair_key in seen_name_pairs:
+                        continue
+                    seen_name_pairs.add(pair_key)
                     ri, rj = find(i), find(j)
-                    existing_i = best_edge_by_root.get(ri, (0.0, ""))
-                    existing_j = best_edge_by_root.get(rj, (0.0, ""))
-                    union(i, j)
-                    new_root = find(i)
-                    best_edge_by_root[new_root] = max(
-                        existing_i, existing_j, (confidence, reason), key=lambda x: x[0]
-                    )
+                    if ri == rj and best_edge_by_root.get(ri, (0.0, ""))[0] >= 0.92:
+                        continue
+                    t2 = tokens_list[j]
+                    n2 = joined_names[j]
+                    reason_name: Optional[str] = None
+                    conf_name = 0.0
+                    if len(t1) >= 2 and len(t2) >= 2 and ts1 == token_sets[j]:
+                        reason_name, conf_name = ("Exact / swapped name match", 0.92)
+                    elif len(t1) >= 2 and len(t2) >= 2 and t1[0] == t2[0] and t1[-1] == t2[-1]:
+                        longer, shorter = (t1, t2) if len(t1) >= len(t2) else (t2, t1)
+                        if len(shorter) == 2 and len(longer) == 3 and len(longer[1]) == 1:
+                            reason_name, conf_name = ("Name match (middle initial)", 0.90)
+                    if reason_name is None:
+                        if ri == rj and best_edge_by_root.get(ri, (0.0, ""))[0] >= 0.85:
+                            continue
+                        if self._jaro_winkler_similarity(n1, n2) > 0.9:
+                            reason_name, conf_name = ("Fuzzy name match", 0.85)
+                    if reason_name is not None:
+                        _link_pair(i, j, conf_name, reason_name)
 
         groups: Dict[int, List[int]] = {}
         for idx in range(n):

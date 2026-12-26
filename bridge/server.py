@@ -8,7 +8,9 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
+import weakref
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 from uuid import UUID, uuid4
@@ -22,15 +24,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-_sync_lock: Optional[asyncio.Lock] = None
+_sync_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
 _is_syncing: bool = False
 
 
 def _get_sync_lock() -> asyncio.Lock:
-    global _sync_lock
-    if _sync_lock is None:
-        _sync_lock = asyncio.Lock()
-    return _sync_lock
+    loop = asyncio.get_running_loop()
+    lock = _sync_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _sync_locks[loop] = lock
+    return lock
 
 from bridge.audit_helpers import (
     compute_account_health,
@@ -39,6 +43,7 @@ from bridge.audit_helpers import (
     infer_contact_provider,
 )
 from bridge.avatars import (
+    AVATARS_DIR,
     avatar_file_path,
     avatar_original_path,
     extract_vcard_photo,
@@ -396,51 +401,14 @@ def _load_hub_collections(state_path: str) -> Tuple[List[ContactGroup], List[Sma
     return loaded_groups, loaded_filters
 
 
-def _write_hub_collections(state_path: str) -> None:
-    os.makedirs(os.path.dirname(state_path), exist_ok=True)
-    payload: Dict[str, Any] = {}
-    if os.path.isfile(state_path):
-        try:
-            with open(state_path, "r", encoding="utf-8") as f:
-                existing = json.load(f)
-            if isinstance(existing, dict):
-                payload = existing
-        except Exception:
-            payload = {}
-
-    payload["groups"] = [g.model_dump(mode="json") for g in groups_db]
-    payload["deleted_groups"] = [dg.model_dump(mode="json") for dg in sync_engine.deleted_groups]
-    payload["smart_filters"] = [sf.model_dump(mode="json") for sf in smart_filters_db]
-
-    state_dir = os.path.dirname(state_path)
-    fd, tmp_path = tempfile.mkstemp(prefix="hub_state_", suffix=".tmp", dir=state_dir)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
-        os.replace(tmp_path, state_path)
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-
-
 _loaded_groups, smart_filters_db = _load_hub_collections(sync_engine.state_path)
 if not sync_engine.groups and _loaded_groups:
     sync_engine.groups.extend(_loaded_groups)
 groups_db: List[ContactGroup] = sync_engine.groups
 
-_orig_sync_engine_save_state = sync_engine.save_state
-
-
-def _save_hub_state_with_collections() -> str:
-    state_path = _orig_sync_engine_save_state()
-    _write_hub_collections(state_path)
-    return state_path
-
-
-sync_engine.save_state = _save_hub_state_with_collections  # type: ignore[method-assign]
+sync_engine.set_extra_state_provider(
+    lambda: {"smart_filters": [sf.model_dump(mode="json") for sf in smart_filters_db]}
+)
 
 _APPLE_MUTUALLY_EXCLUSIVE_PAIRS: Dict[str, str] = {
     "macos": "icloud",
@@ -568,6 +536,7 @@ class ActivityEvent(BaseModel):
 
 ACTIVITY_LOG_PATH = os.path.join(STATE_DIR, "activity_log.json")
 MAX_ACTIVITY_EVENTS = 25
+_ACTIVITY_LOCK = threading.RLock()
 
 
 def _load_activity_log() -> List[ActivityEvent]:
@@ -589,13 +558,23 @@ def _load_activity_log() -> List[ActivityEvent]:
 
 def _save_activity_log(events: List[ActivityEvent]) -> None:
     try:
-        os.makedirs(os.path.dirname(ACTIVITY_LOG_PATH), exist_ok=True)
+        log_dir = os.path.dirname(ACTIVITY_LOG_PATH)
+        os.makedirs(log_dir, exist_ok=True)
         serialized = [
             e.model_dump() if hasattr(e, "model_dump") else e.dict()
             for e in events[:MAX_ACTIVITY_EVENTS]
         ]
-        with open(ACTIVITY_LOG_PATH, "w", encoding="utf-8") as f:
-            json.dump(serialized, f, indent=2)
+        fd, tmp_path = tempfile.mkstemp(prefix="activity_log_", suffix=".tmp", dir=log_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(serialized, f, indent=2)
+            os.replace(tmp_path, ACTIVITY_LOG_PATH)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
     except Exception:
         pass
 
@@ -625,9 +604,10 @@ def _record_activity(
         affected_contacts=affected_contacts,
         field_changes=field_changes,
     )
-    activity_log.insert(0, event)
-    del activity_log[MAX_ACTIVITY_EVENTS:]
-    _save_activity_log(activity_log)
+    with _ACTIVITY_LOCK:
+        activity_log.insert(0, event)
+        del activity_log[MAX_ACTIVITY_EVENTS:]
+        _save_activity_log(list(activity_log))
     return event
 
 
@@ -1095,15 +1075,14 @@ def _auth_guidance(provider_key: str, status_code: Optional[int] = None) -> str:
     )
 
 
-PHOTOS_CACHE_DIR = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), ".state", "photos"
-)
+PHOTOS_CACHE_DIR = os.path.join(STATE_DIR, "photos")
 _PHOTO_EXTENSIONS: Tuple[Tuple[str, str], ...] = (
     (".jpg", "image/jpeg"),
     (".jpeg", "image/jpeg"),
     (".png", "image/png"),
     (".webp", "image/webp"),
 )
+_EXT_TO_MEDIA: Dict[str, str] = dict(_PHOTO_EXTENSIONS)
 _SAFE_PHOTO_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
@@ -1127,8 +1106,54 @@ def _detect_image_media_type(data: bytes, default: str = "image/jpeg") -> str:
     return default
 
 
-def _lookup_photo_in_dir(base_key: str) -> Optional[Tuple[str, str]]:
+def _build_photo_dir_index() -> Dict[str, Any]:
+    photos_by_stem: Dict[str, Tuple[str, str, Optional[os.stat_result]]] = {}
+    if os.path.isdir(PHOTOS_CACHE_DIR):
+        try:
+            with os.scandir(PHOTOS_CACHE_DIR) as it:
+                for entry in it:
+                    if not entry.is_file():
+                        continue
+                    stem, ext = os.path.splitext(entry.name)
+                    media = _EXT_TO_MEDIA.get(ext.lower())
+                    if not media:
+                        continue
+                    try:
+                        st = entry.stat()
+                        if st.st_size > 0 and stem not in photos_by_stem:
+                            photos_by_stem[stem] = (entry.path, media, st)
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+    avatars_by_name: Dict[str, Tuple[str, Optional[os.stat_result]]] = {}
+    if os.path.isdir(AVATARS_DIR):
+        try:
+            with os.scandir(AVATARS_DIR) as it:
+                for entry in it:
+                    if not entry.is_file():
+                        continue
+                    try:
+                        st = entry.stat()
+                        if st.st_size > 0:
+                            avatars_by_name[entry.name] = (entry.path, st)
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+    return {"photos": photos_by_stem, "avatars": avatars_by_name}
+
+
+def _lookup_photo_in_dir(
+    base_key: str,
+    photo_index: Optional[Dict[str, Any]] = None,
+) -> Optional[Tuple[str, str]]:
     if not _is_safe_photo_key(base_key):
+        return None
+    if photo_index is not None:
+        hit = photo_index["photos"].get(base_key)
+        if hit is not None:
+            return hit[0], hit[1]
         return None
     for ext, media_type in _PHOTO_EXTENSIONS:
         candidate = os.path.join(PHOTOS_CACHE_DIR, f"{base_key}{ext}")
@@ -1154,26 +1179,34 @@ def _find_contact_by_id_str(contact_id: str) -> Optional[CanonicalContact]:
 def _find_cached_photo_file(
     contact_id: str,
     contact: Optional[CanonicalContact] = None,
+    photo_index: Optional[Dict[str, Any]] = None,
 ) -> Optional[Tuple[str, str]]:
     """Locate cached photo file in bridge/.state/photos/ (or bridge/.state/avatars/ fallback)."""
     cid = str(contact_id or "").strip()
-    direct = _lookup_photo_in_dir(cid)
+    direct = _lookup_photo_in_dir(cid, photo_index=photo_index)
     if direct:
         return direct
 
     if contact and contact.avatar_hash:
-        by_hash = _lookup_photo_in_dir(contact.avatar_hash)
+        by_hash = _lookup_photo_in_dir(contact.avatar_hash, photo_index=photo_index)
         if by_hash:
             return by_hash
 
     if _is_safe_photo_key(cid):
-        for av_path in (avatar_file_path(cid), avatar_original_path(cid)):
-            if os.path.isfile(av_path):
-                try:
-                    if os.path.getsize(av_path) > 0:
-                        return av_path, "image/jpeg"
-                except OSError:
-                    continue
+        if photo_index is not None:
+            av_map = photo_index["avatars"]
+            for fname in (f"{cid}.jpg", f"{cid}_orig.jpg"):
+                hit = av_map.get(fname)
+                if hit is not None:
+                    return hit[0], "image/jpeg"
+        else:
+            for av_path in (avatar_file_path(cid), avatar_original_path(cid)):
+                if os.path.isfile(av_path):
+                    try:
+                        if os.path.getsize(av_path) > 0:
+                            return av_path, "image/jpeg"
+                    except OSError:
+                        continue
 
     if contact:
         seen_keys: Set[str] = set()
@@ -1206,24 +1239,38 @@ def _find_cached_photo_file(
                     _add_key(hashlib.sha256(raw_id.encode("utf-8")).hexdigest())
 
         for key in linked_keys:
-            found = _lookup_photo_in_dir(key)
+            found = _lookup_photo_in_dir(key, photo_index=photo_index)
             if found:
                 return found
 
     return None
 
 
-def _serialize_contact_with_photo(contact: CanonicalContact) -> CanonicalContact:
+def _serialize_contact_with_photo(
+    contact: CanonicalContact,
+    photo_index: Optional[Dict[str, Any]] = None,
+) -> CanonicalContact:
     cid = str(contact.id)
     is_unsynced = sync_engine.is_contact_unsynced(contact)
-    found = _find_cached_photo_file(cid, contact)
+    found = _find_cached_photo_file(cid, contact, photo_index=photo_index)
     if found:
         file_path, _ = found
         if contact.avatar_hash:
             version = contact.avatar_hash[:12]
         else:
             try:
-                st = os.stat(file_path)
+                st = None
+                if photo_index is not None:
+                    stem = os.path.splitext(os.path.basename(file_path))[0]
+                    p_hit = photo_index["photos"].get(stem)
+                    if p_hit and p_hit[0] == file_path:
+                        st = p_hit[2]
+                    else:
+                        a_hit = photo_index["avatars"].get(os.path.basename(file_path))
+                        if a_hit and a_hit[0] == file_path:
+                            st = a_hit[1]
+                if st is None:
+                    st = os.stat(file_path)
                 version = hashlib.sha256(
                     f"{st.st_mtime_ns}:{st.st_size}".encode("utf-8")
                 ).hexdigest()[:12]
@@ -1296,7 +1343,7 @@ def _parse_semver_tuple(version_str: str) -> Tuple[int, ...]:
 @app.get("/updates/check")
 async def check_for_updates(current: Optional[str] = Query(default=None)):
     """Check GitHub Releases for a newer ContactsCraft version (manual opt-in)."""
-    current_version = (current or os.environ.get("CONTACTSCRAFT_VERSION") or "0.1.7").strip().lstrip("vV")
+    current_version = (current or os.environ.get("CONTACTSCRAFT_VERSION") or "0.1.8").strip().lstrip("vV")
     release_url = "https://github.com/StackedLogicJock/ContactsCraft/releases/latest"
     try:
         async with httpx.AsyncClient(timeout=6.0) as client:
@@ -1338,7 +1385,8 @@ async def check_for_updates(current: Optional[str] = Query(default=None)):
 @app.get("/contacts", response_model=List[CanonicalContact])
 @app.get("/api/contacts", response_model=List[CanonicalContact])
 async def get_contacts():
-    return [_serialize_contact_with_photo(c) for c in sync_engine.contacts]
+    photo_index = await run_in_threadpool(_build_photo_dir_index)
+    return [_serialize_contact_with_photo(c, photo_index=photo_index) for c in sync_engine.contacts]
 
 
 @app.get("/contacts/{contact_id}", response_model=CanonicalContact)
@@ -1352,16 +1400,29 @@ async def get_contact(contact_id: UUID):
 
 @app.post("/contacts", response_model=CanonicalContact)
 async def create_contact(contact: CanonicalContact):
-    now_ts = datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
-    contact.updated_at = now_ts
-    contact.last_modified = now_ts
-    sync_engine.contacts.append(contact)
-    sync_engine.save_state()
-    return _serialize_contact_with_photo(contact)
+    async with _get_sync_lock():
+        now_ts = datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
+        contact.updated_at = now_ts
+        contact.last_modified = now_ts
+        valid_group_ids = {g.id for g in groups_db}
+        if contact.groups:
+            contact.groups = [gid for gid in contact.groups if gid in valid_group_ids]
+            c_gids = set(contact.groups)
+            for grp in groups_db:
+                if grp.id in c_gids and contact.id not in grp.members:
+                    grp.members.append(contact.id)
+        sync_engine.contacts.append(contact)
+        await run_in_threadpool(sync_engine.save_state)
+        return _serialize_contact_with_photo(contact)
 
 
 @app.put("/contacts/{contact_id}", response_model=CanonicalContact)
 async def update_contact(contact_id: UUID, contact: CanonicalContact):
+    async with _get_sync_lock():
+        return await _update_contact_locked(contact_id, contact)
+
+
+async def _update_contact_locked(contact_id: UUID, contact: CanonicalContact) -> CanonicalContact:
     for i, existing in enumerate(sync_engine.contacts):
         if existing.id == contact_id:
             if existing.etag and contact.etag and existing.etag != contact.etag:
@@ -1464,38 +1525,50 @@ async def get_contact_avatar(contact_id: str):
 
 @app.post("/contacts/{contact_id}/avatar", response_model=CanonicalContact)
 async def upload_contact_avatar(contact_id: UUID, file: UploadFile = File(...)):
-    target: Optional[CanonicalContact] = None
-    for existing in sync_engine.contacts:
-        if existing.id == contact_id:
-            target = existing
-            break
-    if target is None:
-        raise HTTPException(status_code=404, detail="Contact not found")
-
     raw_bytes = await file.read()
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded image file is empty")
     if len(raw_bytes) > 15 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Image exceeds 15 MB upload limit")
 
-    try:
-        saved = await run_in_threadpool(
-            save_contact_avatar_with_meta,
-            target.id,
-            raw_bytes,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid image upload: {exc}")
+    async with _get_sync_lock():
+        target: Optional[CanonicalContact] = None
+        for existing in sync_engine.contacts:
+            if existing.id == contact_id:
+                target = existing
+                break
+        if target is None:
+            raise HTTPException(status_code=404, detail="Contact not found")
 
-    try:
-        os.makedirs(PHOTOS_CACHE_DIR, exist_ok=True)
-        direct_photo_path = os.path.join(PHOTOS_CACHE_DIR, f"{target.id}.jpg")
-        tmp_photo_path = f"{direct_photo_path}.tmp"
-        with open(tmp_photo_path, "wb") as f:
-            f.write(saved["orig_bytes"])
-        os.replace(tmp_photo_path, direct_photo_path)
-    except OSError:
-        pass
+        try:
+            saved = await run_in_threadpool(
+                save_contact_avatar_with_meta,
+                target.id,
+                raw_bytes,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid image upload: {exc}")
+
+        def _cache_direct_photo() -> None:
+            os.makedirs(PHOTOS_CACHE_DIR, exist_ok=True)
+            direct_photo_path = os.path.join(PHOTOS_CACHE_DIR, f"{target.id}.jpg")
+            fd, tmp_photo_path = tempfile.mkstemp(
+                prefix="avatar_tmp_", suffix=".tmp", dir=PHOTOS_CACHE_DIR
+            )
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(saved["orig_bytes"])
+                os.replace(tmp_photo_path, direct_photo_path)
+            except OSError:
+                pass
+            finally:
+                if os.path.exists(tmp_photo_path):
+                    try:
+                        os.unlink(tmp_photo_path)
+                    except OSError:
+                        pass
+
+        await run_in_threadpool(_cache_direct_photo)
 
     old_photo = (
         f"{target.avatar_width}x{target.avatar_height} ({target.avatar_source or 'existing'})"
@@ -1533,9 +1606,10 @@ async def upload_contact_avatar(contact_id: UUID, file: UploadFile = File(...)):
 
 @app.delete("/contacts/{contact_id}")
 async def delete_contact(contact_id: UUID):
-    deleted = sync_engine.delete_contacts([contact_id])
-    sync_engine.save_state()
-    return {"status": "deleted", "deleted_count": deleted}
+    async with _get_sync_lock():
+        deleted = sync_engine.delete_contacts([contact_id])
+        await run_in_threadpool(sync_engine.save_state)
+        return {"status": "deleted", "deleted_count": deleted}
 
 
 @app.get("/trash")
@@ -1547,31 +1621,41 @@ async def get_trash():
 @app.post("/trash/{contact_id}/restore", response_model=CanonicalContact)
 async def restore_trash_contact(contact_id: str):
     """Restore a deleted contact from 90-day Trash back into the local hub."""
-    restored = sync_engine.restore_from_trash(contact_id)
-    if restored is None:
-        raise HTTPException(status_code=404, detail="Trashed contact not found")
-    sync_engine.save_state()
-    name = contact_display_name(restored)
-    _record_activity("restore", f"Restored {name} from 90-day Trash", counts={"restored": 1})
-    return restored
+    async with _get_sync_lock():
+        restored = sync_engine.restore_from_trash(contact_id)
+        if restored is None:
+            raise HTTPException(status_code=404, detail="Trashed contact not found")
+        if restored.groups:
+            valid_gids = {g.id for g in groups_db}
+            restored.groups = [gid for gid in restored.groups if gid in valid_gids]
+            restored_gset = set(restored.groups)
+            for grp in groups_db:
+                if grp.id in restored_gset and restored.id not in grp.members:
+                    grp.members.append(restored.id)
+        await run_in_threadpool(sync_engine.save_state)
+        name = contact_display_name(restored)
+        _record_activity("restore", f"Restored {name} from 90-day Trash", counts={"restored": 1})
+        return restored
 
 
 @app.delete("/trash/{contact_id}")
 async def purge_trash_contact(contact_id: str):
     """Permanently remove a contact from local Trash."""
-    removed = sync_engine.purge_trash(contact_id)
-    if removed == 0:
-        raise HTTPException(status_code=404, detail="Trashed contact not found")
-    sync_engine.save_state()
-    return {"status": "purged", "removed_count": removed}
+    async with _get_sync_lock():
+        removed = sync_engine.purge_trash(contact_id)
+        if removed == 0:
+            raise HTTPException(status_code=404, detail="Trashed contact not found")
+        await run_in_threadpool(sync_engine.save_state)
+        return {"status": "purged", "removed_count": removed}
 
 
 @app.delete("/trash")
 async def empty_trash():
     """Permanently empty all items from local Trash."""
-    removed = sync_engine.purge_trash(None)
-    sync_engine.save_state()
-    return {"status": "emptied", "removed_count": removed}
+    async with _get_sync_lock():
+        removed = sync_engine.purge_trash(None)
+        await run_in_threadpool(sync_engine.save_state)
+        return {"status": "emptied", "removed_count": removed}
 
 
 @app.post("/contacts/bulk-delete")
@@ -1581,22 +1665,25 @@ async def bulk_delete_contacts(
 ):
     unique_ids = set(payload.contact_ids)
     _enforce_mass_delete_guard(len(unique_ids), force, "bulk delete")
-    if len(unique_ids) > MASS_DELETE_THRESHOLD and sync_engine.contacts:
-        backup_entry = create_provider_snapshot("unified", sync_engine.contacts, reason="manual")
-        _record_activity(
-            "backup",
-            f"Pre-delete backup saved ({backup_entry.filename})",
-            counts={"contacts": len(sync_engine.contacts)},
-            details={
-                "provider": backup_entry.provider,
-                "filename": backup_entry.filename,
-                "trigger": "bulk_delete",
-            },
-        )
+    async with _get_sync_lock():
+        if len(unique_ids) > MASS_DELETE_THRESHOLD and sync_engine.contacts:
+            backup_entry = await run_in_threadpool(
+                create_provider_snapshot, "unified", list(sync_engine.contacts), reason="manual"
+            )
+            _record_activity(
+                "backup",
+                f"Pre-delete backup saved ({backup_entry.filename})",
+                counts={"contacts": len(sync_engine.contacts)},
+                details={
+                    "provider": backup_entry.provider,
+                    "filename": backup_entry.filename,
+                    "trigger": "bulk_delete",
+                },
+            )
 
-    deleted = sync_engine.delete_contacts(unique_ids)
-    sync_engine.save_state()
-    return {"status": "deleted", "deleted_count": deleted}
+        deleted = sync_engine.delete_contacts(unique_ids)
+        await run_in_threadpool(sync_engine.save_state)
+        return {"status": "deleted", "deleted_count": deleted}
 
 
 @app.post("/contacts/bulk-update")
@@ -1617,115 +1704,143 @@ async def bulk_update_contacts(payload: BulkUpdateRequest):
     if not has_field_change:
         return {"status": "updated", "updated_count": 0}
 
-    if len(unique_ids) >= 2 and sync_engine.contacts:
-        backup_entry = create_provider_snapshot("unified", sync_engine.contacts, reason="manual")
-        _record_activity(
-            "backup",
-            f"Pre-bulk-edit backup saved ({backup_entry.filename})",
-            counts={"contacts": len(sync_engine.contacts)},
-            details={
-                "provider": backup_entry.provider,
-                "filename": backup_entry.filename,
-                "trigger": "bulk_update",
-            },
-        )
+    async with _get_sync_lock():
+        if len(unique_ids) >= 2 and sync_engine.contacts:
+            backup_entry = await run_in_threadpool(
+                create_provider_snapshot, "unified", list(sync_engine.contacts), reason="manual"
+            )
+            _record_activity(
+                "backup",
+                f"Pre-bulk-edit backup saved ({backup_entry.filename})",
+                counts={"contacts": len(sync_engine.contacts)},
+                details={
+                    "provider": backup_entry.provider,
+                    "filename": backup_entry.filename,
+                    "trigger": "bulk_update",
+                },
+            )
 
-    valid_group_ids = {g.id for g in groups_db}
-    add_gids = [gid for gid in payload.add_group_ids if gid in valid_group_ids]
-    remove_gid_set = {gid for gid in payload.remove_group_ids if gid in valid_group_ids}
-    now_ts = datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
+        valid_group_ids = {g.id for g in groups_db}
+        add_gids = [gid for gid in payload.add_group_ids if gid in valid_group_ids]
+        remove_gid_set = {gid for gid in payload.remove_group_ids if gid in valid_group_ids}
+        now_ts = datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
 
-    updated_count = 0
-    affected_contacts: List[Dict[str, str]] = []
+        updated_count = 0
+        matched_ids: Set[UUID] = set()
+        affected_contacts: List[Dict[str, str]] = []
+        affected_contact_objs: List[CanonicalContact] = []
 
-    for contact in sync_engine.contacts:
-        if contact.id not in unique_ids:
-            continue
-        changed = False
+        for contact in sync_engine.contacts:
+            if contact.id not in unique_ids:
+                continue
+            matched_ids.add(contact.id)
+            changed = False
 
-        if payload.company is not None:
-            new_company = payload.company.strip() or None
-            if contact.company != new_company:
-                contact.company = new_company
+            if payload.company is not None:
+                new_company = payload.company.strip() or None
+                if contact.company != new_company:
+                    contact.company = new_company
+                    changed = True
+
+            if payload.title is not None:
+                new_title = payload.title.strip() or None
+                if contact.title != new_title:
+                    contact.title = new_title
+                    changed = True
+
+            if payload.profile is not None and contact.profile != payload.profile:
+                contact.profile = payload.profile
                 changed = True
 
-        if payload.title is not None:
-            new_title = payload.title.strip() or None
-            if contact.title != new_title:
-                contact.title = new_title
+            if payload.pinned is not None and contact.pinned != payload.pinned:
+                contact.pinned = payload.pinned
                 changed = True
 
-        if payload.profile is not None and contact.profile != payload.profile:
-            contact.profile = payload.profile
-            changed = True
+            if payload.notes_mode == "clear":
+                if contact.notes:
+                    contact.notes = None
+                    changed = True
+            elif payload.notes_mode == "replace":
+                new_notes = (payload.notes or "").strip() or None
+                if contact.notes != new_notes:
+                    contact.notes = new_notes
+                    changed = True
+            elif payload.notes_mode == "append":
+                addition = (payload.notes or "").strip()
+                if addition:
+                    existing_notes = (contact.notes or "").strip()
+                    contact.notes = f"{existing_notes}\n{addition}" if existing_notes else addition
+                    changed = True
 
-        if payload.pinned is not None and contact.pinned != payload.pinned:
-            contact.pinned = payload.pinned
-            changed = True
+            if add_gids or remove_gid_set:
+                current_groups = list(contact.groups or [])
+                new_groups = [gid for gid in current_groups if gid not in remove_gid_set]
+                for gid in add_gids:
+                    if gid not in new_groups:
+                        new_groups.append(gid)
+                if new_groups != current_groups:
+                    contact.groups = new_groups
+                    changed = True
 
-        if payload.notes_mode == "clear":
-            if contact.notes:
-                contact.notes = None
-                changed = True
-        elif payload.notes_mode == "replace":
-            new_notes = (payload.notes or "").strip() or None
-            if contact.notes != new_notes:
-                contact.notes = new_notes
-                changed = True
-        elif payload.notes_mode == "append":
-            addition = (payload.notes or "").strip()
-            if addition:
-                existing_notes = (contact.notes or "").strip()
-                contact.notes = f"{existing_notes}\n{addition}" if existing_notes else addition
-                changed = True
+            if changed:
+                contact.updated_at = now_ts
+                contact.last_modified = now_ts
+                updated_count += 1
+                affected_contact_objs.append(contact)
+                if len(affected_contacts) < 25:
+                    affected_contacts.append({"id": str(contact.id), "name": contact_display_name(contact)})
 
-        if add_gids or remove_gid_set:
-            current_groups = list(contact.groups or [])
-            new_groups = [gid for gid in current_groups if gid not in remove_gid_set]
-            for gid in add_gids:
-                if gid not in new_groups:
-                    new_groups.append(gid)
-            if new_groups != current_groups:
-                contact.groups = new_groups
-                changed = True
+        group_members_changed = False
+        touched_groups: List[ContactGroup] = []
+        if (add_gids or remove_gid_set) and matched_ids:
+            add_gid_set = set(add_gids)
+            for grp in groups_db:
+                before_members = list(grp.members)
+                if grp.id in add_gid_set:
+                    existing_members = set(grp.members)
+                    for cid in matched_ids:
+                        if cid not in existing_members:
+                            grp.members.append(cid)
+                            existing_members.add(cid)
+                if grp.id in remove_gid_set:
+                    grp.members = [mid for mid in grp.members if mid not in matched_ids]
+                if grp.members != before_members:
+                    group_members_changed = True
+                if grp.id in add_gid_set or grp.id in remove_gid_set:
+                    touched_groups.append(grp)
 
-        if changed:
-            contact.updated_at = now_ts
-            contact.last_modified = now_ts
-            updated_count += 1
-            if len(affected_contacts) < 25:
-                affected_contacts.append({"id": str(contact.id), "name": contact_display_name(contact)})
+        if updated_count > 0 or group_members_changed:
+            await run_in_threadpool(sync_engine.save_state)
+        if touched_groups:
+            for grp in touched_groups:
+                mset = set(grp.members)
+                mcontacts = [c for c in sync_engine.contacts if c.id in mset]
+                try:
+                    await _sync_group_update_to_provider(
+                        grp,
+                        mcontacts,
+                        remove_missing=grp.id in remove_gid_set,
+                        affected_contacts=affected_contact_objs,
+                    )
+                except Exception:
+                    pass
+        if updated_count > 0:
+            _record_activity(
+                "details",
+                f"Bulk edited {updated_count} {'contact' if updated_count == 1 else 'contacts'}",
+                counts={"contacts": updated_count},
+                details={"trigger": "bulk_update"},
+            )
+            log_event(
+                "INFO",
+                "unified",
+                "edit",
+                f"Bulk edited {updated_count} {'contact' if updated_count == 1 else 'contacts'}",
+                category="details",
+                affected_contacts=affected_contacts,
+            )
 
-    if add_gids or remove_gid_set:
-        add_gid_set = set(add_gids)
-        for grp in groups_db:
-            if grp.id in add_gid_set:
-                existing_members = set(grp.members)
-                for cid in unique_ids:
-                    if cid not in existing_members:
-                        grp.members.append(cid)
-                        existing_members.add(cid)
-            if grp.id in remove_gid_set:
-                grp.members = [mid for mid in grp.members if mid not in unique_ids]
-
-    if updated_count > 0:
-        sync_engine.save_state()
-        _record_activity(
-            "details",
-            f"Bulk edited {updated_count} {'contact' if updated_count == 1 else 'contacts'}",
-            counts={"contacts": updated_count},
-            details={"trigger": "bulk_update"},
-        )
-        log_event(
-            "INFO",
-            "unified",
-            "edit",
-            f"Bulk edited {updated_count} {'contact' if updated_count == 1 else 'contacts'}",
-            category="details",
-            affected_contacts=affected_contacts,
-        )
-
-    return {"status": "updated", "updated_count": updated_count}
+        return {"status": "updated", "updated_count": updated_count}
 
 
 @app.post("/contacts/import")
@@ -1742,11 +1857,22 @@ async def import_contacts(payload: ImportContactsRequest):
         )
 
     if ext == ".vcf":
-        parsed_contacts = _parse_vcf_contacts(payload.content or "")
+        parsed_contacts = await run_in_threadpool(_parse_vcf_contacts, payload.content or "")
     else:
-        parsed_contacts = _parse_csv_contacts(payload.content or "")
+        parsed_contacts = await run_in_threadpool(_parse_csv_contacts, payload.content or "")
 
-    backup_entry = create_provider_snapshot("unified", sync_engine.contacts, reason="pre_import")
+    async with _get_sync_lock():
+        return await run_in_threadpool(
+            _import_contacts_locked, parsed_contacts, filename, ext
+        )
+
+
+def _import_contacts_locked(
+    parsed_contacts: List[CanonicalContact],
+    filename: str,
+    ext: str,
+) -> Dict[str, int]:
+    backup_entry = create_provider_snapshot("unified", list(sync_engine.contacts), reason="pre_import")
     _record_activity(
         "backup",
         f"Pre-import backup saved ({backup_entry.filename})",
@@ -1760,13 +1886,13 @@ async def import_contacts(payload: ImportContactsRequest):
 
     existing_emails: Set[str] = set()
     existing_phones: Set[str] = set()
-    existing_names: List[str] = []
+    existing_names_by_prefix: Dict[str, List[str]] = {}
     for existing in sync_engine.contacts:
         emails, phones, full_name = _contact_match_keys(existing)
         existing_emails.update(emails)
         existing_phones.update(phones)
-        if full_name:
-            existing_names.append(full_name)
+        if full_name and full_name != "unknown":
+            existing_names_by_prefix.setdefault(full_name[:2], []).append(full_name)
 
     groups_by_name_lower: Dict[str, ContactGroup] = {
         (g.name or "").strip().lower(): g
@@ -1777,7 +1903,17 @@ async def import_contacts(payload: ImportContactsRequest):
     imported = 0
     skipped = 0
     for candidate in parsed_contacts:
-        if _is_duplicate_contact(candidate, existing_emails, existing_phones, existing_names):
+        cand_emails, cand_phones, cand_name = _contact_match_keys(candidate)
+        is_dup = bool(
+            (cand_emails and cand_emails.intersection(existing_emails))
+            or (cand_phones and cand_phones.intersection(existing_phones))
+        )
+        if not is_dup and cand_name and cand_name != "unknown":
+            for ex_name in existing_names_by_prefix.get(cand_name[:2], ()):
+                if deduplicator._jaro_winkler_similarity(cand_name, ex_name) > 0.9:
+                    is_dup = True
+                    break
+        if is_dup:
             skipped += 1
             continue
         if ext == ".vcf" and candidate.raw_vcard:
@@ -1812,11 +1948,10 @@ async def import_contacts(payload: ImportContactsRequest):
             if grp.id not in candidate.groups:
                 candidate.groups.append(grp.id)
         sync_engine.contacts.append(candidate)
-        emails, phones, full_name = _contact_match_keys(candidate)
-        existing_emails.update(emails)
-        existing_phones.update(phones)
-        if full_name:
-            existing_names.append(full_name)
+        existing_emails.update(cand_emails)
+        existing_phones.update(cand_phones)
+        if cand_name and cand_name != "unknown":
+            existing_names_by_prefix.setdefault(cand_name[:2], []).append(cand_name)
         imported += 1
 
     if imported > 0:
@@ -2375,7 +2510,7 @@ async def _sync_group_delete_to_provider(
     return succeeded
 
 
-def _deduplicate_groups_by_name() -> List[ContactGroup]:
+def _deduplicate_groups_by_name(save_if_changed: bool = True) -> List[ContactGroup]:
     buckets: Dict[str, List[ContactGroup]] = {}
     order: List[str] = []
     for grp in groups_db:
@@ -2384,6 +2519,12 @@ def _deduplicate_groups_by_name() -> List[ContactGroup]:
             buckets[key] = []
             order.append(key)
         buckets[key].append(grp)
+
+    # Single-pass O(C) index of contact memberships per group ID
+    contacts_by_gid: Dict[UUID, List[CanonicalContact]] = {}
+    for contact in sync_engine.contacts:
+        for gid in contact.groups or ():
+            contacts_by_gid.setdefault(gid, []).append(contact)
 
     changed = False
     deduped: List[ContactGroup] = []
@@ -2415,12 +2556,15 @@ def _deduplicate_groups_by_name() -> List[ContactGroup]:
                     seen_members.add(mid)
                     merged_members.append(mid)
 
-        for contact in sync_engine.contacts:
-            if not contact.groups:
-                continue
-            has_bucket_ref = any(gid in bucket_ids for gid in contact.groups)
-            if not has_bucket_ref:
-                continue
+        bucket_contacts: List[CanonicalContact] = []
+        seen_cids: Set[UUID] = set()
+        for gid in bucket_ids:
+            for c in contacts_by_gid.get(gid, ()):
+                if c.id not in seen_cids:
+                    seen_cids.add(c.id)
+                    bucket_contacts.append(c)
+
+        for contact in bucket_contacts:
             if contact.id not in seen_members:
                 seen_members.add(contact.id)
                 merged_members.append(contact.id)
@@ -2453,7 +2597,8 @@ def _deduplicate_groups_by_name() -> List[ContactGroup]:
         changed = True
     if changed:
         groups_db[:] = deduped
-        sync_engine.save_state()
+        if save_if_changed:
+            sync_engine.save_state()
     return groups_db
 
 
@@ -2519,43 +2664,49 @@ async def get_groups():
 
 @app.post("/groups", response_model=ContactGroup)
 async def create_group(payload: CreateGroupRequest):
-    name = (payload.name or "").strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="Group name is required")
+    async with _get_sync_lock():
+        name = (payload.name or "").strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="Group name is required")
 
-    member_uuids = _parse_member_uuids(payload.member_ids)
-    new_group = ContactGroup(
-        name=name,
-        origin=payload.origin or "local",
-        provider=payload.provider or "all",
-        members=member_uuids,
-    )
+        member_uuids = _parse_member_uuids(payload.member_ids)
+        new_group = ContactGroup(
+            name=name,
+            origin=payload.origin or "local",
+            provider=payload.provider or "all",
+            members=member_uuids,
+        )
 
-    member_set = set(member_uuids)
-    matched_contacts: List[CanonicalContact] = []
-    if member_set:
-        for contact in sync_engine.contacts:
-            if contact.id in member_set:
-                matched_contacts.append(contact)
-                if new_group.id not in contact.groups:
-                    contact.groups.append(new_group.id)
+        member_set = set(member_uuids)
+        matched_contacts: List[CanonicalContact] = []
+        if member_set:
+            for contact in sync_engine.contacts:
+                if contact.id in member_set:
+                    matched_contacts.append(contact)
+                    if new_group.id not in contact.groups:
+                        contact.groups.append(new_group.id)
 
-    remote_id = await _sync_group_create_to_provider(new_group, matched_contacts)
-    if remote_id:
-        new_group.remote_id = remote_id
+        remote_id = await _sync_group_create_to_provider(new_group, matched_contacts)
+        if remote_id:
+            new_group.remote_id = remote_id
 
-    groups_db.append(new_group)
-    _deduplicate_groups_by_name()
-    sync_engine.save_state()
-    name_key = name.lower()
-    for group in groups_db:
-        if group.id == new_group.id or (group.name or "").strip().lower() == name_key:
-            return group
-    return new_group
+        groups_db.append(new_group)
+        _deduplicate_groups_by_name(save_if_changed=False)
+        await run_in_threadpool(sync_engine.save_state)
+        name_key = name.lower()
+        for group in groups_db:
+            if group.id == new_group.id or (group.name or "").strip().lower() == name_key:
+                return group
+        return new_group
 
 
 @app.put("/groups/{group_id}", response_model=ContactGroup)
 async def update_group(group_id: UUID, payload: UpdateGroupRequest):
+    async with _get_sync_lock():
+        return await _update_group_locked(group_id, payload)
+
+
+async def _update_group_locked(group_id: UUID, payload: UpdateGroupRequest) -> ContactGroup:
     target_group: Optional[ContactGroup] = None
     for group in groups_db:
         if group.id == group_id:
@@ -2610,21 +2761,27 @@ async def update_group(group_id: UUID, payload: UpdateGroupRequest):
 
 @app.post("/groups/{group_id}/members", response_model=ContactGroup)
 async def add_group_members(group_id: UUID, payload: AddGroupMembersRequest):
-    target_group: Optional[ContactGroup] = None
-    for group in groups_db:
-        if group.id == group_id:
-            target_group = group
-            break
-    if target_group is None:
-        raise HTTPException(status_code=404, detail="Group not found")
+    async with _get_sync_lock():
+        target_group: Optional[ContactGroup] = None
+        for group in groups_db:
+            if group.id == group_id:
+                target_group = group
+                break
+        if target_group is None:
+            raise HTTPException(status_code=404, detail="Group not found")
 
-    raw_ids = payload.member_ids if payload.member_ids is not None else (payload.contact_ids or [])
-    await _add_members_to_group(target_group, raw_ids)
-    return target_group
+        raw_ids = payload.member_ids if payload.member_ids is not None else (payload.contact_ids or [])
+        await _add_members_to_group(target_group, raw_ids)
+        return target_group
 
 
 @app.delete("/groups/{group_id}")
 async def delete_group(group_id: UUID):
+    async with _get_sync_lock():
+        return await _delete_group_locked(group_id)
+
+
+async def _delete_group_locked(group_id: UUID) -> Dict[str, Any]:
     target_index: Optional[int] = None
     for idx, group in enumerate(groups_db):
         if group.id == group_id:
@@ -2741,21 +2898,22 @@ async def bulk_tag(payload: BulkTagRequest):
     except Exception:
         raise HTTPException(status_code=400, detail=f"Invalid group UUID: {payload.group_id}")
 
-    target_group: Optional[ContactGroup] = None
-    for group in groups_db:
-        if group.id == group_uuid:
-            target_group = group
-            break
-    if target_group is None:
-        raise HTTPException(status_code=404, detail="Group not found")
+    async with _get_sync_lock():
+        target_group: Optional[ContactGroup] = None
+        for group in groups_db:
+            if group.id == group_uuid:
+                target_group = group
+                break
+        if target_group is None:
+            raise HTTPException(status_code=404, detail="Group not found")
 
-    matched_count, added_count = await _add_members_to_group(target_group, payload.contact_ids)
-    return {
-        "status": "success",
-        "count": matched_count,
-        "added": added_count,
-        "group": target_group,
-    }
+        matched_count, added_count = await _add_members_to_group(target_group, payload.contact_ids)
+        return {
+            "status": "success",
+            "count": matched_count,
+            "added": added_count,
+            "group": target_group,
+        }
 
 
 def _deterministic_cluster_id(contact_ids: List[UUID]) -> UUID:
@@ -2773,7 +2931,9 @@ class MergeDuplicatesRequest(BaseModel):
 
 @app.get("/duplicates", response_model=List[DuplicateCluster])
 async def get_duplicates():
-    raw_clusters = deduplicator.find_duplicates(sync_engine.contacts)
+    raw_clusters = await run_in_threadpool(
+        deduplicator.find_duplicates, list(sync_engine.contacts)
+    )
     return [
         DuplicateCluster(
             cluster_id=_deterministic_cluster_id(c["contacts"]),
@@ -2787,6 +2947,11 @@ async def get_duplicates():
 
 @app.post("/duplicates/merge", response_model=CanonicalContact)
 async def merge_duplicate_cluster(req: MergeDuplicatesRequest):
+    async with _get_sync_lock():
+        return await run_in_threadpool(_merge_duplicate_cluster_locked, req)
+
+
+def _merge_duplicate_cluster_locked(req: MergeDuplicatesRequest) -> CanonicalContact:
     contact_map = {c.id: c for c in sync_engine.contacts}
     member_ids: List[UUID] = []
     if req.contact_ids:
@@ -2931,6 +3096,11 @@ class ApplyHygieneFixRequest(BaseModel):
 @app.post("/duplicates/merge-exact")
 async def merge_exact_duplicates():
     """Batch-merge all exact-match (confidence >= 1.0) duplicate clusters after taking a pre-merge backup."""
+    async with _get_sync_lock():
+        return await run_in_threadpool(_merge_exact_duplicates_locked)
+
+
+def _merge_exact_duplicates_locked() -> Dict[str, Any]:
     exact_clusters = [
         c for c in deduplicator.find_duplicates(sync_engine.contacts)
         if float(c.get("confidence", 0.0)) >= 1.0 and len(c.get("contacts", [])) >= 2
@@ -2993,12 +3163,17 @@ async def merge_exact_duplicates():
 @app.get("/duplicates/fixes")
 async def get_hygiene_fixes():
     """Return single-contact hygiene issues (duplicate fields, unformatted phones, empty stubs)."""
-    return deduplicator.find_hygiene_issues(sync_engine.contacts)
+    return await run_in_threadpool(deduplicator.find_hygiene_issues, list(sync_engine.contacts))
 
 
 @app.post("/duplicates/fixes/apply")
 async def apply_hygiene_fixes(req: ApplyHygieneFixRequest):
     """Apply one or all safe single-contact hygiene fixes."""
+    async with _get_sync_lock():
+        return await run_in_threadpool(_apply_hygiene_fixes_locked, req)
+
+
+def _apply_hygiene_fixes_locked(req: ApplyHygieneFixRequest) -> Dict[str, int]:
     now_ts = datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
     fixed_count = 0
     deleted_count = 0
@@ -3034,9 +3209,7 @@ async def apply_hygiene_fixes(req: ApplyHygieneFixRequest):
         if not req.contact_id or not req.issue_type:
             raise HTTPException(status_code=400, detail="contact_id and issue_type are required")
         if req.issue_type == "empty_stub":
-            before = len(sync_engine.contacts)
-            sync_engine.contacts = [c for c in sync_engine.contacts if c.id != req.contact_id]
-            deleted_count = before - len(sync_engine.contacts)
+            deleted_count = sync_engine.delete_contacts([req.contact_id])
             if deleted_count == 0:
                 raise HTTPException(status_code=404, detail="Contact not found")
             sync_engine.save_state()
@@ -3399,48 +3572,54 @@ async def start_account_oauth(provider: str, payload: Dict[str, Any] = Body(defa
     sync_direction = payload.get("sync_direction", "two_way")
     auto_sync_minutes = payload.get("auto_sync_minutes", 15)
     display_name = payload.get("name") or ("Google Contacts" if provider_key == "google" else "Microsoft 365")
+    loop = asyncio.get_running_loop()
+
+    async def _apply_oauth_tokens(creds: Dict[str, Any]) -> None:
+        async with _get_sync_lock():
+            target_id = _resolve_account_id(
+                provider_key,
+                email_or_user=creds.get("email"),
+                explicit_id=payload.get("account_id"),
+                add_new=bool(payload.get("add_new")),
+            )
+            existing = sync_engine.accounts.get(target_id)
+            merged_creds = dict(sync_engine.get_credentials(target_id))
+            merged_creds.update(creds)
+            resolved_name = (
+                existing.name
+                if existing
+                else (f"{display_name} ({creds['email']})" if creds.get("email") else display_name)
+            )
+            account = AccountConfig(
+                id=target_id,
+                name=resolved_name,
+                type=provider_key,
+                credentials={},
+                enabled=True,
+                sync_direction=existing.sync_direction if existing else sync_direction,
+                auto_sync_minutes=existing.auto_sync_minutes if existing else auto_sync_minutes,
+                last_error=None,
+                stats=existing.stats if existing else {"pulled": 0, "pushed": 0, "conflicts": 0},
+            )
+            sync_engine.upsert_account(account, credentials=merged_creds)
+            _record_activity("sync", f"Connected {display_name} via browser OAuth", details={"provider": provider_key})
+            log_event(
+                "INFO",
+                provider_key,
+                "oauth",
+                f"Completed browser OAuth sign-in for {provider_key}",
+            )
 
     def _on_tokens(creds: Dict[str, Any]) -> None:
-        target_id = _resolve_account_id(
-            provider_key,
-            email_or_user=creds.get("email"),
-            explicit_id=payload.get("account_id"),
-            add_new=bool(payload.get("add_new")),
-        )
-        existing = sync_engine.accounts.get(target_id)
-        merged_creds = dict(sync_engine.get_credentials(target_id))
-        merged_creds.update(creds)
-        resolved_name = (
-            existing.name
-            if existing
-            else (f"{display_name} ({creds['email']})" if creds.get("email") else display_name)
-        )
-        account = AccountConfig(
-            id=target_id,
-            name=resolved_name,
-            type=provider_key,
-            credentials={},
-            enabled=True,
-            sync_direction=existing.sync_direction if existing else sync_direction,
-            auto_sync_minutes=existing.auto_sync_minutes if existing else auto_sync_minutes,
-            last_error=None,
-            stats=existing.stats if existing else {"pulled": 0, "pushed": 0, "conflicts": 0},
-        )
-        sync_engine.upsert_account(account, credentials=merged_creds)
-        _save_credentials_store()
-        _record_activity("sync", f"Connected {display_name} via browser OAuth", details={"provider": provider_key})
-        log_event(
-            "INFO",
-            provider_key,
-            "oauth",
-            f"Completed browser OAuth sign-in for {provider_key}",
-        )
+        fut = asyncio.run_coroutine_threadsafe(_apply_oauth_tokens(creds), loop)
+        fut.result(timeout=15.0)
 
     log_event("INFO", provider_key, "oauth", f"Started browser OAuth flow for {provider_key}")
+    saved_creds = {} if payload.get("add_new") else sync_engine.get_credentials(provider_key)
     return start_loopback_oauth(
         provider=provider_key,
         payload=payload,
-        saved_creds=sync_engine.get_credentials(provider_key),
+        saved_creds=saved_creds,
         on_tokens=_on_tokens,
     )
 
@@ -3461,34 +3640,37 @@ async def test_account(provider: str, config: Dict[str, Any] = Body(default={}))
         raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
 
     if provider_key == "macos":
-        mac_provider = MacOSContactsProvider()
-        ok, msg = mac_provider.ensure_access(request_if_needed=True)
-        if not ok:
-            return {
-                "ok": False,
-                "provider": "macos",
-                "detail": msg,
-                "guidance": _auth_guidance("macos"),
-            }
-        try:
-            containers = mac_provider.list_containers()
-            groups = mac_provider.list_groups_sync()
-            names = [c["name"] for c in containers]
-            summary = ", ".join(dict.fromkeys(names)) if names else "On My Mac"
-            return {
-                "ok": True,
-                "provider": "macos",
-                "containers": containers,
-                "groups_count": len(groups),
-                "detail": f"Connected to macOS Contacts ({summary}) with {len(groups)} list(s).",
-            }
-        except Exception as exc:
-            return {
-                "ok": False,
-                "provider": "macos",
-                "detail": f"Failed reading macOS Contacts: {exc}",
-                "guidance": _auth_guidance("macos"),
-            }
+        def _test_macos_sync() -> Dict[str, Any]:
+            mac_provider = MacOSContactsProvider()
+            ok, msg = mac_provider.ensure_access(request_if_needed=True)
+            if not ok:
+                return {
+                    "ok": False,
+                    "provider": "macos",
+                    "detail": msg,
+                    "guidance": _auth_guidance("macos"),
+                }
+            try:
+                containers = mac_provider.list_containers()
+                groups = mac_provider.list_groups_sync()
+                names = [c["name"] for c in containers]
+                summary = ", ".join(dict.fromkeys(names)) if names else "On My Mac"
+                return {
+                    "ok": True,
+                    "provider": "macos",
+                    "containers": containers,
+                    "groups_count": len(groups),
+                    "detail": f"Connected to macOS Contacts ({summary}) with {len(groups)} list(s).",
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "provider": "macos",
+                    "detail": f"Failed reading macOS Contacts: {exc}",
+                    "guidance": _auth_guidance("macos"),
+                }
+
+        return await run_in_threadpool(_test_macos_sync)
 
     merged_config = dict(sync_engine.get_credentials(provider_key))
     if isinstance(config.get("credentials"), dict):
@@ -3626,8 +3808,9 @@ async def test_account(provider: str, config: Dict[str, Any] = Body(default={}))
                 authority=authority,
                 client_credential=merged_config["client_secret"],
             )
-            token_resp = msal_app.acquire_token_for_client(
-                scopes=["https://graph.microsoft.com/.default"]
+            token_resp = await run_in_threadpool(
+                msal_app.acquire_token_for_client,
+                scopes=["https://graph.microsoft.com/.default"],
             )
             if not isinstance(token_resp, dict) or "access_token" not in token_resp:
                 err_desc = (
@@ -3708,6 +3891,15 @@ async def _trigger_initial_pull_reconcile(provider_key: str) -> None:
 
 @app.post("/accounts/{provider}", response_model=AccountConfig)
 async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
+    reconcile_target_id: Optional[str] = None
+    async with _get_sync_lock():
+        saved, reconcile_target_id = await run_in_threadpool(_add_account_locked, provider, config)
+    if reconcile_target_id:
+        asyncio.create_task(_trigger_initial_pull_reconcile(reconcile_target_id))
+    return saved
+
+
+def _add_account_locked(provider: str, config: Dict[str, Any]) -> Tuple[AccountConfig, Optional[str]]:
     raw_id = provider.lower()
     provider_key = _provider_from_account_id(raw_id)
     if provider_key not in {"macos", "icloud", "google", "m365"}:
@@ -3821,6 +4013,7 @@ async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
         stats=stats,
         bridged_containers=bridged_containers,
     )
+    reconcile_id: Optional[str] = None
     should_disconnect = bool(config.get("disconnect") or config.get("clear_credentials"))
     if should_disconnect:
         sync_engine.remove_credentials(target_id, persist=False)
@@ -3843,22 +4036,27 @@ async def add_account(provider: str, config: Dict[str, Any] = Body(default={})):
         saved = sync_engine.upsert_account(new_account, credentials=merged_credentials)
         if enabled and provider_key in _APPLE_MUTUALLY_EXCLUSIVE_PAIRS:
             _enforce_apple_mutual_exclusion(provider_key)
-        _save_credentials_store()
-        if enabled and not was_active and sync_direction not in ("push", "push_only"):
-            asyncio.create_task(_trigger_initial_pull_reconcile(target_id))
+        reconcile_id = (
+            target_id
+            if (enabled and not was_active and sync_direction not in ("push", "push_only"))
+            else None
+        )
     if provider_key == "macos":
         saved_creds = sync_engine.get_credentials(provider_key)
-        return saved.model_copy(
-            update={
-                "bridged_containers": bridged_containers,
-                "credentials": {
-                    "skip_providers": list(saved_creds.get("skip_providers") or [])
-                    if isinstance(saved_creds, dict)
-                    else []
-                },
-            }
+        return (
+            saved.model_copy(
+                update={
+                    "bridged_containers": bridged_containers,
+                    "credentials": {
+                        "skip_providers": list(saved_creds.get("skip_providers") or [])
+                        if isinstance(saved_creds, dict)
+                        else []
+                    },
+                }
+            ),
+            reconcile_id,
         )
-    return saved
+    return saved, reconcile_id if not should_disconnect else None
 
 
 @app.delete("/accounts/{provider}")
@@ -3867,13 +4065,14 @@ async def disconnect_account(provider: str):
     provider_key = _provider_from_account_id(target_id)
     if provider_key not in {"macos", "icloud", "google", "m365"}:
         raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
-    sync_engine.remove_credentials(target_id, persist=False)
-    if target_id in sync_engine.accounts:
-        sync_engine.accounts.pop(target_id, None)
-        sync_engine.save_state()
-    _save_credentials_store()
-    log_event("INFO", provider_key, "account", f"Disconnected {target_id} account and cleared credentials")
-    return {"status": "disconnected", "provider": provider_key, "account_id": target_id}
+    async with _get_sync_lock():
+        sync_engine.remove_credentials(target_id, persist=False)
+        if target_id in sync_engine.accounts:
+            sync_engine.accounts.pop(target_id, None)
+            await run_in_threadpool(sync_engine.save_state)
+        _save_credentials_store()
+        log_event("INFO", provider_key, "account", f"Disconnected {target_id} account and cleared credentials")
+        return {"status": "disconnected", "provider": provider_key, "account_id": target_id}
 
 
 @app.get("/sync/status")
@@ -4053,7 +4252,7 @@ async def get_sync_logs(
 @app.get("/backups", response_model=List[BackupEntry])
 async def get_backups(provider: Optional[str] = Query(default=None)):
     try:
-        return list_provider_backups(provider=provider)
+        return await run_in_threadpool(list_provider_backups, provider=provider)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -4100,19 +4299,20 @@ async def post_create_backup(payload: CreateBackupRequest):
 
 @app.post("/backups/restore")
 async def post_restore_backup(payload: RestoreBackupRequest):
-    try:
-        result = await restore_provider_backup(
-            provider=payload.provider,
-            filename=payload.filename,
-            mode=payload.mode,
-            sync_engine=sync_engine,
-        )
-    except ValueError as exc:
-        log_event("ERROR", payload.provider, "restore", f"Restore failed for {payload.filename}: {exc}")
-        raise HTTPException(status_code=400, detail=str(exc))
-    except FileNotFoundError as exc:
-        log_event("ERROR", payload.provider, "restore", f"Backup not found for restore: {payload.filename}")
-        raise HTTPException(status_code=404, detail=str(exc))
+    async with _get_sync_lock():
+        try:
+            result = await restore_provider_backup(
+                provider=payload.provider,
+                filename=payload.filename,
+                mode=payload.mode,
+                sync_engine=sync_engine,
+            )
+        except ValueError as exc:
+            log_event("ERROR", payload.provider, "restore", f"Restore failed for {payload.filename}: {exc}")
+            raise HTTPException(status_code=400, detail=str(exc))
+        except FileNotFoundError as exc:
+            log_event("ERROR", payload.provider, "restore", f"Backup not found for restore: {payload.filename}")
+            raise HTTPException(status_code=404, detail=str(exc))
 
     safety_backup = result.get("safety_backup") or {}
     _record_activity(

@@ -1,3 +1,5 @@
+import datetime
+import json
 import os
 import tempfile
 import unittest
@@ -590,6 +592,119 @@ class TestSyncEngineAndDedupe(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(icloud_personal.pushed, [])
             # Liam (Personal) is NEVER pushed to google (Work) or m365 (Work).
             self.assertEqual(google_work.pushed, [])
+
+    async def test_provider_filter_preserves_star_dirty_and_90_day_tombstones(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "hub_state.json")
+            backup_dir = os.path.join(tmpdir, "backups")
+            ignored_path = os.path.join(tmpdir, "ignored.json")
+
+            g_adapter = _FakeSyncAdapter()
+            m_adapter = _FakeSyncAdapter()
+            m_adapter.provider = "m365"
+            c1 = CanonicalContact(
+                first_name="Nora",
+                last_name="Star",
+                emails=[EmailEntry(label="Work", email="nora@example.com")],
+                dirty_providers=["*"],
+                create_in_providers=["*"],
+            )
+            engine = HubSyncEngine(
+                state_path=state_path,
+                backup_dir=backup_dir,
+                deduplicator=ContactDeduplicator(backup_dir=backup_dir, ignored_state_path=ignored_path),
+                adapters={"google": g_adapter, "m365": m_adapter},
+                seed_contacts=[c1],
+            )
+            engine.accounts = {
+                "google": AccountConfig(id="google", name="Google", type="google", enabled=True, sync_direction="two_way"),
+                "m365": AccountConfig(id="m365", name="M365", type="m365", enabled=True, sync_direction="two_way"),
+            }
+            for k in engine.accounts:
+                engine._credentials[k] = {"access_token": "fake"}
+
+            # Single-provider sync must push to google WITHOUT wiping m365 from '*' queue.
+            await engine.sync(provider_filter="google")
+            self.assertEqual(g_adapter.pushed, [str(c1.id)])
+            self.assertIn("m365", c1.create_in_providers)
+
+            # Completed tombstone aged 45 days must remain in 90-day Trash across sync().
+            removed = CanonicalContact(first_name="Old", last_name="Trash")
+            tomb = engine.queue_contact_deletion(removed)
+            assert tomb is not None
+            tomb.provider_ids = {}
+            tomb.deleted_at = (
+                datetime.datetime.now(tz=datetime.timezone.utc) - datetime.timedelta(days=45)
+            ).isoformat()
+            await engine.sync(provider_filter="google")
+            self.assertEqual(len(engine.deleted_contacts), 1)
+            self.assertEqual(engine.deleted_contacts[0].contact_id, str(removed.id))
+
+    async def test_multi_account_link_key_delete_and_scope_update_block(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "hub_state.json")
+            backup_dir = os.path.join(tmpdir, "backups")
+            ignored_path = os.path.join(tmpdir, "ignored.json")
+
+            g_adapter = _FakeSyncAdapter()
+            linked_c = CanonicalContact(
+                first_name="Linked",
+                last_name="WorkUser",
+                profile="work",
+                links={
+                    "google_work": ProviderLink(
+                        provider="google",
+                        remote_id="people/work-1",
+                        etag="e1",
+                        last_synced_hash="stale-hash",
+                    )
+                },
+            )
+            del_c = CanonicalContact(
+                first_name="Drop",
+                last_name="WorkUser",
+                links={
+                    "google_work": ProviderLink(
+                        provider="google",
+                        remote_id="people/work-del-1",
+                    )
+                },
+            )
+            engine = HubSyncEngine(
+                state_path=state_path,
+                backup_dir=backup_dir,
+                deduplicator=ContactDeduplicator(backup_dir=backup_dir, ignored_state_path=ignored_path),
+                adapters={"google": g_adapter},
+                seed_contacts=[linked_c, del_c],
+            )
+            engine.accounts = {
+                "google_work": AccountConfig(
+                    id="google_work",
+                    name="Google Work",
+                    type="google",
+                    enabled=True,
+                    sync_direction="push_only",
+                    account_profile="work",
+                ),
+            }
+            engine._credentials["google_work"] = {"access_token": "fake"}
+
+            # Move already-linked contact to personal -> push to google_work must be skipped.
+            linked_c.profile = "personal"
+            linked_c.first_name = "UpdatedName"
+            engine.delete_contacts([del_c.id])
+            await engine.sync()
+            self.assertEqual(g_adapter.pushed, [])
+            self.assertEqual(g_adapter.deleted, ["people/work-del-1"])
+            self.assertEqual(engine.deleted_contacts[0].provider_ids, {})
+
+            # Extra state provider writes once with extra fields.
+            engine.set_extra_state_provider(lambda: {"smart_filters": [{"id": "sf1", "name": "VIP", "rules": []}]})
+            engine.save_state()
+            with open(state_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertEqual(len(saved["smart_filters"]), 1)
+            self.assertEqual(saved["smart_filters"][0]["id"], "sf1")
 
 
 if __name__ == "__main__":

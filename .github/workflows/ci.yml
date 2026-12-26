@@ -123,7 +123,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then VER="0.1.7"; fi
+          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then VER="0.1.8"; fi
           ./packaging/macos/package.sh "$VER"
           ./packaging/macos/verify.sh
           ./packaging/macos/dmg.sh "$VER"
@@ -168,7 +168,7 @@ jobs:
         env:
           CONTACTSCRAFT_BUNDLE_ENV: "1"
         run: |
-          $ver = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.TrimStart('v') } else { '0.1.7' }
+          $ver = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.TrimStart('v') } else { '0.1.8' }
           ./packaging/windows/package.ps1 -Version $ver
           ./packaging/windows/verify.ps1
       - uses: actions/upload-artifact@v4
@@ -202,7 +202,7 @@ jobs:
       - name: Build & verify Linux bundle
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then VER="0.1.7"; fi
+          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then VER="0.1.8"; fi
           ./packaging/linux/package.sh "$VER"
           ./packaging/linux/verify.sh
       - uses: actions/upload-artifact@v4

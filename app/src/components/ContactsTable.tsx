@@ -91,6 +91,7 @@ interface ContactsTableProps {
   onBulkDelete?: () => void;
   onMergeSelected?: () => void;
   onClearChecked?: () => void;
+  onSortedOrderChange?: (ordered: CanonicalContact[]) => void;
 }
 
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ#'.split('');
@@ -150,7 +151,7 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
   directICloudEnabled = false, activeSourceFilter = '', onClearSourceFilter,
   columnFilters = EMPTY_COL_FILTERS, onChangeColumnFilters, onClearColumnFilters,
   onSelectContact, onToggleCheck, onToggleCheckAll, onTogglePin, onInlineUpdate, onCreateNew,
-  onBulkAddToGroup, onCreateGroupForSelected, onBulkEdit, onBulkDelete, onMergeSelected, onClearChecked,
+  onBulkAddToGroup, onCreateGroupForSelected, onBulkEdit, onBulkDelete, onMergeSelected, onClearChecked, onSortedOrderChange,
 }) => {
   const [sortField, setSortField] = useState<SortField>(viewPrefs.sortBy);
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>(viewPrefs.sortBy === 'updated_at' ? 'desc' : 'asc');
@@ -165,6 +166,9 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
   const hTrackRef = useRef<HTMLDivElement | null>(null);
   const headerRefs = useRef<Partial<Record<ColumnId, HTMLTableCellElement | null>>>({});
   const clickTimerRef = useRef<number | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const [vScrollTop, setVScrollTop] = useState(0);
+  const [vViewportH, setVViewportH] = useState(600);
 
   const activeColumns = useMemo<ColumnId[]>(
     () => normalizeVisibleColumns(visibleColumns),
@@ -199,22 +203,33 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
+    const onScroll = () => setVScrollTop(el.scrollTop);
     const measure = () => {
       setContainerWidth(el.clientWidth);
+      setVViewportH(Math.max(200, el.clientHeight));
       syncHScroll();
     };
     measure();
+    el.addEventListener('scroll', onScroll, { passive: true });
     if (typeof ResizeObserver === 'undefined') {
       window.addEventListener('resize', measure);
-      return () => window.removeEventListener('resize', measure);
+      return () => {
+        el.removeEventListener('scroll', onScroll);
+        window.removeEventListener('resize', measure);
+      };
     }
     const obs = new ResizeObserver((entries) => {
       const next = entries[0]?.contentRect?.width ?? el.clientWidth;
+      const nextH = entries[0]?.contentRect?.height ?? el.clientHeight;
       setContainerWidth(Math.round(next));
+      setVViewportH(Math.max(200, Math.round(nextH)));
       syncHScroll();
     });
     obs.observe(el);
-    return () => obs.disconnect();
+    return () => {
+      el.removeEventListener('scroll', onScroll);
+      obs.disconnect();
+    };
   }, [syncHScroll]);
 
   useEffect(() => {
@@ -254,19 +269,23 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
     };
 
     jumpToClientX(e.clientX);
+    dragCleanupRef.current?.();
     const onMove = (ev: MouseEvent) => jumpToClientX(ev.clientX);
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('mouseup', cleanup);
+      if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null;
     };
+    dragCleanupRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('mouseup', cleanup);
   };
 
   const startColumnResize = (e: React.MouseEvent, col: ColumnId) => {
     if (!onResizeColumn) return;
     e.preventDefault();
     e.stopPropagation();
+    dragCleanupRef.current?.();
     const startX = e.clientX;
     const measured = headerRefs.current[col]?.getBoundingClientRect().width;
     const startWidth = measured && measured > 0
@@ -284,17 +303,23 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
       onResizeColumn(col, nextW);
     };
 
-    const onMouseUp = () => {
+    const cleanup = () => {
       setResizingCol(null);
       document.body.style.cursor = prevCursor;
       document.body.style.userSelect = prevSelect;
       window.removeEventListener('mousemove', onMouseMove);
-      window.removeEventListener('mouseup', onMouseUp);
+      window.removeEventListener('mouseup', cleanup);
+      if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null;
     };
 
+    dragCleanupRef.current = cleanup;
     window.addEventListener('mousemove', onMouseMove);
-    window.addEventListener('mouseup', onMouseUp);
+    window.addEventListener('mouseup', cleanup);
   };
+
+  useEffect(() => () => {
+    dragCleanupRef.current?.();
+  }, []);
 
   useEffect(() => {
     setSortField(viewPrefs.sortBy);
@@ -330,6 +355,7 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
   };
 
   const handleStartInlineEdit = (contactId: string, field: InlineEditField) => {
+    if (inlineSaving) return;
     clearPendingRowClick();
     setEditingCell({ contactId, field });
   };
@@ -368,6 +394,37 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
       ) * dir;
     });
   }, [contacts, sortField, sortDir, viewPrefs.nameFormat, groups]);
+
+  useEffect(() => {
+    onSortedOrderChange?.(sorted);
+  }, [sorted, onSortedOrderChange]);
+
+  const useVirtualWindow = sorted.length > 150;
+  const estRowH = viewPrefs.density === 'compact' ? 36 : 48;
+  const overscan = 12;
+  const startIdx = useVirtualWindow ? Math.max(0, Math.floor(vScrollTop / estRowH) - overscan) : 0;
+  const endIdx = useVirtualWindow
+    ? Math.min(sorted.length, Math.ceil((vScrollTop + vViewportH) / estRowH) + overscan)
+    : sorted.length;
+  const topPadPx = useVirtualWindow ? startIdx * estRowH : 0;
+  const bottomPadPx = useVirtualWindow ? Math.max(0, (sorted.length - endIdx) * estRowH) : 0;
+  const visibleRows = useMemo(
+    () => (useVirtualWindow ? sorted.slice(startIdx, endIdx) : sorted),
+    [useVirtualWindow, sorted, startIdx, endIdx],
+  );
+
+  useEffect(() => {
+    if (!selectedId) return;
+    const el = rowRefs.current[selectedId];
+    if (el) {
+      el.scrollIntoView({ block: 'nearest' });
+    } else if (useVirtualWindow && scrollContainerRef.current) {
+      const idx = sorted.findIndex((c) => c.id === selectedId);
+      if (idx >= 0) {
+        scrollContainerRef.current.scrollTop = Math.max(0, idx * estRowH - Math.floor(vViewportH / 2));
+      }
+    }
+  }, [selectedId, useVirtualWindow, sorted, estRowH, vViewportH]);
 
   const firstIndexByLetter = useMemo(() => {
     const map: Record<string, string> = {};
@@ -678,7 +735,12 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
               </tr>
             </thead>
             <tbody>
-              {sorted.map((contact) => {
+              {topPadPx > 0 && (
+                <tr aria-hidden="true" style={{ height: `${topPadPx}px` }}>
+                  <td colSpan={activeColumns.length + (onToggleColumn ? 2 : 1)} className="p-0 border-0" />
+                </tr>
+              )}
+              {visibleRows.map((contact) => {
                 const isSelected = selectedId === contact.id;
                 const isChecked = checkedIds.has(contact.id);
                 const displayName = formatName(contact, viewPrefs.nameFormat);
@@ -696,8 +758,11 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
                 return (
                   <tr
                     key={contact.id}
-                    ref={(el) => { rowRefs.current[contact.id] = el; }}
-                    onClick={() => onSelectContact(contact)}
+                    ref={(el) => {
+                      if (el) rowRefs.current[contact.id] = el;
+                      else delete rowRefs.current[contact.id];
+                    }}
+                    onClick={() => { clearPendingRowClick(); onSelectContact(contact); }}
                     className={`group cursor-pointer transition-colors ${
                       isSelected
                         ? 'bg-blue-50 dark:bg-[#172540]'
@@ -825,6 +890,11 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
                   </tr>
                 );
               })}
+              {bottomPadPx > 0 && (
+                <tr aria-hidden="true" style={{ height: `${bottomPadPx}px` }}>
+                  <td colSpan={activeColumns.length + (onToggleColumn ? 2 : 1)} className="p-0 border-0" />
+                </tr>
+              )}
             </tbody>
           </table>
           {sorted.length === 0 && (

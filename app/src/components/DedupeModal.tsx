@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Ban, CheckCircle2, GitMerge, Loader2, RefreshCw, Sparkles, Trash2, Wand2, X,
 } from 'lucide-react';
@@ -116,31 +116,49 @@ export const DedupeModal: React.FC<DedupeModalProps> = ({
   const [fixes, setFixes] = useState<HygieneIssue[]>([]);
   const [selections, setSelections] = useState<Record<string, ClusterSelection>>({});
   const [loading, setLoading] = useState(false);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
   const [batchMessage, setBatchMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const isManual = Boolean(manualContactIds && manualContactIds.length >= 2);
+  const loadSeqRef = useRef(0);
+
+  const markBusy = (id: string, busy: boolean) => {
+    setBusyIds((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  };
+  const anyBusy = busyIds.size > 0;
 
   const loadAll = async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const [dupList, fixList] = await Promise.all([getDuplicates(), getHygieneFixes()]);
+      if (seq !== loadSeqRef.current) return;
       setClusters(dupList);
       setFixes(fixList);
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setError(err instanceof Error ? err.message : 'Failed to load duplicates');
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   };
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      loadSeqRef.current += 1;
+      return;
+    }
     setError(null);
     setBatchMessage(null);
     setSelections({});
     if (manualContactIds && manualContactIds.length >= 2) {
+      loadSeqRef.current += 1;
       setTab('duplicates');
       setClusters([{
         cluster_id: 'manual-selection',
@@ -157,8 +175,12 @@ export const DedupeModal: React.FC<DedupeModalProps> = ({
   }, [open, initialTab, manualContactIds]);
 
   const contactById = useMemo(() => new Map(contacts.map((c) => [c.id, c])), [contacts]);
-  const exactClusters = useMemo(() => clusters.filter((c) => c.confidence >= 1), [clusters]);
-  const fuzzyClusters = useMemo(() => clusters.filter((c) => c.confidence < 1), [clusters]);
+  const visibleClusters = useMemo(
+    () => clusters.filter((c) => c.contacts.filter((id) => contactById.has(id)).length >= 2),
+    [clusters, contactById],
+  );
+  const exactClusters = useMemo(() => visibleClusters.filter((c) => c.confidence >= 1), [visibleClusters]);
+  const fuzzyClusters = useMemo(() => visibleClusters.filter((c) => c.confidence < 1), [visibleClusters]);
   const safeFixesCount = useMemo(
     () => fixes.filter((f) => f.issue_type !== 'empty_stub').length,
     [fixes],
@@ -174,17 +196,24 @@ export const DedupeModal: React.FC<DedupeModalProps> = ({
   };
 
   const handleMerge = async (cluster: DuplicateCluster, members: CanonicalContact[]) => {
-    setBusyId(cluster.cluster_id);
+    markBusy(cluster.cluster_id, true);
     setError(null);
     setBatchMessage(null);
     try {
       const sel = selections[cluster.cluster_id] ?? { primaryId: members[0].id };
       const union = members.length >= 2 ? buildUnionMergedContact(members, sel) : undefined;
       if (cluster.cluster_id === 'manual-selection' && union) {
-        await updateContact(union.id, union);
-        await Promise.all(members.filter((m) => m.id !== union.id).map((m) => deleteContact(m.id)));
-        onMerged();
-        onClose();
+        let partialStarted = false;
+        try {
+          await updateContact(union.id, union);
+          partialStarted = true;
+          await Promise.all(members.filter((m) => m.id !== union.id).map((m) => deleteContact(m.id)));
+          onMerged();
+          onClose();
+        } catch (err) {
+          if (partialStarted) onMerged();
+          throw err;
+        }
       } else {
         await mergeContacts(cluster.cluster_id, union);
         setClusters((prev) => prev.filter((c) => c.cluster_id !== cluster.cluster_id));
@@ -193,12 +222,12 @@ export const DedupeModal: React.FC<DedupeModalProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Merge failed');
     } finally {
-      setBusyId(null);
+      markBusy(cluster.cluster_id, false);
     }
   };
 
   const handleMergeAllExact = async () => {
-    setBusyId('__merge_exact__');
+    markBusy('__merge_exact__', true);
     setError(null);
     setBatchMessage(null);
     try {
@@ -213,12 +242,12 @@ export const DedupeModal: React.FC<DedupeModalProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Batch merge failed');
     } finally {
-      setBusyId(null);
+      markBusy('__merge_exact__', false);
     }
   };
 
   const handleIgnore = async (cluster: DuplicateCluster) => {
-    setBusyId(cluster.cluster_id);
+    markBusy(cluster.cluster_id, true);
     setError(null);
     try {
       await ignoreDuplicate(cluster.contacts);
@@ -227,13 +256,13 @@ export const DedupeModal: React.FC<DedupeModalProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to dismiss duplicate');
     } finally {
-      setBusyId(null);
+      markBusy(cluster.cluster_id, false);
     }
   };
 
   const handleApplyFix = async (issue: HygieneIssue) => {
     const key = `${issue.contact_id}:${issue.issue_type}`;
-    setBusyId(key);
+    markBusy(key, true);
     setError(null);
     setBatchMessage(null);
     try {
@@ -243,12 +272,12 @@ export const DedupeModal: React.FC<DedupeModalProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to apply fix');
     } finally {
-      setBusyId(null);
+      markBusy(key, false);
     }
   };
 
   const handleFixAllSafe = async () => {
-    setBusyId('__fix_all__');
+    markBusy('__fix_all__', true);
     setError(null);
     setBatchMessage(null);
     try {
@@ -259,9 +288,22 @@ export const DedupeModal: React.FC<DedupeModalProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to apply fixes');
     } finally {
-      setBusyId(null);
+      markBusy('__fix_all__', false);
     }
   };
+
+  const mergedPreviewByCluster = useMemo(() => {
+    const map = new Map<string, CanonicalContact>();
+    for (const cluster of visibleClusters) {
+      const members = cluster.contacts
+        .map((id) => contactById.get(id))
+        .filter((c): c is CanonicalContact => Boolean(c));
+      if (members.length < 2) continue;
+      const sel = selections[cluster.cluster_id] ?? { primaryId: members[0].id };
+      map.set(cluster.cluster_id, buildUnionMergedContact(members, sel));
+    }
+    return map;
+  }, [visibleClusters, contactById, selections]);
 
   const renderClusterCard = (cluster: DuplicateCluster) => {
     const members = cluster.contacts
@@ -270,8 +312,8 @@ export const DedupeModal: React.FC<DedupeModalProps> = ({
     if (members.length < 2) return null;
 
     const sel = selections[cluster.cluster_id] ?? { primaryId: members[0].id };
-    const union = buildUnionMergedContact(members, sel);
-    const isBusy = busyId === cluster.cluster_id || busyId === '__merge_exact__';
+    const union = mergedPreviewByCluster.get(cluster.cluster_id) ?? buildUnionMergedContact(members, sel);
+    const isBusy = busyIds.has(cluster.cluster_id) || busyIds.has('__merge_exact__');
     const manualCluster = cluster.cluster_id === 'manual-selection';
 
     const distinctNames = Array.from(
@@ -516,7 +558,7 @@ export const DedupeModal: React.FC<DedupeModalProps> = ({
             >
               <GitMerge className="w-3.5 h-3.5" /> Duplicates
               <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
-                {clusters.length}
+                {visibleClusters.length}
               </span>
             </button>
             <button
@@ -554,7 +596,7 @@ export const DedupeModal: React.FC<DedupeModalProps> = ({
               <Loader2 className="w-4 h-4 animate-spin" /> Scanning contacts...
             </div>
           ) : tab === 'duplicates' ? (
-            clusters.length === 0 ? (
+            visibleClusters.length === 0 ? (
               <div className="py-12 text-center space-y-2">
                 <CheckCircle2 className="w-10 h-10 text-emerald-500 mx-auto" />
                 <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">No duplicate clusters detected</p>
@@ -579,10 +621,10 @@ export const DedupeModal: React.FC<DedupeModalProps> = ({
                         <button
                           type="button"
                           onClick={handleMergeAllExact}
-                          disabled={busyId !== null}
+                          disabled={anyBusy}
                           className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-60"
                         >
-                          {busyId === '__merge_exact__' ? (
+                          {busyIds.has('__merge_exact__') ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
                           ) : (
                             <Sparkles className="w-3.5 h-3.5" />
@@ -626,10 +668,10 @@ export const DedupeModal: React.FC<DedupeModalProps> = ({
                   <button
                     type="button"
                     onClick={handleFixAllSafe}
-                    disabled={busyId !== null}
+                    disabled={anyBusy}
                     className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-60"
                   >
-                    {busyId === '__fix_all__' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5" />}
+                    {busyIds.has('__fix_all__') ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5" />}
                     Fix All Safe Issues ({safeFixesCount})
                   </button>
                 )}
@@ -637,7 +679,7 @@ export const DedupeModal: React.FC<DedupeModalProps> = ({
               <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-700/80 rounded-xl overflow-hidden">
                 {fixes.map((issue) => {
                   const key = `${issue.contact_id}:${issue.issue_type}`;
-                  const isBusy = busyId === key || busyId === '__fix_all__';
+                  const isBusy = busyIds.has(key) || busyIds.has('__fix_all__');
                   const isStub = issue.issue_type === 'empty_stub';
                   return (
                     <div key={key} className="p-4 flex items-center justify-between gap-4 bg-white dark:bg-[#111827]">

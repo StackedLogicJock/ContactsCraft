@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, Optional
 import httpx
 
 _OAUTH_STATES: Dict[str, Dict[str, Any]] = {}
+_ACTIVE_SERVERS: Dict[str, HTTPServer] = {}
 _OAUTH_LOCK = threading.Lock()
 
 
@@ -163,7 +164,9 @@ def start_loopback_oauth(
                 }
                 if cfg["client_secret"]:
                     creds["client_secret"] = cfg["client_secret"]
-                refresh_tok = tok.get("refresh_token") or saved_creds.get("refresh_token")
+                refresh_tok = tok.get("refresh_token") or (
+                    None if payload.get("add_new") else saved_creds.get("refresh_token")
+                )
                 if refresh_tok:
                     creds["refresh_token"] = refresh_tok
                 expires_in = tok.get("expires_in")
@@ -176,12 +179,42 @@ def start_loopback_oauth(
                         ).isoformat()
                     except (TypeError, ValueError):
                         pass
+                access_tok = creds.get("access_token", "")
                 if provider == "google":
                     creds["token_uri"] = token_url
                     creds["scopes"] = ["https://www.googleapis.com/auth/contacts"]
+                    if access_tok:
+                        try:
+                            me_resp = httpx.get(
+                                "https://people.googleapis.com/v1/people/me",
+                                params={"personFields": "emailAddresses"},
+                                headers={"Authorization": f"Bearer {access_tok}"},
+                                timeout=8.0,
+                            )
+                            if me_resp.is_success:
+                                emails = me_resp.json().get("emailAddresses") or []
+                                if emails and emails[0].get("value"):
+                                    creds["email"] = str(emails[0]["value"]).strip()
+                        except Exception:
+                            pass
                 elif provider == "m365":
                     creds["tenant_id"] = cfg["tenant_id"]
                     creds["scopes"] = ["offline_access", "User.Read", "Contacts.ReadWrite"]
+                    if access_tok:
+                        try:
+                            me_resp = httpx.get(
+                                "https://graph.microsoft.com/v1.0/me",
+                                params={"$select": "mail,userPrincipalName"},
+                                headers={"Authorization": f"Bearer {access_tok}"},
+                                timeout=8.0,
+                            )
+                            if me_resp.is_success:
+                                me_json = me_resp.json()
+                                found_email = me_json.get("mail") or me_json.get("userPrincipalName")
+                                if found_email:
+                                    creds["email"] = str(found_email).strip()
+                        except Exception:
+                            pass
                 on_tokens(creds)
                 with _OAUTH_LOCK:
                     _OAUTH_STATES[provider] = {"status": "connected", "detail": "Browser sign-in completed."}
@@ -200,6 +233,15 @@ def start_loopback_oauth(
                 self.wfile.write(body.encode("utf-8"))
             finally:
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
+
+    with _OAUTH_LOCK:
+        prev_server = _ACTIVE_SERVERS.pop(provider, None)
+    if prev_server is not None:
+        try:
+            prev_server.shutdown()
+            prev_server.server_close()
+        except Exception:
+            pass
 
     server = HTTPServer(("127.0.0.1", 0), _CallbackHandler)
     port = server.server_address[1]
@@ -232,6 +274,7 @@ def start_loopback_oauth(
         auth_url = f"https://login.microsoftonline.com/{cfg['tenant_id']}/oauth2/v2.0/authorize?{urllib.parse.urlencode(params)}"
 
     with _OAUTH_LOCK:
+        _ACTIVE_SERVERS[provider] = server
         _OAUTH_STATES[provider] = {"status": "pending", "detail": "Waiting for browser sign-in...", "redirect_uri": redirect_uri}
 
     def _serve() -> None:
@@ -242,6 +285,9 @@ def start_loopback_oauth(
             server.serve_forever()
         finally:
             timer.cancel()
+            with _OAUTH_LOCK:
+                if _ACTIVE_SERVERS.get(provider) is server:
+                    _ACTIVE_SERVERS.pop(provider, None)
             server.server_close()
 
     threading.Thread(target=_serve, daemon=True).start()

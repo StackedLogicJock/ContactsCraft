@@ -265,17 +265,27 @@ def _vobject_card_to_contact(card: Any) -> Optional[CanonicalContact]:
     except Exception:
         raw_vcard = None
 
-    return CanonicalContact(
-        first_name=first_name or (str(emails[0].email).split("@")[0] if emails else "Unknown"),
-        last_name=last_name,
-        nick_name=nick_name,
-        emails=emails,
-        phones=phones,
-        addresses=addresses,
-        notes=notes,
-        raw_vcard=raw_vcard,
-        last_modified=datetime.datetime.now(tz=datetime.timezone.utc).timestamp(),
-    )
+    uid_val: Optional[UUID] = None
+    if hasattr(card, "uid") and card.uid.value:
+        try:
+            uid_val = UUID(str(card.uid.value).strip())
+        except Exception:
+            uid_val = None
+
+    kwargs: Dict[str, Any] = {
+        "first_name": first_name or (str(emails[0].email).split("@")[0] if emails else "Unknown"),
+        "last_name": last_name,
+        "nick_name": nick_name,
+        "emails": emails,
+        "phones": phones,
+        "addresses": addresses,
+        "notes": notes,
+        "raw_vcard": raw_vcard,
+        "last_modified": datetime.datetime.now(tz=datetime.timezone.utc).timestamp(),
+    }
+    if uid_val is not None:
+        kwargs["id"] = uid_val
+    return CanonicalContact(**kwargs)
 
 
 def parse_vcf_content(content: str, cache_avatars: bool = False) -> List[CanonicalContact]:
@@ -285,6 +295,7 @@ def parse_vcf_content(content: str, cache_avatars: bool = False) -> List[Canonic
         return []
 
     contacts: List[CanonicalContact] = []
+    seen_ids: Set[UUID] = set()
     current_lines: List[str] = []
     in_card = False
 
@@ -305,6 +316,10 @@ def parse_vcf_content(content: str, cache_avatars: bool = False) -> List[Canonic
             if parsed is None:
                 parsed = _parse_vcard_block(block)
             if parsed is not None:
+                if parsed.id in seen_ids:
+                    from uuid import uuid4
+                    parsed.id = uuid4()
+                seen_ids.add(parsed.id)
                 parsed.raw_vcard = block
                 if cache_avatars:
                     photo_bytes, _ = extract_vcard_photo(block)
@@ -430,8 +445,17 @@ def create_provider_snapshot(
     blocks = [_serialize_contact_vcard(contact, provider_key) for contact in contacts]
     content = "".join(blocks)
 
-    with open(filepath, "w", encoding="utf-8") as f:
-        f.write(content)
+    fd, tmp_path = tempfile.mkstemp(prefix="backup_", suffix=".tmp", dir=target_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp_path, filepath)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
     _prune_provider_backups(target_dir, active_settings.retention_count)
 
@@ -673,24 +697,31 @@ async def restore_provider_backup(
                 existing.source_accounts.pop(provider_key, None)
                 preserved.append(existing)
 
-        for candidate in restored_contacts:
-            cand_emails: Set[str] = {str(e.email).strip().lower() for e in candidate.emails}
-            cand_phones: Set[str] = {
-                re.sub(r"[^0-9+]", "", p.number) for p in candidate.phones if p.number
-            }
-            cand_phones.discard("")
+        preserved_by_email: Dict[str, CanonicalContact] = {}
+        preserved_by_phone: Dict[str, CanonicalContact] = {}
+        for existing in preserved:
+            for e in existing.emails:
+                em = str(e.email).strip().lower()
+                if em and em not in preserved_by_email:
+                    preserved_by_email[em] = existing
+            for p in existing.phones:
+                ph = re.sub(r"[^0-9+]", "", p.number or "")
+                if ph and ph not in preserved_by_phone:
+                    preserved_by_phone[ph] = existing
 
+        for candidate in restored_contacts:
             matched: Optional[CanonicalContact] = None
-            for existing in preserved:
-                ex_emails = {str(e.email).strip().lower() for e in existing.emails}
-                ex_phones = {
-                    re.sub(r"[^0-9+]", "", p.number) for p in existing.phones if p.number
-                }
-                if (cand_emails and cand_emails.intersection(ex_emails)) or (
-                    cand_phones and cand_phones.intersection(ex_phones)
-                ):
-                    matched = existing
+            for e in candidate.emails:
+                em = str(e.email).strip().lower()
+                if em and em in preserved_by_email:
+                    matched = preserved_by_email[em]
                     break
+            if matched is None:
+                for p in candidate.phones:
+                    ph = re.sub(r"[^0-9+]", "", p.number or "")
+                    if ph and ph in preserved_by_phone:
+                        matched = preserved_by_phone[ph]
+                        break
 
             if matched is not None:
                 _merge_restored_into_existing(matched, candidate, provider_key)
@@ -698,9 +729,23 @@ async def restore_provider_backup(
             else:
                 candidate.source_accounts[provider_key] = str(candidate.id)
                 preserved.append(candidate)
+                for e in candidate.emails:
+                    em = str(e.email).strip().lower()
+                    if em and em not in preserved_by_email:
+                        preserved_by_email[em] = candidate
+                for p in candidate.phones:
+                    ph = re.sub(r"[^0-9+]", "", p.number or "")
+                    if ph and ph not in preserved_by_phone:
+                        preserved_by_phone[ph] = candidate
                 restored_hub_contacts.append(candidate)
 
         sync_engine.contacts = preserved
+
+    # Prune any group member UUIDs that are no longer present in the restored hub
+    valid_contact_ids = {c.id for c in sync_engine.contacts}
+    for grp in sync_engine.groups:
+        if grp.members:
+            grp.members = [mid for mid in grp.members if mid in valid_contact_ids]
 
     # 3. Apply safety mode or upstream cloud push
     updated_directions: List[str] = []

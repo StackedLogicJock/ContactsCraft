@@ -74,8 +74,19 @@ def build_tray_icon(
     except ImportError:
         return None
 
+    status_lock = threading.Lock()
     status_state = {"label": _fetch_health_status(base_url)}
+    sync_in_progress = threading.Event()
+    stop_poll = threading.Event()
     image = _resolve_tray_icon_image(icon_path)
+
+    def _get_label() -> str:
+        with status_lock:
+            return status_state["label"]
+
+    def _set_label(label: str) -> None:
+        with status_lock:
+            status_state["label"] = label
 
     def _open_action(_icon, _item):
         if on_open is not None:
@@ -84,23 +95,30 @@ def build_tray_icon(
             webbrowser.open(base_url)
 
     def _sync_action(icon_ref, _item):
-        status_state["label"] = "ContactsCraft · Syncing…"
+        if sync_in_progress.is_set():
+            return
+        sync_in_progress.set()
+        _set_label("ContactsCraft · Syncing…")
         try:
             icon_ref.update_menu()
         except Exception:
             pass
 
         def _run():
-            _trigger_sync_request(base_url)
-            status_state["label"] = _fetch_health_status(base_url)
             try:
-                icon_ref.update_menu()
-            except Exception:
-                pass
+                _trigger_sync_request(base_url)
+                _set_label(_fetch_health_status(base_url))
+            finally:
+                sync_in_progress.clear()
+                try:
+                    icon_ref.update_menu()
+                except Exception:
+                    pass
 
         threading.Thread(target=_run, daemon=True).start()
 
     def _quit_action(icon_ref, _item):
+        stop_poll.set()
         try:
             icon_ref.stop()
         except Exception:
@@ -109,7 +127,7 @@ def build_tray_icon(
             on_quit()
 
     menu = pystray.Menu(
-        pystray.MenuItem(lambda _item: status_state["label"], None, enabled=False),
+        pystray.MenuItem(lambda _item: _get_label(), None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Open ContactsCraft", _open_action, default=True),
         pystray.MenuItem("Sync Now", _sync_action),
@@ -118,13 +136,17 @@ def build_tray_icon(
     )
     icon = pystray.Icon("ContactsCraft", image, "ContactsCraft", menu)
 
-    stop_poll = threading.Event()
-
     def _poll_status() -> None:
         while not stop_poll.wait(15.0):
+            if sync_in_progress.is_set():
+                continue
             latest = _fetch_health_status(base_url)
-            if latest != status_state["label"]:
-                status_state["label"] = latest
+            changed = False
+            with status_lock:
+                if latest != status_state["label"]:
+                    status_state["label"] = latest
+                    changed = True
+            if changed:
                 try:
                     icon.update_menu()
                 except Exception:

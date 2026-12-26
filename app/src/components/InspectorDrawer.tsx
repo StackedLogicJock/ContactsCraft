@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, ArrowLeft, Building2, Loader2, RefreshCw, Save, Sparkles, Trash2, X,
 } from 'lucide-react';
@@ -41,12 +41,55 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   const [avatarUploading, setAvatarUploading] = useState(false);
   const [avatarError, setAvatarError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const lastContactKeyRef = useRef<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  const isDirty = useMemo(
+    () => Boolean(contact && draft && (isNew || JSON.stringify(draft) !== JSON.stringify(contact))),
+    [contact, draft, isNew],
+  );
 
   useEffect(() => {
-    setDraft(contact ? structuredClone(contact) : null);
-    setShowParse(initialShowParse);
-    setAvatarError(null);
-  }, [contact, initialShowParse]);
+    const nextKey = contact ? `${contact.id}:${isNew ? '1' : '0'}:${initialShowParse ? '1' : '0'}` : null;
+    if (!contact) {
+      lastContactKeyRef.current = null;
+      setDraft(null);
+      setShowParse(false);
+      setAvatarError(null);
+      return;
+    }
+    const isSameSelection = lastContactKeyRef.current === nextKey;
+    lastContactKeyRef.current = nextKey;
+
+    if (!isSameSelection) {
+      setDraft(structuredClone(contact));
+      setShowParse(initialShowParse);
+      setAvatarError(null);
+      return;
+    }
+
+    // Same contact updated in the background (e.g. auto-sync or avatar upload):
+    // preserve unsaved draft edits if dirty; otherwise refresh cleanly.
+    setDraft((prev) => {
+      if (!prev) return structuredClone(contact);
+      const dirtyNow = isNew || JSON.stringify(prev) !== JSON.stringify(contact);
+      if (!dirtyNow) return structuredClone(contact);
+      return {
+        ...prev,
+        photo_url: contact.photo_url,
+        avatar_url: contact.avatar_url,
+        avatar_hash: contact.avatar_hash,
+        etag: contact.etag,
+        is_unsynced: contact.is_unsynced,
+        links: contact.links,
+        source_accounts: contact.source_accounts,
+      };
+    });
+  }, [contact, isNew, initialShowParse]);
+
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+  }, []);
 
   if (!draft) return null;
 
@@ -79,7 +122,11 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   const handleCopy = (key: string, text: string) => {
     navigator.clipboard?.writeText(text).catch(() => {});
     setCopiedKey(key);
-    window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1500);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopiedKey((prev) => (prev === key ? null : prev));
+    }, 1500);
   };
 
   const applyParsedDiff = (patch: ParsedContactPatch) => {
@@ -102,12 +149,12 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     await onSave(draft);
   };
 
   const fullName = `${draft.first_name} ${draft.last_name}`.trim() || 'Unnamed Contact';
   const companyName = (draft.company ?? '').trim();
-  const isDirty = Boolean(contact && (isNew || JSON.stringify(draft) !== JSON.stringify(contact)));
   const assignedGroupIds = draft.groups ?? [];
   const assignedGroups = groups.filter((g) => assignedGroupIds.includes(g.id));
   const availableGroups = groups.filter((g) => !assignedGroupIds.includes(g.id));

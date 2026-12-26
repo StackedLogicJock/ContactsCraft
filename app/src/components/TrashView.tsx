@@ -11,8 +11,18 @@ interface TrashViewProps {
 export const TrashView: React.FC<TrashViewProps> = ({ onRefreshAll, onNotify }) => {
   const [items, setItems] = useState<TrashedContact[]>([]);
   const [loading, setLoading] = useState(true);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
   const [confirmEmpty, setConfirmEmpty] = useState(false);
+
+  const markBusy = (id: string, busy: boolean) => {
+    setBusyIds((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  };
+  const anyBusy = busyIds.size > 0;
 
   const loadTrash = async () => {
     setLoading(true);
@@ -30,7 +40,7 @@ export const TrashView: React.FC<TrashViewProps> = ({ onRefreshAll, onNotify }) 
   }, []);
 
   const handleRestore = async (item: TrashedContact) => {
-    setBusyId(item.contact_id);
+    markBusy(item.contact_id, true);
     try {
       await restoreTrashContact(item.contact_id);
       setItems((prev) => prev.filter((x) => x.contact_id !== item.contact_id));
@@ -39,12 +49,12 @@ export const TrashView: React.FC<TrashViewProps> = ({ onRefreshAll, onNotify }) 
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to restore contact');
     } finally {
-      setBusyId(null);
+      markBusy(item.contact_id, false);
     }
   };
 
   const handlePurge = async (item: TrashedContact) => {
-    setBusyId(item.contact_id);
+    markBusy(item.contact_id, true);
     try {
       await purgeTrashContact(item.contact_id);
       setItems((prev) => prev.filter((x) => x.contact_id !== item.contact_id));
@@ -53,12 +63,12 @@ export const TrashView: React.FC<TrashViewProps> = ({ onRefreshAll, onNotify }) 
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to delete permanently');
     } finally {
-      setBusyId(null);
+      markBusy(item.contact_id, false);
     }
   };
 
   const handleEmptyTrash = async () => {
-    setBusyId('__empty__');
+    markBusy('__empty__', true);
     try {
       const res = await emptyTrash();
       setItems([]);
@@ -68,7 +78,7 @@ export const TrashView: React.FC<TrashViewProps> = ({ onRefreshAll, onNotify }) 
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to empty Trash');
     } finally {
-      setBusyId(null);
+      markBusy('__empty__', false);
     }
   };
 
@@ -86,7 +96,7 @@ export const TrashView: React.FC<TrashViewProps> = ({ onRefreshAll, onNotify }) 
             <button
               type="button"
               onClick={loadTrash}
-              disabled={loading || busyId !== null}
+              disabled={loading || anyBusy}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
@@ -97,10 +107,10 @@ export const TrashView: React.FC<TrashViewProps> = ({ onRefreshAll, onNotify }) 
                   <button
                     type="button"
                     onClick={handleEmptyTrash}
-                    disabled={busyId !== null}
+                    disabled={anyBusy}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50"
                   >
-                    {busyId === '__empty__' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                    {busyIds.has('__empty__') ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
                     Confirm Empty ({items.length})
                   </button>
                   <button
@@ -115,7 +125,7 @@ export const TrashView: React.FC<TrashViewProps> = ({ onRefreshAll, onNotify }) 
                 <button
                   type="button"
                   onClick={() => setConfirmEmpty(true)}
-                  disabled={busyId !== null}
+                  disabled={anyBusy}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-rose-200 dark:border-rose-500/40 text-rose-700 dark:text-rose-300 bg-white dark:bg-[#111827] hover:bg-rose-50 dark:hover:bg-rose-500/15 disabled:opacity-50"
                 >
                   <Trash2 className="w-3.5 h-3.5" /> Empty Trash
@@ -140,7 +150,7 @@ export const TrashView: React.FC<TrashViewProps> = ({ onRefreshAll, onNotify }) 
         ) : (
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] divide-y divide-slate-200 dark:divide-slate-800 overflow-hidden shadow-xs">
             {items.map((item) => {
-              const isBusy = busyId === item.contact_id || busyId === '__empty__';
+              const isBusy = busyIds.has(item.contact_id) || busyIds.has('__empty__');
               return (
                 <div key={item.contact_id} className="p-4 flex flex-wrap items-center justify-between gap-4">
                   <div className="min-w-0 flex-1 space-y-0.5">

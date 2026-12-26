@@ -5,9 +5,11 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
 import time
 import urllib.parse
 import uuid
+import weakref
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -1074,10 +1076,18 @@ class GoogleSyncAdapter(BaseSyncAdapter):
                     token_path = credentials.get("token_path")
                     if isinstance(token_path, str) and token_path.strip():
                         try:
-                            os.makedirs(os.path.dirname(token_path), exist_ok=True)
-                            with open(token_path, "w", encoding="utf-8") as tf:
-                                tf.write(g_creds.to_json())
-                            os.chmod(token_path, 0o600)
+                            tdir = os.path.dirname(os.path.abspath(token_path))
+                            os.makedirs(tdir, exist_ok=True)
+                            fd, tmp_tok = tempfile.mkstemp(prefix="gtok_", suffix=".tmp", dir=tdir)
+                            try:
+                                os.chmod(tmp_tok, 0o600)
+                                with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                                    tf.write(g_creds.to_json())
+                                os.replace(tmp_tok, token_path)
+                                os.chmod(token_path, 0o600)
+                            finally:
+                                if os.path.exists(tmp_tok):
+                                    os.unlink(tmp_tok)
                         except OSError:
                             pass
                     return str(g_creds.token)
@@ -1183,8 +1193,9 @@ class GoogleSyncAdapter(BaseSyncAdapter):
                 "person_metadata": clean_meta,
                 "sources": clean_meta["sources"],
             }
-            if person.get("etag"):
-                rec_meta["etag"] = person.get("etag")
+            person_etag = extract_google_person_etag(person) or person.get("etag")
+            if person_etag:
+                rec_meta["etag"] = person_etag
             for src in clean_meta.get("sources") or []:
                 ts = _parse_remote_timestamp(src.get("updateTime") if isinstance(src, dict) else None)
                 if ts is not None and (remote_updated_at is None or ts > remote_updated_at):
@@ -1192,7 +1203,7 @@ class GoogleSyncAdapter(BaseSyncAdapter):
         return RemoteContactRecord(
             provider="google",
             remote_id=resource_name,
-            etag=person.get("etag"),
+            etag=extract_google_person_etag(person) or person.get("etag"),
             first_name=first_name or "Unknown",
             last_name=last_name,
             nick_name=nick_name,
@@ -1451,9 +1462,17 @@ class GoogleSyncAdapter(BaseSyncAdapter):
                     if group_refs:
                         person_memberships[r] = group_refs
 
+            existing_by_res: Dict[str, CanonicalContact] = {}
+            for c in existing_contacts:
+                lnk = (c.links or {}).get("google")
+                if lnk and lnk.remote_id:
+                    existing_by_res[normalize_google_resource_name(lnk.remote_id)] = c
+
+            photo_tasks: List[Tuple[RemoteContactRecord, str, bool]] = []
             for person in raw_connections:
                 raw_res = normalize_google_resource_name(person.get("resourceName"))
-                raw_etag = str(person.get("etag") or "").strip()
+                raw_etag = str(extract_google_person_etag(person) or person.get("etag") or "").strip()
+                prev_cached_etag = self._etag_cache.get(raw_res, "") if raw_res else ""
                 clean_meta = _sanitize_google_person_metadata(person.get("metadata"))
                 if raw_res and raw_etag:
                     self._etag_cache[raw_res] = raw_etag
@@ -1470,27 +1489,40 @@ class GoogleSyncAdapter(BaseSyncAdapter):
                         person_memberships[rec.remote_id] = group_refs
                     photo_url = GooglePeopleClient.extract_photo_url(person)
                     if photo_url:
+                        ex_c = existing_by_res.get(rec.remote_id)
+                        ex_etag = str(((ex_c.links or {}).get("google").etag or "") if ex_c and (ex_c.links or {}).get("google") else prev_cached_etag).strip()
+                        etag_changed = bool(raw_etag and ex_etag and raw_etag != ex_etag)
+                        photo_tasks.append((rec, photo_url, etag_changed))
+                    records.append(rec)
+
+            if photo_tasks:
+                sem = asyncio.Semaphore(8)
+
+                async def _dl_google_photo(rec_obj: RemoteContactRecord, p_url: str, force_dl: bool) -> None:
+                    async with sem:
                         try:
                             raw_photo = await fetch_google_photo_bytes(
-                                photo_url,
+                                p_url,
                                 client=client,
                                 auth_headers=headers,
-                                cache_key=rec.remote_id,
+                                cache_key=rec_obj.remote_id,
+                                force_refresh=force_dl,
                             )
                             if raw_photo:
                                 orig_bytes, w, h = normalize_original_avatar_bytes(raw_photo)
-                                rec.avatar_bytes = orig_bytes
-                                rec.avatar_hash = compute_avatar_hash(orig_bytes)
-                                rec.avatar_width = w
-                                rec.avatar_height = h
+                                rec_obj.avatar_bytes = orig_bytes
+                                rec_obj.avatar_hash = compute_avatar_hash(orig_bytes)
+                                rec_obj.avatar_width = w
+                                rec_obj.avatar_height = h
                                 cache_photo_bytes(
-                                    rec.avatar_hash,
+                                    rec_obj.avatar_hash,
                                     orig_bytes,
-                                    direct_name=rec.avatar_hash,
+                                    direct_name=rec_obj.avatar_hash,
                                 )
                         except Exception:
                             pass
-                    records.append(rec)
+
+                await asyncio.gather(*(_dl_google_photo(r, u, f) for r, u, f in photo_tasks))
 
             pulled_groups: List[Dict[str, Any]] = []
             try:
@@ -3067,10 +3099,17 @@ class GoogleSyncAdapter(BaseSyncAdapter):
 
             return results
 
+        async def _run_wrapped(active_client: httpx.AsyncClient) -> Dict[str, PushResult]:
+            try:
+                return await _run(active_client)
+            except Exception as exc:
+                setattr(exc, "partial_results", dict(results))
+                raise
+
         if client is not None:
-            return await _run(client)
+            return await _run_wrapped(client)
         async with httpx.AsyncClient(timeout=30.0) as local_client:
-            return await _run(local_client)
+            return await _run_wrapped(local_client)
 
     async def delete(self, credentials: Dict[str, Any], link: ProviderLink) -> bool:
         norm_res = normalize_google_resource_name(link.remote_id)
@@ -3241,12 +3280,18 @@ class M365SyncAdapter(BaseSyncAdapter):
                             except (TypeError, ValueError):
                                 pass
                         if token_cache.has_state_changed:
-                            with open(cache_path, "w", encoding="utf-8") as cf:
-                                cf.write(token_cache.serialize())
+                            cdir = os.path.dirname(os.path.abspath(cache_path))
+                            os.makedirs(cdir, exist_ok=True)
+                            fd, tmp_cf = tempfile.mkstemp(prefix="m365cache_", suffix=".tmp", dir=cdir)
                             try:
+                                os.chmod(tmp_cf, 0o600)
+                                with os.fdopen(fd, "w", encoding="utf-8") as cf:
+                                    cf.write(token_cache.serialize())
+                                os.replace(tmp_cf, cache_path)
                                 os.chmod(cache_path, 0o600)
-                            except OSError:
-                                pass
+                            finally:
+                                if os.path.exists(tmp_cf):
+                                    os.unlink(tmp_cf)
                         try:
                             rt_map = json.loads(token_cache.serialize()).get("RefreshToken") or {}
                             for rt_entry in rt_map.values():
@@ -3397,8 +3442,9 @@ class M365SyncAdapter(BaseSyncAdapter):
             credentials.get("sync_mode") or credentials.get("sync_direction")
         )
         existing_contacts: List[CanonicalContact] = list(credentials.get("_contacts") or [])
+        force_pull = bool(credentials.get("force") or credentials.get("manual_sync"))
         use_full_paginated = (
-            sync_mode == "two_way"
+            force_pull
             or not (sync_token and sync_token.startswith("https://"))
         )
         records: List[RemoteContactRecord] = []
@@ -3466,6 +3512,13 @@ class M365SyncAdapter(BaseSyncAdapter):
                     next_url = data.get("@odata.nextLink")
 
             headers = {"Authorization": f"Bearer {token}"}
+            existing_m365_by_rid: Dict[str, CanonicalContact] = {}
+            for c in existing_contacts:
+                lnk = (c.links or {}).get("m365")
+                if lnk and lnk.remote_id:
+                    existing_m365_by_rid[str(lnk.remote_id).strip()] = c
+
+            photo_recs: List[RemoteContactRecord] = []
             for item in raw_items:
                 rec = self._graph_item_to_record(item)
                 if rec is None:
@@ -3473,29 +3526,49 @@ class M365SyncAdapter(BaseSyncAdapter):
                 if rec.deleted:
                     deleted_ids.append(rec.remote_id)
                 else:
-                    try:
-                        photo_resp = await client.get(
-                            f"https://graph.microsoft.com/v1.0/me/contacts/{rec.remote_id}/photo/$value",
-                            headers=headers,
-                        )
-                        if photo_resp.status_code == 200 and photo_resp.content:
-                            orig_bytes, w, h = normalize_original_avatar_bytes(photo_resp.content)
-                            rec.avatar_bytes = orig_bytes
-                            rec.avatar_hash = compute_avatar_hash(orig_bytes)
-                            rec.avatar_width = w
-                            rec.avatar_height = h
-                            cache_photo_bytes(
-                                rec.remote_id,
-                                orig_bytes,
-                            )
-                            cache_photo_bytes(
-                                rec.avatar_hash,
-                                orig_bytes,
-                                direct_name=rec.avatar_hash,
-                            )
-                    except Exception:
-                        pass
+                    ex_c = existing_m365_by_rid.get(rec.remote_id)
+                    ex_lnk = (ex_c.links or {}).get("m365") if ex_c else None
+                    etag_unchanged = bool(
+                        ex_lnk
+                        and ex_lnk.etag
+                        and rec.etag
+                        and str(ex_lnk.etag).strip() == str(rec.etag).strip()
+                        and ex_c
+                        and ex_c.avatar_hash
+                    )
+                    if not etag_unchanged:
+                        photo_recs.append(rec)
                     records.append(rec)
+
+            if photo_recs:
+                sem = asyncio.Semaphore(8)
+
+                async def _dl_m365_photo(rec_obj: RemoteContactRecord) -> None:
+                    async with sem:
+                        try:
+                            photo_resp = await client.get(
+                                f"https://graph.microsoft.com/v1.0/me/contacts/{rec_obj.remote_id}/photo/$value",
+                                headers=headers,
+                            )
+                            if photo_resp.status_code == 200 and photo_resp.content:
+                                orig_bytes, w, h = normalize_original_avatar_bytes(photo_resp.content)
+                                rec_obj.avatar_bytes = orig_bytes
+                                rec_obj.avatar_hash = compute_avatar_hash(orig_bytes)
+                                rec_obj.avatar_width = w
+                                rec_obj.avatar_height = h
+                                cache_photo_bytes(
+                                    rec_obj.remote_id,
+                                    orig_bytes,
+                                )
+                                cache_photo_bytes(
+                                    rec_obj.avatar_hash,
+                                    orig_bytes,
+                                    direct_name=rec_obj.avatar_hash,
+                                )
+                        except Exception:
+                            pass
+
+                await asyncio.gather(*(_dl_m365_photo(r) for r in photo_recs))
 
         return PullResult(
             records=records,
@@ -3869,9 +3942,23 @@ class HubSyncEngine:
         # Runtime credentials map (persisted separately via bridge/.state/credentials.json, never in hub_state.json).
         self._credentials: Dict[str, Dict[str, Any]] = {}
         self._on_credentials_changed: Optional[Callable[[], None]] = None
+        self._extra_state_provider: Optional[Callable[[], Dict[str, Any]]] = None
+        self._state_lock = threading.RLock()
+        self._sync_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
 
         if not self.load_state() and seed_contacts:
             self.contacts = list(seed_contacts)
+
+    def _get_sync_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._sync_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._sync_locks[loop] = lock
+        return lock
+
+    def set_extra_state_provider(self, provider: Optional[Callable[[], Dict[str, Any]]]) -> None:
+        self._extra_state_provider = provider
 
     def load_state(self) -> bool:
         """Load canonical contacts, groups, deletion tombstones, provider links, account configs, and sync tokens from disk."""
@@ -3972,48 +4059,60 @@ class HubSyncEngine:
 
     def save_state(self) -> str:
         """Persist hub state to bridge/.state/hub_state.json, strictly excluding credentials."""
-        os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
-        existing_smart_filters: List[Any] = []
-        if os.path.isfile(self.state_path):
-            try:
-                with open(self.state_path, "r", encoding="utf-8") as existing_f:
-                    existing_raw = json.load(existing_f)
-                if isinstance(existing_raw, dict) and isinstance(existing_raw.get("smart_filters"), list):
-                    existing_smart_filters = existing_raw["smart_filters"]
-            except Exception:
-                pass
-        serialized_accounts: List[Dict[str, Any]] = []
-        for account in self.accounts.values():
-            dump = account.model_dump(mode="json")
-            dump["credentials"] = {}  # Credentials remain in-memory only.
-            serialized_accounts.append(dump)
-
-        payload = {
-            "version": 1,
-            "updated_at": datetime.datetime.now(tz=datetime.timezone.utc).isoformat(),
-            "last_synced": self.last_synced,
-            "contacts": [c.model_dump(mode="json") for c in self.contacts],
-            "deleted_contacts": [t.model_dump(mode="json") for t in self.deleted_contacts],
-            "groups": [g.model_dump(mode="json") for g in self.groups],
-            "deleted_groups": [t.model_dump(mode="json") for t in self.deleted_groups],
-            "smart_filters": existing_smart_filters,
-            "accounts": serialized_accounts,
-            "sync_tokens": dict(self.sync_tokens),
-        }
-
-        state_dir = os.path.dirname(self.state_path)
-        fd, tmp_path = tempfile.mkstemp(prefix="hub_state_", suffix=".tmp", dir=state_dir)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-            os.replace(tmp_path, self.state_path)
-        finally:
-            if os.path.exists(tmp_path):
+        with self._state_lock:
+            os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
+            extra_fields: Dict[str, Any] = {}
+            if self._extra_state_provider is not None:
                 try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-        return self.state_path
+                    provided = self._extra_state_provider()
+                    if isinstance(provided, dict):
+                        extra_fields = provided
+                except Exception:
+                    extra_fields = {}
+            if "smart_filters" in extra_fields:
+                existing_smart_filters = extra_fields["smart_filters"]
+            else:
+                existing_smart_filters = []
+                if os.path.isfile(self.state_path):
+                    try:
+                        with open(self.state_path, "r", encoding="utf-8") as existing_f:
+                            existing_raw = json.load(existing_f)
+                        if isinstance(existing_raw, dict) and isinstance(existing_raw.get("smart_filters"), list):
+                            existing_smart_filters = existing_raw["smart_filters"]
+                    except Exception:
+                        pass
+            serialized_accounts: List[Dict[str, Any]] = []
+            for account in self.accounts.values():
+                dump = account.model_dump(mode="json")
+                dump["credentials"] = {}  # Credentials remain in-memory only.
+                serialized_accounts.append(dump)
+
+            payload = {
+                "version": 1,
+                "updated_at": datetime.datetime.now(tz=datetime.timezone.utc).isoformat(),
+                "last_synced": self.last_synced,
+                "contacts": [c.model_dump(mode="json") for c in self.contacts],
+                "deleted_contacts": [t.model_dump(mode="json") for t in self.deleted_contacts],
+                "groups": [g.model_dump(mode="json") for g in self.groups],
+                "deleted_groups": [t.model_dump(mode="json") for t in self.deleted_groups],
+                "smart_filters": existing_smart_filters,
+                "accounts": serialized_accounts,
+                "sync_tokens": dict(self.sync_tokens),
+            }
+
+            state_dir = os.path.dirname(self.state_path)
+            fd, tmp_path = tempfile.mkstemp(prefix="hub_state_", suffix=".tmp", dir=state_dir)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, indent=2)
+                os.replace(tmp_path, self.state_path)
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+            return self.state_path
 
     def set_credentials_change_callback(self, callback: Optional[Callable[[], None]]) -> None:
         self._on_credentials_changed = callback
@@ -4130,11 +4229,80 @@ class HubSyncEngine:
                 return True
         return False
 
+    def _build_contact_lookup_index(self) -> Dict[str, Any]:
+        by_remote: Dict[Tuple[str, str], CanonicalContact] = {}
+        by_email: Dict[str, List[CanonicalContact]] = {}
+        by_phone: Dict[str, List[CanonicalContact]] = {}
+        for contact in self.contacts:
+            self._index_contact(contact, by_remote, by_email, by_phone)
+        return {"by_remote": by_remote, "by_email": by_email, "by_phone": by_phone}
+
+    @staticmethod
+    def _index_contact(
+        contact: CanonicalContact,
+        by_remote: Dict[Tuple[str, str], CanonicalContact],
+        by_email: Dict[str, List[CanonicalContact]],
+        by_phone: Dict[str, List[CanonicalContact]],
+    ) -> None:
+        for lkey, lnk in (contact.links or {}).items():
+            lk = str(lkey or "").strip().lower()
+            rid = str(getattr(lnk, "remote_id", "") or "").strip()
+            if lk and rid:
+                by_remote.setdefault((lk, rid), contact)
+        for skey, srid in (contact.source_accounts or {}).items():
+            lk = str(skey or "").strip().lower()
+            rid = str(srid or "").strip()
+            if lk and rid:
+                by_remote.setdefault((lk, rid), contact)
+        for e in contact.emails or []:
+            raw_em = str(getattr(e, "email", "") or "").strip()
+            if raw_em:
+                em = normalize_email(raw_em)
+                if em:
+                    by_email.setdefault(em, []).append(contact)
+        for p in contact.phones or []:
+            ph = normalize_phone_e164(p.number, p.country_code)
+            if ph:
+                by_phone.setdefault(ph, []).append(contact)
+
     def _find_matching_contact(
-        self, rec: RemoteContactRecord, link_key: Optional[str] = None
+        self,
+        rec: RemoteContactRecord,
+        link_key: Optional[str] = None,
+        lookup_index: Optional[Dict[str, Any]] = None,
     ) -> Optional[CanonicalContact]:
         """Match an inbound remote record by remote_id, normalized email, or E.164 phone + compatible name."""
         lkey = str(link_key or rec.provider or "").strip().lower()
+        if lookup_index is not None:
+            by_remote: Dict[Tuple[str, str], CanonicalContact] = lookup_index["by_remote"]
+            by_email: Dict[str, List[CanonicalContact]] = lookup_index["by_email"]
+            by_phone: Dict[str, List[CanonicalContact]] = lookup_index["by_phone"]
+            alive_ids = {c.id for c in self.contacts}
+
+            hit = by_remote.get((lkey, rec.remote_id))
+            if hit is not None and hit.id in alive_ids:
+                return hit
+
+            for e in rec.emails or []:
+                raw_em = str(getattr(e, "email", "") or "").strip()
+                if not raw_em:
+                    continue
+                em = normalize_email(raw_em)
+                for c in by_email.get(em, ()):
+                    if c.id in alive_ids:
+                        return c
+
+            for p in rec.phones or []:
+                ph = normalize_phone_e164(p.number, p.country_code)
+                if not ph:
+                    continue
+                for c in by_phone.get(ph, ()):
+                    if c.id in alive_ids and self._are_full_names_compatible(
+                        rec.first_name, rec.last_name, c.first_name, c.last_name
+                    ):
+                        return c
+            return None
+
         # 1. Exact ProviderLink or source_accounts remote_id match
         for contact in self.contacts:
             link = contact.links.get(lkey)
@@ -4339,6 +4507,7 @@ class HubSyncEngine:
         target: CanonicalContact,
         rec: RemoteContactRecord,
         protect_identity_fields: bool = False,
+        protect_collections: bool = False,
     ) -> CanonicalContact:
         """Merge inbound provider fields into an existing canonical hub contact non-destructively."""
         before_content_hash = compute_contact_content_hash(target)
@@ -4389,39 +4558,41 @@ class HubSyncEngine:
             if not protect_identity_fields or not norm_target_notes:
                 target.notes = norm_rec_notes
 
-        # Non-destructive email merge: never let an empty inbound email list clear existing emails.
-        if rec.emails:
-            existing_emails = {normalize_email(str(e.email)) for e in target.emails}
-            for e in rec.emails:
-                norm = normalize_email(str(e.email))
-                if norm and norm not in existing_emails:
-                    target.emails.append(e)
-                    existing_emails.add(norm)
+        # Non-destructive email merge: never let an empty inbound email list clear existing emails,
+        # and do not resurrect deleted emails/phones/addresses when local edits are newer than remote.
+        if not protect_collections:
+            if rec.emails:
+                existing_emails = {normalize_email(str(e.email)) for e in target.emails}
+                for e in rec.emails:
+                    norm = normalize_email(str(e.email))
+                    if norm and norm not in existing_emails:
+                        target.emails.append(e)
+                        existing_emails.add(norm)
 
-        existing_phones = {normalize_phone_e164(p.number, p.country_code) for p in target.phones}
-        for p in rec.phones:
-            norm = normalize_phone_e164(p.number, p.country_code)
-            if norm and norm not in existing_phones:
-                target.phones.append(p)
-                existing_phones.add(norm)
+            existing_phones = {normalize_phone_e164(p.number, p.country_code) for p in target.phones}
+            for p in rec.phones:
+                norm = normalize_phone_e164(p.number, p.country_code)
+                if norm and norm not in existing_phones:
+                    target.phones.append(p)
+                    existing_phones.add(norm)
 
-        existing_addrs = {
-            (
-                (a.street or "").strip().lower(),
-                (a.city or "").strip().lower(),
-                (a.zip or "").strip().lower(),
-            )
-            for a in target.addresses
-        }
-        for a in rec.addresses:
-            key = (
-                (a.street or "").strip().lower(),
-                (a.city or "").strip().lower(),
-                (a.zip or "").strip().lower(),
-            )
-            if any(key) and key not in existing_addrs:
-                target.addresses.append(a)
-                existing_addrs.add(key)
+            existing_addrs = {
+                (
+                    (a.street or "").strip().lower(),
+                    (a.city or "").strip().lower(),
+                    (a.zip or "").strip().lower(),
+                )
+                for a in target.addresses
+            }
+            for a in rec.addresses:
+                key = (
+                    (a.street or "").strip().lower(),
+                    (a.city or "").strip().lower(),
+                    (a.zip or "").strip().lower(),
+                )
+                if any(key) and key not in existing_addrs:
+                    target.addresses.append(a)
+                    existing_addrs.add(key)
 
         if rec.raw_vcard:
             target.raw_vcard = rec.raw_vcard
@@ -4610,6 +4781,11 @@ class HubSyncEngine:
             }
         )
         push_provider_set = set(push_providers)
+        push_account_keys = push_provider_set | {
+            str(acc.id or acc.type or "").strip().lower()
+            for acc in push_accounts
+            if str(acc.id or acc.type or "").strip()
+        }
 
         unsynced_contacts = (
             sum(1 for c in self.contacts if self.is_contact_unsynced(c, push_accounts=push_accounts))
@@ -4621,12 +4797,12 @@ class HubSyncEngine:
                 1
                 for t in self.deleted_contacts
                 if any(
-                    str(p or "").strip().lower() in push_provider_set
+                    str(p or "").strip().lower() in push_account_keys
                     and not self._is_link_read_only((t.links or {}).get(str(p or "").strip().lower()))
                     for p in (t.provider_ids or {}).keys()
                 )
             )
-            if push_provider_set
+            if push_account_keys
             else 0
         )
         pending_deleted_groups = (
@@ -4677,10 +4853,10 @@ class HubSyncEngine:
                         continue
                     if self._is_link_read_only(existing_link):
                         continue
+                    if not self._contact_matches_account_scope(acc, contact):
+                        continue
                     reason: Optional[str] = None
                     if existing_link is None or not str(existing_link.remote_id or "").strip():
-                        if not self._contact_matches_account_scope(acc, contact):
-                            continue
                         if self._is_unlinked_create_queued(contact, provider_key, link_key=link_key):
                             reason = "New local contact"
                     else:
@@ -4714,11 +4890,16 @@ class HubSyncEngine:
                             }
                         )
 
-        if push_provider_set:
+        push_account_keys = push_provider_set | {
+            str(acc.id or acc.type or "").strip().lower()
+            for acc in push_accounts
+            if str(acc.id or acc.type or "").strip()
+        }
+        if push_account_keys:
             for t in self.deleted_contacts:
                 for p in (t.provider_ids or {}).keys():
                     pk = str(p or "").strip().lower()
-                    if pk in push_provider_set and not self._is_link_read_only((t.links or {}).get(pk)):
+                    if pk in push_account_keys and not self._is_link_read_only((t.links or {}).get(pk)):
                         items.append(
                             {
                                 "contact_id": t.contact_id,
@@ -4767,13 +4948,16 @@ class HubSyncEngine:
             contact_updated = contact.updated_at
             for acc in push_accounts:
                 provider_key = str(acc.type or "").strip().lower()
-                if not provider_key:
+                link_key = str(acc.id or acc.type or "").strip().lower()
+                if not provider_key or not link_key:
                     continue
                 creds = self._credentials.get(acc.id, {})
-                existing_link = contact.links.get(provider_key)
+                existing_link = contact.links.get(link_key)
                 if self._should_skip_macos_push(acc, creds, contact, existing_link):
                     continue
                 if self._is_link_read_only(existing_link):
+                    continue
+                if not self._contact_matches_account_scope(acc, contact):
                     continue
                 provider_err = (
                     (account_reports or {}).get(acc.id, {}).get("error")
@@ -4918,7 +5102,7 @@ class HubSyncEngine:
         pkey = str(provider_key or "").strip().lower()
         others = [
             p
-            for p in (active_push_providers or self.enabled_provider_types())
+            for p in self.enabled_provider_types()
             if p != pkey and p != "local"
         ]
 
@@ -5215,6 +5399,11 @@ class HubSyncEngine:
             else:
                 remaining.append(contact)
         self.contacts = remaining
+        if deleted_count > 0:
+            deleted_uuid_strs = {str(cid) for cid in target_ids}
+            for grp in self.groups:
+                if grp.members:
+                    grp.members = [mid for mid in grp.members if str(mid) not in deleted_uuid_strs]
         return deleted_count
 
     def is_remote_id_tombstoned(self, provider_key: str, remote_id: Optional[str]) -> bool:
@@ -5258,7 +5447,7 @@ class HubSyncEngine:
                 cleared = True
         return cleared
 
-    def _prune_completed_tombstones(self, retention_days: int = 30) -> None:
+    def _prune_completed_tombstones(self, retention_days: int = 90) -> None:
         """Drop fully-cleared tombstones older than retention_days while keeping pending ones."""
         cutoff = datetime.datetime.now(tz=datetime.timezone.utc) - datetime.timedelta(
             days=retention_days
@@ -5483,11 +5672,11 @@ class HubSyncEngine:
                         existing_members.add(mid)
                 by_remote_id[remote_id] = target
 
+            contact_by_id = {c.id: c for c in self.contacts}
             for mid in member_uuids:
-                for contact in self.contacts:
-                    if contact.id == mid and target.id not in (contact.groups or []):
-                        contact.groups.append(target.id)
-                        break
+                c_match = contact_by_id.get(mid)
+                if c_match is not None and target.id not in (c_match.groups or []):
+                    c_match.groups.append(target.id)
 
             merged_count += 1
 
@@ -5519,6 +5708,23 @@ class HubSyncEngine:
         pull_only_reconcile: bool = False,
     ) -> Dict[str, Any]:
         """Run a full hub-and-spoke sync cycle across all enabled accounts."""
+        async with self._get_sync_lock():
+            return await self._sync_impl(
+                force=force,
+                planned_deletions=planned_deletions,
+                provider_filter=provider_filter,
+                manual=manual,
+                pull_only_reconcile=pull_only_reconcile,
+            )
+
+    async def _sync_impl(
+        self,
+        force: bool = False,
+        planned_deletions: int = 0,
+        provider_filter: Optional[str] = None,
+        manual: bool = False,
+        pull_only_reconcile: bool = False,
+    ) -> Dict[str, Any]:
         active_accounts = [
             acc
             for acc in self.accounts.values()
@@ -5723,6 +5929,7 @@ class HubSyncEngine:
 
         # Phase 2: Apply inbound pulls into the canonical hub (two_way & pull_only)
         pass_name_winners: Dict[str, Tuple[int, Optional[float], str]] = {}
+        phase2_lookup_index = self._build_contact_lookup_index()
         for acc in active_accounts:
             if _normalize_sync_mode(acc.sync_direction) == "push" or acc.id not in pull_results:
                 continue
@@ -5771,7 +5978,9 @@ class HubSyncEngine:
                 candidate = self._record_to_canonical(rec)
                 remote_hash = compute_contact_hash(candidate)
                 remote_content_hash = compute_contact_content_hash(candidate)
-                matched = self._find_matching_contact(rec, link_key=link_key)
+                matched = self._find_matching_contact(
+                    rec, link_key=link_key, lookup_index=phase2_lookup_index
+                )
 
                 if matched is not None:
                     existing_link = matched.links.get(link_key)
@@ -5918,7 +6127,14 @@ class HubSyncEngine:
                         )
                     )
                     self._merge_remote_into_hub(
-                        matched, rec, protect_identity_fields=protect_name
+                        matched,
+                        rec,
+                        protect_identity_fields=protect_name,
+                        protect_collections=bool(
+                            local_newer_than_remote
+                            and has_unpushed_local_edit
+                            and existing_link is not None
+                        ),
                     )
                     provider_has_winning_avatar, provider_avatar_hash = self._reconcile_contact_avatar(
                         matched, rec, provider_key
@@ -6003,6 +6219,12 @@ class HubSyncEngine:
                         metadata=prev_meta,
                     )
                     matched.source_accounts[link_key] = rec.remote_id
+                    self._index_contact(
+                        matched,
+                        phase2_lookup_index["by_remote"],
+                        phase2_lookup_index["by_email"],
+                        phase2_lookup_index["by_phone"],
+                    )
                     if (
                         existing_link is None
                         or hub_hash != before_hub_hash
@@ -6071,6 +6293,12 @@ class HubSyncEngine:
                     if other_push_targets:
                         candidate.create_in_providers = other_push_targets
                     self.contacts.append(candidate)
+                    self._index_contact(
+                        candidate,
+                        phase2_lookup_index["by_remote"],
+                        phase2_lookup_index["by_email"],
+                        phase2_lookup_index["by_phone"],
+                    )
                     pulled_contacts.append({"id": str(candidate.id), "name": contact_display_name(candidate)})
                     report["pulled"] += 1
                     total_pulled += 1
@@ -6172,14 +6400,18 @@ class HubSyncEngine:
                     delete_creds["skip_providers"] = enabled_direct
 
             # Propagate pending local deletion tombstones for this provider (two_way & push_only)
+            link_key = str(acc.id or acc.type or "").strip().lower()
             deleted_contacts_log: List[Dict[str, str]] = []
             failed_deletes: List[str] = []
             for tombstone in list(self.deleted_contacts):
-                pending_rid = tombstone.provider_ids.get(provider_key)
+                matched_tkey = link_key if link_key in (tombstone.provider_ids or {}) else provider_key
+                pending_rid = tombstone.provider_ids.get(matched_tkey)
                 if not pending_rid:
                     if provider_key != "m365":
                         continue
-                    if "m365" in (tombstone.deleted_provider_ids or {}):
+                    if "m365" in (tombstone.deleted_provider_ids or {}) or link_key in (
+                        tombstone.deleted_provider_ids or {}
+                    ):
                         continue
                     if not (
                         tombstone.emails
@@ -6191,9 +6423,13 @@ class HubSyncEngine:
                         continue
                 if provider_key == "m365":
                     delete_creds["_tombstone"] = tombstone
-                tombstone_link = tombstone.links.get(provider_key) or ProviderLink(
-                    provider=provider_key,
-                    remote_id=pending_rid or "",
+                tombstone_link = (
+                    tombstone.links.get(matched_tkey)
+                    or tombstone.links.get(provider_key)
+                    or ProviderLink(
+                        provider=provider_key,
+                        remote_id=pending_rid or "",
+                    )
                 )
                 try:
                     delete_ok = await adapter.delete(delete_creds, tombstone_link)
@@ -6211,9 +6447,11 @@ class HubSyncEngine:
 
                 if delete_ok:
                     deleted_n = int(delete_creds.pop("_last_deleted_count", 0)) if provider_key == "m365" else 1
-                    self._clear_tombstone_provider(tombstone, provider_key)
+                    self._clear_tombstone_provider(tombstone, matched_tkey)
+                    if link_key != provider_key and provider_key in (tombstone.provider_ids or {}):
+                        self._clear_tombstone_provider(tombstone, provider_key)
                     if provider_key == "m365" and not pending_rid:
-                        tombstone.deleted_provider_ids.setdefault("m365", "__checked__")
+                        tombstone.deleted_provider_ids.setdefault(link_key, "__checked__")
                     if pending_rid or deleted_n > 0:
                         inc = deleted_n if (provider_key == "m365" and deleted_n > 0) else 1
                         report["deleted"] += inc
@@ -6359,14 +6597,19 @@ class HubSyncEngine:
                     skipped_icloud_to_macos += 1
                     continue
 
-                if existing_link is None and str(contact.source_accounts.get(provider_key) or "").strip():
+                fallback_src_rid = str(
+                    contact.source_accounts.get(link_key)
+                    or contact.source_accounts.get(provider_key)
+                    or ""
+                ).strip()
+                if existing_link is None and fallback_src_rid:
                     existing_link = ProviderLink(
                         provider=provider_key,
-                        remote_id=str(contact.source_accounts[provider_key]).strip(),
+                        remote_id=fallback_src_rid,
                     )
 
-                # Selective Sync / Account Scoping: never create unlinked out-of-scope contacts in this account.
-                if existing_link is None and not self._contact_matches_account_scope(acc, contact):
+                # Selective Sync & Work/Personal Isolation: enforce account scope on both creates and updates.
+                if not self._contact_matches_account_scope(acc, contact):
                     continue
 
                 # Echo suppression: skip outbound push only if content hash AND winning avatar are already synced
@@ -6469,7 +6712,14 @@ class HubSyncEngine:
                     acc.last_error = msg
                     report["error"] = msg
                     log_event("ERROR", acc.type, "push", f"Batch push failed for {acc.id}: {msg}")
-                    pending_push_items = []
+                    partial = getattr(exc, "partial_results", None)
+                    if isinstance(partial, dict) and partial:
+                        batch_push_results = partial
+                        pending_push_items = [
+                            item for item in pending_push_items if str(item[0].id) in partial
+                        ]
+                    else:
+                        pending_push_items = []
 
             for contact, current_hash, existing_link in pending_push_items:
                 try:
@@ -6590,8 +6840,10 @@ class HubSyncEngine:
                     metadata=link_meta,
                 )
                 contact.last_pushed_at = max(push_ts, contact.last_pushed_at or push_ts)
-                contact.source_accounts[provider_key] = push_result.remote_id
-                self._clear_dirty_provider(contact, provider_key, active_push_providers)
+                contact.source_accounts[link_key] = push_result.remote_id
+                self._clear_dirty_provider(contact, link_key, active_push_providers)
+                if link_key != provider_key:
+                    self._clear_dirty_provider(contact, provider_key, active_push_providers)
                 if acc.type == "macos":
                     if macos_primary_ids is not None:
                         macos_primary_ids.add(push_result.remote_id)
@@ -6725,7 +6977,7 @@ class HubSyncEngine:
                 for contact in self.contacts:
                     if contact.updated_at is not None and contact.updated_at > push_pass_started_ts:
                         continue
-                    link = contact.links.get(provider_key)
+                    link = contact.links.get(link_key)
                     if link is None:
                         continue
                     if getattr(link, "read_only", False):
@@ -6782,7 +7034,7 @@ class HubSyncEngine:
             if rep["error"] is None:
                 acc.last_error = None
 
-        self._prune_completed_tombstones()
+        self._prune_completed_tombstones(retention_days=self.TRASH_RETENTION_DAYS)
         self._prune_completed_group_tombstones()
         self.last_synced = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
         self.save_state()

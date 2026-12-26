@@ -3,7 +3,7 @@ import {
   AlertCircle, ArrowRight, CheckCircle2, CircleSlash, Download, ExternalLink, Filter, Info,
   Loader2, Pause, Pencil, Plus, RefreshCw, Sparkles, Unplug, Upload,
 } from 'lucide-react';
-import { connectAccount, disconnectAccount, oauthConnectAccount, triggerSync } from '../api';
+import { connectAccount, disconnectAccount, oauthConnectAccount } from '../api';
 import { AccountConfig, BridgeMode, CanonicalContact, ContactGroup, ProviderId, SyncDirection, SyncingTarget } from '../types';
 import { isMacOSPlatform, PROVIDERS } from './AccountSetupHelpers';
 import {
@@ -74,7 +74,15 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
   mode, isMacOS, accounts, contacts, groups = [], pendingChanges = 0, syncingTarget, autoSyncEdits, onToggleAutoSyncEdits,
   onSyncAll, onSyncProvider, onOpenAddSource, onOpenBridgeSettings, onImportFile, onOpenLinkedInImport, onOpenActivity, onRefreshAll, onNotify,
 }) => {
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
+  const markBusy = (id: string, busy: boolean) => {
+    setBusyIds((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  };
   const [copilotModalOpen, setCopilotModalOpen] = useState(false);
   const [switchConfirm, setSwitchConfirm] = useState<AppleSwitchConfirmation | null>(null);
   const [scopeEditorId, setScopeEditorId] = useState<string | null>(null);
@@ -92,7 +100,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
 
   const updateAccount = async (acc: AccountConfig, patch: Partial<AccountConfig>, label: string) => {
     const p = asProvider(acc.type);
-    setBusyId(acc.id);
+    markBusy(acc.id, true);
     try {
       const payload = patch.enabled === false ? { ...acc, ...patch, paused: true, last_error: null } : { ...acc, ...patch, paused: false };
       await connectAccount((acc.id || p) as ProviderId, payload);
@@ -100,7 +108,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
       onNotify(label);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to update source');
-    } finally { setBusyId(null); }
+    } finally { markBusy(acc.id, false); }
   };
 
   const getActiveOppositeAppleAccount = (target: ProviderId): AccountConfig | null => {
@@ -110,17 +118,17 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
   };
 
   const handleQuickConnectMacOS = async () => {
-    setBusyId('macos-quick');
+    markBusy('macos-quick', true);
     try {
       await connectAccount('macos', {
         name: 'Local macOS Contacts', enabled: true, paused: false, sync_direction: 'two_way', credentials: {},
       });
-      await triggerSync();
+      await onSyncAll();
       await onRefreshAll();
       onNotify('Connected & synced Local macOS Contacts (iCloud / Exchange / Google)');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to connect Local macOS Contacts');
-    } finally { setBusyId(null); }
+    } finally { markBusy('macos-quick', false); }
   };
 
   const handleConnectMacOSWithGuard = () => {
@@ -179,7 +187,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
           sync_direction: 'two_way',
           credentials: {},
         });
-        await triggerSync();
+        await onSyncAll();
         await onRefreshAll();
         onNotify('Paused Apple iCloud CardDAV and connected Local macOS Contacts');
       } else {
@@ -196,7 +204,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
   };
 
   const handleBrowserOAuth = async (provider: 'google' | 'm365') => {
-    setBusyId(`oauth-${provider}`);
+    markBusy(`oauth-${provider}`, true);
     try {
       const connected = await oauthConnectAccount(provider, {});
       await onRefreshAll();
@@ -205,7 +213,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
       const msg = err instanceof Error ? err.message : 'Browser sign-in failed';
       onNotify(msg);
       if (/client_id|client id|credentials\.json/i.test(msg)) onOpenAddSource(provider);
-    } finally { setBusyId(null); }
+    } finally { markBusy(`oauth-${provider}`, false); }
   };
 
   const handleReconnect = async (acc: AccountConfig) => {
@@ -215,7 +223,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
       return;
     }
     if (p !== 'google' && p !== 'm365') return;
-    setBusyId(acc.id);
+    markBusy(acc.id, true);
     try {
       const connected = await oauthConnectAccount(p, { account_id: acc.id });
       await onRefreshAll();
@@ -224,7 +232,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
       const msg = err instanceof Error ? err.message : 'Reconnect failed';
       onNotify(msg);
       if (/client_id|client id|credentials\.json|offline|bridge/i.test(msg)) onOpenAddSource(p);
-    } finally { setBusyId(null); }
+    } finally { markBusy(acc.id, false); }
   };
 
   const handleSyncSingle = (acc: AccountConfig) => {
@@ -234,12 +242,14 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
 
   const handleDisconnect = async (acc: AccountConfig) => {
     const p = asProvider(acc.type);
-    setBusyId(acc.id);
+    markBusy(acc.id, true);
     try {
       await disconnectAccount((acc.id || p) as ProviderId);
       await onRefreshAll();
       onNotify(`Disconnected ${PROVIDERS[p].shortLabel}`);
-    } finally { setBusyId(null); }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : `Unable to disconnect ${PROVIDERS[p].shortLabel}`);
+    } finally { markBusy(acc.id, false); }
   };
 
   const handleSyncAll = () => {
@@ -405,10 +415,10 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                 <button
                   type="button"
                   onClick={handleQuickConnectMacOS}
-                  disabled={busyId === 'macos-quick'}
+                  disabled={busyIds.has('macos-quick')}
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 shadow-sm shrink-0"
                 >
-                  {busyId === 'macos-quick' ? <Loader2 className="w-4 h-4 animate-spin" /> : <ProviderIcon provider="macos" className="w-4 h-4" />}
+                  {busyIds.has('macos-quick') ? <Loader2 className="w-4 h-4 animate-spin" /> : <ProviderIcon provider="macos" className="w-4 h-4" />}
                   Connect Local macOS Contacts (1-Click)
                 </button>
               )}
@@ -417,7 +427,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
             <div className="space-y-3">
               {activeAccounts.map((acc) => {
                 const p = asProvider(acc.type);
-                const busy = busyId === acc.id;
+                const busy = busyIds.has(acc.id);
                 const isCardSyncing = syncingTarget === 'all' || syncingTarget === p || syncingTarget === acc.id;
                 const hasErr =
                   acc.status === 'error'
@@ -727,7 +737,7 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
             <div className="space-y-2.5">
               {pausedAccounts.map((acc) => {
                 const p = asProvider(acc.type);
-                const busy = busyId === acc.id;
+                const busy = busyIds.has(acc.id);
                 const handledViaMacOS = onMac && Boolean(activeMacAccount) && p === 'icloud';
                 const handledViaDirectICloud = onMac && Boolean(activeICloudAccount) && p === 'macos';
                 return (
@@ -942,10 +952,10 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                         <button
                           type="button"
                           onClick={handleConnectMacOSWithGuard}
-                          disabled={busyId === 'macos-quick'}
+                          disabled={busyIds.has('macos-quick')}
                           className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex-1 disabled:opacity-45 disabled:cursor-not-allowed"
                         >
-                          {busyId === 'macos-quick' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          {busyIds.has('macos-quick') && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                           {handledViaDirectICloud ? 'Switch to Local macOS Contacts' : 'Connect Local macOS Contacts'}
                         </button>
                       ) : isOAuth ? (
@@ -953,10 +963,10 @@ export const SyncSourcesView: React.FC<SyncSourcesViewProps> = ({
                           <button
                             type="button"
                             onClick={() => handleBrowserOAuth(pid)}
-                            disabled={busyId === `oauth-${pid}`}
+                            disabled={busyIds.has(`oauth-${pid}`)}
                             className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-slate-900/70 text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800 flex-1 disabled:opacity-45 disabled:cursor-not-allowed"
                           >
-                            {busyId === `oauth-${pid}` ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ExternalLink className="w-3.5 h-3.5" />}
+                            {busyIds.has(`oauth-${pid}`) ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ExternalLink className="w-3.5 h-3.5" />}
                             {oauthLabel}
                           </button>
                           <button

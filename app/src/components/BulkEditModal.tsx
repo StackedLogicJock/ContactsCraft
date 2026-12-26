@@ -100,7 +100,7 @@ export const BulkEditModal: React.FC<Props> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!hasChanges || selectedIds.length === 0) return;
+    if (saving || !hasChanges || selectedIds.length === 0) return;
 
     const payload: BulkUpdatePayload = {
       contact_ids: selectedIds,

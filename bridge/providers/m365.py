@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 import hashlib
 import io
@@ -5,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import tempfile
 import time
 import uuid
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
@@ -312,6 +314,29 @@ def _read_env_value(*keys: str) -> Optional[str]:
     return None
 
 
+def _atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{path.name}_", suffix=".tmp", dir=str(path.parent))
+    try:
+        try:
+            os.chmod(tmp_name, mode)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp_name, str(path))
+        try:
+            os.chmod(str(path), mode)
+        except OSError:
+            pass
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 def start_browser_oauth(
     client_id: Optional[str] = None,
     tenant_id: Optional[str] = None,
@@ -371,11 +396,7 @@ def start_browser_oauth(
         raise RuntimeError(str(err))
 
     if token_cache.has_state_changed or not resolved_cache_path.is_file():
-        resolved_cache_path.write_text(token_cache.serialize(), encoding="utf-8")
-        try:
-            os.chmod(str(resolved_cache_path), 0o600)
-        except OSError:
-            pass
+        _atomic_write_text(resolved_cache_path, token_cache.serialize())
 
     refresh_token: Optional[str] = result.get("refresh_token")
     if not refresh_token:
@@ -1363,18 +1384,21 @@ class M365GraphClient:
 
     async def get_access_token(self) -> str:
         if isinstance(self.app, msal.ConfidentialClientApplication):
-            result = self.app.acquire_token_for_client(scopes=self.scopes)
+            result = await asyncio.to_thread(
+                self.app.acquire_token_for_client, scopes=self.scopes
+            )
         else:
             accounts = self.app.get_accounts()
             result = (
-                self.app.acquire_token_silent(self.scopes, account=accounts[0])
+                await asyncio.to_thread(
+                    self.app.acquire_token_silent, self.scopes, account=accounts[0]
+                )
                 if accounts
                 else None
             ) or {}
         if isinstance(result, dict) and "access_token" in result:
             if self.token_cache.has_state_changed:
-                self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-                self.cache_path.write_text(self.token_cache.serialize(), encoding="utf-8")
+                _atomic_write_text(self.cache_path, self.token_cache.serialize())
             return str(result["access_token"])
         raise Exception(
             f"Could not acquire token: {(result or {}).get('error_description', 'Re-authenticate via browser OAuth')}"
