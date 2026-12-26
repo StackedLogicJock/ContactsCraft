@@ -4,7 +4,7 @@ use contactscraft_engine::ExportFormat;
 use egui::{CornerRadius, Margin, Panel, RichText, Stroke, TextEdit, Ui, Vec2};
 
 use crate::i18n::Catalog;
-use crate::icons::paint_search_icon;
+use crate::icons::{UiIcon, paint_search_icon, paint_ui_icon_in_rect};
 use crate::state::{
     ALL_COLUMNS, ActiveModal, ColumnId, ContactDraft, HostAction, SortColumn, SortDir, UiState,
 };
@@ -131,8 +131,33 @@ fn render_right_actions(
     palette: &ThemePalette,
     out: &mut HeaderOutput,
 ) {
-    if ui
-        .add_sized([28.0, 28.0], egui::Button::new("?"))
+    let (help_rect, help_resp) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
+    let help_fill = if help_resp.hovered() {
+        palette.hover
+    } else {
+        palette.control
+    };
+    ui.painter().rect(
+        help_rect,
+        CornerRadius::same(7),
+        help_fill,
+        Stroke::new(1.0, palette.border),
+        egui::StrokeKind::Inside,
+    );
+    paint_ui_icon_in_rect(
+        ui,
+        help_rect.shrink(6.0),
+        UiIcon::HelpCircle,
+        if help_resp.hovered() {
+            palette.text
+        } else {
+            palette.text_muted
+        },
+    );
+    help_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, catalog.tr("Keyboard Shortcuts"))
+    });
+    if help_resp
         .on_hover_text(catalog.tr("Keyboard Shortcuts"))
         .clicked()
     {

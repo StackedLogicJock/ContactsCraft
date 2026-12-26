@@ -9,7 +9,9 @@ use egui::{
 };
 
 use crate::i18n::Catalog;
-use crate::icons::{paint_provider_icon_in_rect, provider_kind_from_key};
+use crate::icons::{
+    UiIcon, paint_provider_icon_in_rect, paint_ui_icon_in_rect, provider_kind_from_key,
+};
 use crate::state::{ActiveModal, ConfirmAction, NavSection, UiState};
 use crate::theme::{ThemePalette, semibold_font};
 
@@ -118,6 +120,7 @@ fn section_header_with_add(
 struct NavRowSpec<'a> {
     active: &'a NavSection,
     target: NavSection,
+    icon: UiIcon,
     label: &'a str,
     count: Option<usize>,
     alert: bool,
@@ -153,6 +156,21 @@ fn nav_row(
         egui::StrokeKind::Inside,
     );
 
+    let icon_color = if spec.alert && spec.count.unwrap_or(0) > 0 {
+        palette.bad
+    } else if selected {
+        palette.accent_text
+    } else if resp.hovered() {
+        palette.text
+    } else {
+        palette.text_muted
+    };
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 16.0, rect.center().y),
+        Vec2::splat(14.0),
+    );
+    paint_ui_icon_in_rect(ui, icon_rect, spec.icon, icon_color);
+
     let text_color = if selected || resp.hovered() {
         palette.text
     } else {
@@ -164,7 +182,7 @@ fn nav_row(
         FontId::proportional(12.5)
     };
     ui.painter().text(
-        egui::pos2(rect.left() + 10.0, rect.center().y),
+        egui::pos2(icon_rect.right() + 7.0, rect.center().y),
         Align2::LEFT_CENTER,
         spec.label,
         font,
@@ -256,6 +274,7 @@ pub fn render_sidebar(
                     NavRowSpec {
                         active: &state.nav,
                         target: NavSection::Dashboard,
+                        icon: UiIcon::Dashboard,
                         label: catalog.tr("Dashboard"),
                         count: None,
                         alert: false,
@@ -268,6 +287,7 @@ pub fn render_sidebar(
                     NavRowSpec {
                         active: &state.nav,
                         target: NavSection::AllContacts,
+                        icon: UiIcon::Users,
                         label: catalog.tr("All Contacts"),
                         count: Some(state.contacts.len()),
                         alert: false,
@@ -280,6 +300,7 @@ pub fn render_sidebar(
                     NavRowSpec {
                         active: &state.nav,
                         target: NavSection::Pinned,
+                        icon: UiIcon::Pin,
                         label: catalog.tr("Pinned"),
                         count: Some(pinned_count),
                         alert: false,
@@ -292,6 +313,7 @@ pub fn render_sidebar(
                     NavRowSpec {
                         active: &state.nav,
                         target: NavSection::Duplicates,
+                        icon: UiIcon::GitMerge,
                         label: catalog.tr("Duplicates"),
                         count: Some(state.duplicates.len()),
                         alert: true,
@@ -307,6 +329,7 @@ pub fn render_sidebar(
                     NavRowSpec {
                         active: &state.nav,
                         target: NavSection::MissingPhone,
+                        icon: UiIcon::PhoneOff,
                         label: catalog.tr("Missing Phone"),
                         count: Some(missing_phone),
                         alert: false,
@@ -319,6 +342,7 @@ pub fn render_sidebar(
                     NavRowSpec {
                         active: &state.nav,
                         target: NavSection::MissingEmail,
+                        icon: UiIcon::MailWarning,
                         label: catalog.tr("Missing Email"),
                         count: Some(missing_email),
                         alert: false,
@@ -331,6 +355,7 @@ pub fn render_sidebar(
                     NavRowSpec {
                         active: &state.nav,
                         target: NavSection::NoCompany,
+                        icon: UiIcon::Building,
                         label: catalog.tr("No Company"),
                         count: Some(no_company),
                         alert: false,
@@ -358,6 +383,7 @@ pub fn render_sidebar(
                     NavRowSpec {
                         active: &state.nav,
                         target: NavSection::SyncSources,
+                        icon: UiIcon::Cloud,
                         label: "Manage Sources",
                         count: Some(state.accounts.len()),
                         alert: false,
@@ -370,6 +396,7 @@ pub fn render_sidebar(
                     NavRowSpec {
                         active: &state.nav,
                         target: NavSection::Backups,
+                        icon: UiIcon::Archive,
                         label: catalog.tr("Backups"),
                         count: Some(state.backups.len()),
                         alert: false,
@@ -382,6 +409,7 @@ pub fn render_sidebar(
                     NavRowSpec {
                         active: &state.nav,
                         target: NavSection::Trash,
+                        icon: UiIcon::Trash,
                         label: catalog.tr("90-Day Trash"),
                         count: Some(state.trash.len()),
                         alert: false,
@@ -394,6 +422,7 @@ pub fn render_sidebar(
                     NavRowSpec {
                         active: &state.nav,
                         target: NavSection::Activity,
+                        icon: UiIcon::Activity,
                         label: catalog.tr("Activity Log"),
                         count: None,
                         alert: false,
@@ -540,6 +569,7 @@ fn render_sources_section(
             NavRowSpec {
                 active: &state.nav,
                 target: NavSection::SingleSource,
+                icon: UiIcon::Unlink,
                 label: catalog.tr("Single-Source Only"),
                 count: Some(single_source_count),
                 alert: false,
@@ -553,6 +583,7 @@ fn render_sources_section(
 fn deletable_nav_row(
     ui: &mut Ui,
     selected: bool,
+    icon: UiIcon,
     label: &str,
     count: Option<usize>,
     delete_tooltip: &str,
@@ -634,9 +665,22 @@ fn deletable_nav_row(
         right_edge = pill_rect.left() - 6.0;
     }
 
+    let icon_color = if selected {
+        palette.accent_text
+    } else if hovered {
+        palette.text
+    } else {
+        palette.text_muted
+    };
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 16.0, rect.center().y),
+        Vec2::splat(14.0),
+    );
+    paint_ui_icon_in_rect(ui, icon_rect, icon, icon_color);
+
     let text_rect = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 10.0, rect.top()),
-        egui::pos2(right_edge.max(rect.left() + 30.0), rect.bottom()),
+        egui::pos2(icon_rect.right() + 7.0, rect.top()),
+        egui::pos2(right_edge.max(icon_rect.right() + 24.0), rect.bottom()),
     );
     let mut text_ui = ui.new_child(
         egui::UiBuilder::new()
@@ -693,6 +737,7 @@ fn render_filters_section(
         let (clicked, deleted) = deletable_nav_row(
             ui,
             selected,
+            UiIcon::Bookmark,
             &filter.name,
             None,
             &format!("Delete filter {}", filter.name),
@@ -734,6 +779,7 @@ fn render_groups_section(
         let (clicked, deleted) = deletable_nav_row(
             ui,
             selected,
+            UiIcon::Folder,
             &group.name,
             Some(group.members.len()),
             &format!("Delete group {}", group.name),

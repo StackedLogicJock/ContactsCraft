@@ -164,35 +164,60 @@ pub fn paint_provider_icon_in_rect(
             );
         }
         ProviderKind::MacOs => {
-            // Sleek macOS Contacts card emblem (rounded dark/silver badge with person silhouette).
-            let bg = if palette.is_dark {
-                Color32::from_rgb(51, 65, 85)
-            } else {
-                Color32::from_rgb(71, 85, 105)
-            };
-            let fg = Color32::from_rgb(241, 245, 249);
-            let card = rect.shrink(s * 0.08);
-            p.rect_filled(card, CornerRadius::same((s * 0.22) as u8), bg);
-            // Spine strip on left edge.
-            let spine = Rect::from_min_max(card.min, pos2(card.left() + s * 0.16, card.bottom()));
+            // V1 warm-brown macOS Contacts book with cream page, person silhouette, and colored index tabs.
+            let cover = Rect::from_min_max(
+                pos2(rect.left() + s * 0.12, rect.top() + s * 0.10),
+                pos2(rect.left() + s * 0.77, rect.bottom() - s * 0.10),
+            );
             p.rect_filled(
-                spine,
-                CornerRadius {
-                    nw: (s * 0.22) as u8,
-                    sw: (s * 0.22) as u8,
-                    ne: 0,
-                    se: 0,
-                },
-                Color32::from_rgb(148, 163, 184),
+                cover,
+                CornerRadius::same((s * 0.11).max(2.0) as u8),
+                Color32::from_rgb(139, 111, 78),
             );
-            // Person head & shoulders.
-            let cx = card.center().x + s * 0.06;
-            p.circle_filled(pos2(cx, card.top() + card.height() * 0.36), s * 0.13, fg);
-            let body = Rect::from_center_size(
-                pos2(cx, card.top() + card.height() * 0.72),
-                vec2(s * 0.38, s * 0.22),
+            let page = cover.shrink(s * 0.06);
+            p.rect_filled(
+                page,
+                CornerRadius::same((s * 0.07).max(1.0) as u8),
+                Color32::from_rgb(248, 245, 240),
             );
-            p.rect_filled(body, CornerRadius::same((s * 0.11) as u8), fg);
+            let person = Color32::from_rgb(100, 116, 139);
+            let cx = page.center().x;
+            p.circle_filled(
+                pos2(cx, page.top() + page.height() * 0.34),
+                s * 0.10,
+                person,
+            );
+            let shoulders = Rect::from_center_size(
+                pos2(cx, page.top() + page.height() * 0.67),
+                vec2(s * 0.30, s * 0.16),
+            );
+            p.rect_filled(
+                shoulders,
+                CornerRadius::same((s * 0.08).max(1.0) as u8),
+                person,
+            );
+            // Right-edge colored index tabs (blue, green, amber).
+            let tab_x = cover.right();
+            let tab_w = (s * 0.11).max(1.8);
+            let tab_h = (s * 0.15).max(2.2);
+            let tab_cr = CornerRadius {
+                nw: 0,
+                sw: 0,
+                ne: (s * 0.04).max(1.0) as u8,
+                se: (s * 0.04).max(1.0) as u8,
+            };
+            let tabs = [
+                (0.19, Color32::from_rgb(59, 130, 246)),
+                (0.38, Color32::from_rgb(34, 197, 94)),
+                (0.57, Color32::from_rgb(245, 158, 11)),
+            ];
+            for (y_frac, color) in tabs {
+                p.rect_filled(
+                    Rect::from_min_size(pos2(tab_x, rect.top() + s * y_frac), vec2(tab_w, tab_h)),
+                    tab_cr,
+                    color,
+                );
+            }
         }
         ProviderKind::Local => {
             // Layered unified hub stack icon.
@@ -230,6 +255,360 @@ fn paint_arc(
         ));
     }
     painter.add(Shape::line(pts, Stroke::new(stroke_w, color)));
+}
+
+/// Crisp V1-parity monochrome vector icons for sidebar navigation, header actions, and modals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiIcon {
+    Dashboard,
+    Users,
+    Pin,
+    GitMerge,
+    PhoneOff,
+    MailWarning,
+    Building,
+    Unlink,
+    Bookmark,
+    Folder,
+    Cloud,
+    Archive,
+    Trash,
+    Activity,
+    HelpCircle,
+    Sparkles,
+    RefreshCw,
+    Sliders,
+    ChevronRight,
+    ChevronDown,
+}
+
+/// Allocate a square `size × size` box and paint a crisp `UiIcon`.
+pub fn paint_ui_icon(ui: &mut Ui, icon: UiIcon, size: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    paint_ui_icon_in_rect(ui, rect, icon, color);
+}
+
+/// Paint a crisp monochrome `UiIcon` inside an existing square `rect`.
+pub fn paint_ui_icon_in_rect(ui: &Ui, rect: Rect, icon: UiIcon, color: Color32) {
+    let p = ui.painter();
+    let s = rect.width().min(rect.height());
+    let stroke = Stroke::new((s * 0.095).clamp(1.15, 1.8), color);
+    if !paint_nav_ui_icon(p, rect, s, stroke, icon, color) {
+        paint_action_ui_icon(p, rect, s, stroke, icon, color);
+    }
+}
+
+fn paint_nav_ui_icon(
+    p: &egui::Painter,
+    rect: Rect,
+    s: f32,
+    stroke: Stroke,
+    icon: UiIcon,
+    color: Color32,
+) -> bool {
+    let pt = |x: f32, y: f32| pos2(rect.left() + s * x, rect.top() + s * y);
+    match icon {
+        UiIcon::Dashboard => {
+            let r = CornerRadius::same(1);
+            let boxes = [
+                (0.14, 0.14, 0.31, 0.31),
+                (0.55, 0.14, 0.31, 0.31),
+                (0.14, 0.55, 0.31, 0.31),
+                (0.55, 0.55, 0.31, 0.31),
+            ];
+            for (x, y, w, h) in boxes {
+                p.rect_stroke(
+                    Rect::from_min_size(pt(x, y), vec2(s * w, s * h)),
+                    r,
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        UiIcon::Users => {
+            p.circle_stroke(pt(0.40, 0.33), s * 0.14, stroke);
+            paint_arc(
+                p,
+                pt(0.40, 0.84),
+                s * 0.25,
+                -0.92 * PI,
+                -0.08 * PI,
+                stroke.width,
+                color,
+            );
+            p.circle_stroke(pt(0.70, 0.37), s * 0.10, stroke);
+            paint_arc(
+                p,
+                pt(0.70, 0.82),
+                s * 0.19,
+                -0.78 * PI,
+                -0.15 * PI,
+                stroke.width,
+                color,
+            );
+        }
+        UiIcon::Pin => {
+            p.line_segment([pt(0.50, 0.86), pt(0.50, 0.58)], stroke);
+            p.line_segment([pt(0.24, 0.58), pt(0.76, 0.58)], stroke);
+            p.add(Shape::line(
+                vec![
+                    pt(0.32, 0.58),
+                    pt(0.37, 0.22),
+                    pt(0.63, 0.22),
+                    pt(0.68, 0.58),
+                ],
+                stroke,
+            ));
+            p.line_segment([pt(0.30, 0.22), pt(0.70, 0.22)], stroke);
+        }
+        UiIcon::GitMerge => {
+            p.circle_stroke(pt(0.30, 0.26), s * 0.10, stroke);
+            p.circle_stroke(pt(0.30, 0.76), s * 0.10, stroke);
+            p.circle_stroke(pt(0.72, 0.62), s * 0.10, stroke);
+            p.line_segment([pt(0.30, 0.36), pt(0.30, 0.66)], stroke);
+            p.add(Shape::line(
+                vec![pt(0.30, 0.36), pt(0.42, 0.54), pt(0.62, 0.60)],
+                stroke,
+            ));
+        }
+        UiIcon::PhoneOff => {
+            p.add(Shape::line(
+                vec![
+                    pt(0.28, 0.24),
+                    pt(0.24, 0.42),
+                    pt(0.36, 0.62),
+                    pt(0.58, 0.76),
+                    pt(0.76, 0.72),
+                ],
+                stroke,
+            ));
+            p.line_segment([pt(0.18, 0.18), pt(0.82, 0.82)], stroke);
+        }
+        UiIcon::MailWarning => {
+            p.rect_stroke(
+                Rect::from_min_max(pt(0.14, 0.24), pt(0.86, 0.76)),
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            p.add(Shape::line(
+                vec![pt(0.16, 0.28), pt(0.50, 0.54), pt(0.84, 0.28)],
+                stroke,
+            ));
+            p.circle_filled(pt(0.82, 0.24), s * 0.09, color);
+        }
+        UiIcon::Building => {
+            p.rect_stroke(
+                Rect::from_min_max(pt(0.22, 0.16), pt(0.78, 0.86)),
+                CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            p.line_segment([pt(0.14, 0.86), pt(0.86, 0.86)], stroke);
+            for y in [0.32, 0.50, 0.68] {
+                p.line_segment([pt(0.36, y), pt(0.44, y)], stroke);
+                p.line_segment([pt(0.56, y), pt(0.64, y)], stroke);
+            }
+        }
+        UiIcon::Unlink => {
+            p.add(Shape::line(
+                vec![pt(0.40, 0.34), pt(0.26, 0.48), pt(0.40, 0.62)],
+                stroke,
+            ));
+            p.add(Shape::line(
+                vec![pt(0.60, 0.34), pt(0.74, 0.48), pt(0.60, 0.62)],
+                stroke,
+            ));
+            p.line_segment([pt(0.50, 0.20), pt(0.50, 0.32)], stroke);
+            p.line_segment([pt(0.50, 0.68), pt(0.50, 0.80)], stroke);
+        }
+        UiIcon::Bookmark => {
+            p.add(Shape::closed_line(
+                vec![
+                    pt(0.26, 0.18),
+                    pt(0.74, 0.18),
+                    pt(0.74, 0.84),
+                    pt(0.50, 0.66),
+                    pt(0.26, 0.84),
+                ],
+                stroke,
+            ));
+        }
+        UiIcon::Folder => {
+            p.add(Shape::closed_line(
+                vec![
+                    pt(0.14, 0.26),
+                    pt(0.42, 0.26),
+                    pt(0.50, 0.36),
+                    pt(0.86, 0.36),
+                    pt(0.86, 0.78),
+                    pt(0.14, 0.78),
+                ],
+                stroke,
+            ));
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn paint_action_ui_icon(
+    p: &egui::Painter,
+    rect: Rect,
+    s: f32,
+    stroke: Stroke,
+    icon: UiIcon,
+    color: Color32,
+) {
+    let pt = |x: f32, y: f32| pos2(rect.left() + s * x, rect.top() + s * y);
+    match icon {
+        UiIcon::Cloud => {
+            p.line_segment([pt(0.26, 0.74), pt(0.74, 0.74)], stroke);
+            paint_arc(
+                p,
+                pt(0.28, 0.60),
+                s * 0.14,
+                0.5 * PI,
+                1.45 * PI,
+                stroke.width,
+                color,
+            );
+            paint_arc(
+                p,
+                pt(0.52, 0.46),
+                s * 0.20,
+                1.05 * PI,
+                1.98 * PI,
+                stroke.width,
+                color,
+            );
+            paint_arc(
+                p,
+                pt(0.73, 0.61),
+                s * 0.13,
+                -0.45 * PI,
+                0.5 * PI,
+                stroke.width,
+                color,
+            );
+        }
+        UiIcon::Archive => {
+            p.rect_stroke(
+                Rect::from_min_max(pt(0.14, 0.20), pt(0.86, 0.38)),
+                CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            p.rect_stroke(
+                Rect::from_min_max(pt(0.20, 0.38), pt(0.80, 0.82)),
+                CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            p.line_segment([pt(0.40, 0.54), pt(0.60, 0.54)], stroke);
+        }
+        UiIcon::Trash => {
+            p.line_segment([pt(0.18, 0.28), pt(0.82, 0.28)], stroke);
+            p.line_segment([pt(0.38, 0.18), pt(0.62, 0.18)], stroke);
+            p.add(Shape::line(
+                vec![
+                    pt(0.24, 0.28),
+                    pt(0.28, 0.82),
+                    pt(0.72, 0.82),
+                    pt(0.76, 0.28),
+                ],
+                stroke,
+            ));
+            p.line_segment([pt(0.42, 0.44), pt(0.42, 0.68)], stroke);
+            p.line_segment([pt(0.58, 0.44), pt(0.58, 0.68)], stroke);
+        }
+        UiIcon::Activity => {
+            p.add(Shape::line(
+                vec![
+                    pt(0.12, 0.54),
+                    pt(0.30, 0.54),
+                    pt(0.42, 0.24),
+                    pt(0.58, 0.78),
+                    pt(0.70, 0.54),
+                    pt(0.88, 0.54),
+                ],
+                stroke,
+            ));
+        }
+        UiIcon::HelpCircle => {
+            p.circle_stroke(rect.center(), s * 0.38, stroke);
+            p.text(
+                pos2(rect.center().x, rect.center().y + s * 0.02),
+                egui::Align2::CENTER_CENTER,
+                "?",
+                egui::FontId::proportional(s * 0.58),
+                color,
+            );
+        }
+        UiIcon::Sparkles => {
+            p.add(Shape::closed_line(
+                vec![
+                    pt(0.46, 0.16),
+                    pt(0.54, 0.42),
+                    pt(0.80, 0.50),
+                    pt(0.54, 0.58),
+                    pt(0.46, 0.84),
+                    pt(0.38, 0.58),
+                    pt(0.12, 0.50),
+                    pt(0.38, 0.42),
+                ],
+                stroke,
+            ));
+            p.circle_filled(pt(0.78, 0.24), s * 0.06, color);
+        }
+        UiIcon::RefreshCw => {
+            paint_arc(
+                p,
+                rect.center(),
+                s * 0.32,
+                -0.75 * PI,
+                0.15 * PI,
+                stroke.width,
+                color,
+            );
+            paint_arc(
+                p,
+                rect.center(),
+                s * 0.32,
+                0.25 * PI,
+                1.15 * PI,
+                stroke.width,
+                color,
+            );
+            p.add(Shape::line(
+                vec![pt(0.70, 0.22), pt(0.82, 0.36), pt(0.66, 0.40)],
+                stroke,
+            ));
+            p.add(Shape::line(
+                vec![pt(0.30, 0.78), pt(0.18, 0.64), pt(0.34, 0.60)],
+                stroke,
+            ));
+        }
+        UiIcon::Sliders => {
+            p.line_segment([pt(0.16, 0.32), pt(0.84, 0.32)], stroke);
+            p.circle_filled(pt(0.38, 0.32), s * 0.10, color);
+            p.line_segment([pt(0.16, 0.68), pt(0.84, 0.68)], stroke);
+            p.circle_filled(pt(0.66, 0.68), s * 0.10, color);
+        }
+        UiIcon::ChevronRight => {
+            p.add(Shape::line(
+                vec![pt(0.38, 0.24), pt(0.66, 0.50), pt(0.38, 0.76)],
+                stroke,
+            ));
+        }
+        UiIcon::ChevronDown => {
+            p.add(Shape::line(
+                vec![pt(0.24, 0.38), pt(0.50, 0.66), pt(0.76, 0.38)],
+                stroke,
+            ));
+        }
+        _ => {}
+    }
 }
 
 /// Paint a crisp vector magnifying-glass search icon (replaces missing `⌕` glyph).

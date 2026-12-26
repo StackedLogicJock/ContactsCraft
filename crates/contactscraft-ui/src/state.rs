@@ -667,6 +667,8 @@ pub struct AccountDraft {
     pub oauth_client_secret: String,
     pub oauth_tenant_id: String,
     pub manual_access_token: String,
+    pub show_advanced: bool,
+    pub advanced_notice: Option<String>,
 }
 
 impl AccountDraft {
@@ -695,6 +697,7 @@ impl AccountDraft {
                     | "Local Hub"
             );
         self.provider = provider;
+        self.advanced_notice = None;
         if is_default_or_empty {
             self.name = Self::default_name_for(provider).to_owned();
         }
@@ -705,6 +708,8 @@ impl AccountDraft {
         self.app_password.clear();
         self.oauth_client_secret.clear();
         self.manual_access_token.clear();
+        self.show_advanced = false;
+        self.advanced_notice = None;
     }
 }
 
@@ -723,6 +728,8 @@ impl Default for AccountDraft {
             oauth_client_secret: String::new(),
             oauth_tenant_id: "common".to_owned(),
             manual_access_token: String::new(),
+            show_advanced: false,
+            advanced_notice: None,
         }
     }
 }
