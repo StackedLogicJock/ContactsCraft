@@ -78,10 +78,15 @@ fn render_search_cluster(
         ui.set_height(22.0);
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             paint_search_icon(ui, 14.0, palette.text_muted);
+            let hint_text = if search_w >= 210.0 {
+                "Search name, company, email, phone, or group..."
+            } else {
+                catalog.tr("Search contacts...")
+            };
             let resp = ui.add(
                 TextEdit::singleline(&mut state.search_query)
                     .id(egui::Id::unique("cc_search_input"))
-                    .hint_text(catalog.tr("Search contacts..."))
+                    .hint_text(hint_text)
                     .align(egui::Align2::LEFT_CENTER)
                     .frame(egui::Frame::NONE)
                     .desired_width(search_w),
@@ -153,10 +158,10 @@ fn render_right_actions(
         },
     );
     help_resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, true, catalog.tr("Keyboard Shortcuts"))
+        egui::WidgetInfo::labeled(egui::Role::Button, true, "Help & Documentation (?)")
     });
     if help_resp
-        .on_hover_text(catalog.tr("Keyboard Shortcuts"))
+        .on_hover_text("Help & Documentation (?)")
         .clicked()
     {
         out.open_modal = Some(ActiveModal::Help);

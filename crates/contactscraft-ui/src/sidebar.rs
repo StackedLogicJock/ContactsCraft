@@ -85,35 +85,75 @@ fn section_kicker(ui: &mut Ui, title: &str, palette: &ThemePalette) {
     ui.add_space(2.0);
 }
 
-fn section_header_with_add(
+fn collapsible_section_header(
     ui: &mut Ui,
     title: &str,
-    tooltip: &str,
+    collapsed: &mut bool,
+    add_tooltip: Option<&str>,
     palette: &ThemePalette,
 ) -> bool {
-    let mut clicked = false;
+    let mut add_clicked = false;
+    let mut toggle_clicked = false;
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(title.to_ascii_uppercase())
-                .font(semibold_font(10.0))
-                .color(palette.text_muted),
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let chevron = if *collapsed {
+            UiIcon::ChevronRight
+        } else {
+            UiIcon::ChevronDown
+        };
+        let reserve = if add_tooltip.is_some() { 24.0 } else { 0.0 };
+        let (hdr_rect, hdr_resp) = ui.allocate_exact_size(
+            Vec2::new((ui.available_width() - reserve).max(60.0), 18.0),
+            Sense::click(),
         );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("+").color(palette.text_muted))
-                        .frame(false)
-                        .min_size(Vec2::new(18.0, 18.0)),
-                )
-                .on_hover_text(tooltip)
-                .clicked()
-            {
-                clicked = true;
-            }
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(hdr_rect.left() + 6.0, hdr_rect.center().y),
+            Vec2::splat(11.0),
+        );
+        paint_ui_icon_in_rect(ui, icon_rect, chevron, palette.text_muted);
+        ui.painter().text(
+            egui::pos2(icon_rect.right() + 4.0, hdr_rect.center().y),
+            Align2::LEFT_CENTER,
+            title.to_ascii_uppercase(),
+            semibold_font(10.0),
+            if hdr_resp.hovered() {
+                palette.text
+            } else {
+                palette.text_muted
+            },
+        );
+        hdr_resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, true, !*collapsed, title)
         });
+        let hover = if *collapsed {
+            format!("Expand {title}")
+        } else {
+            format!("Collapse {title}")
+        };
+        if hdr_resp.on_hover_text(hover).clicked() {
+            toggle_clicked = true;
+        }
+        if let Some(tooltip) = add_tooltip {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("+").color(palette.text_muted))
+                            .frame(false)
+                            .min_size(Vec2::new(18.0, 18.0)),
+                    )
+                    .on_hover_text(tooltip)
+                    .clicked()
+                {
+                    add_clicked = true;
+                }
+            });
+        }
     });
     ui.add_space(2.0);
-    clicked
+    if toggle_clicked {
+        *collapsed = !*collapsed;
+    }
+    add_clicked
 }
 
 struct NavRowSpec<'a> {
@@ -298,93 +338,23 @@ pub fn render_sidebar(
                     ui,
                     NavRowSpec {
                         active: &state.nav,
-                        target: NavSection::Pinned,
-                        icon: UiIcon::Pin,
-                        label: catalog.tr("Pinned"),
-                        count: Some(pinned_count),
-                        alert: false,
-                    },
-                    palette,
-                    &mut action,
-                );
-                nav_row(
-                    ui,
-                    NavRowSpec {
-                        active: &state.nav,
-                        target: NavSection::Duplicates,
-                        icon: UiIcon::GitMerge,
-                        label: catalog.tr("Duplicates"),
-                        count: Some(state.duplicates.len()),
-                        alert: true,
-                    },
-                    palette,
-                    &mut action,
-                );
-
-                ui.add_space(10.0);
-                section_kicker(ui, catalog.tr("Hygiene"), palette);
-                nav_row(
-                    ui,
-                    NavRowSpec {
-                        active: &state.nav,
-                        target: NavSection::MissingPhone,
-                        icon: UiIcon::PhoneOff,
-                        label: catalog.tr("Missing Phone"),
-                        count: Some(missing_phone),
-                        alert: false,
-                    },
-                    palette,
-                    &mut action,
-                );
-                nav_row(
-                    ui,
-                    NavRowSpec {
-                        active: &state.nav,
-                        target: NavSection::MissingEmail,
-                        icon: UiIcon::MailWarning,
-                        label: catalog.tr("Missing Email"),
-                        count: Some(missing_email),
-                        alert: false,
-                    },
-                    palette,
-                    &mut action,
-                );
-                nav_row(
-                    ui,
-                    NavRowSpec {
-                        active: &state.nav,
-                        target: NavSection::NoCompany,
-                        icon: UiIcon::Building,
-                        label: catalog.tr("No Company"),
-                        count: Some(no_company),
-                        alert: false,
-                    },
-                    palette,
-                    &mut action,
-                );
-
-                render_sources_section(
-                    ui,
-                    state,
-                    &sources,
-                    single_source_count,
-                    catalog,
-                    palette,
-                    &mut action,
-                );
-                render_filters_section(ui, state, catalog, palette, &mut action);
-                render_groups_section(ui, state, catalog, palette, &mut action);
-
-                ui.add_space(10.0);
-                section_kicker(ui, "Management", palette);
-                nav_row(
-                    ui,
-                    NavRowSpec {
-                        active: &state.nav,
                         target: NavSection::SyncSources,
                         icon: UiIcon::Cloud,
-                        label: "Manage Sources",
+                        label: catalog.tr("Sync Sources"),
                         count: Some(state.accounts.len()),
+                        alert: false,
+                    },
+                    palette,
+                    &mut action,
+                );
+                nav_row(
+                    ui,
+                    NavRowSpec {
+                        active: &state.nav,
+                        target: NavSection::Activity,
+                        icon: UiIcon::Activity,
+                        label: catalog.tr("Activity Log"),
+                        count: None,
                         alert: false,
                     },
                     palette,
@@ -409,26 +379,108 @@ pub fn render_sidebar(
                         active: &state.nav,
                         target: NavSection::Trash,
                         icon: UiIcon::Trash,
-                        label: catalog.tr("90-Day Trash"),
+                        label: "Trash (90d)",
                         count: Some(state.trash.len()),
                         alert: false,
                     },
                     palette,
                     &mut action,
                 );
-                nav_row(
+
+                ui.add_space(8.0);
+                let div_rect = ui.allocate_space(Vec2::new(ui.available_width(), 1.0)).1;
+                ui.painter()
+                    .rect_filled(div_rect, CornerRadius::ZERO, palette.divider);
+                ui.add_space(8.0);
+
+                if collapsible_section_header(
                     ui,
-                    NavRowSpec {
-                        active: &state.nav,
-                        target: NavSection::Activity,
-                        icon: UiIcon::Activity,
-                        label: catalog.tr("Activity Log"),
-                        count: None,
-                        alert: false,
-                    },
+                    "Smart Views",
+                    &mut state.smart_views_collapsed,
+                    Some(catalog.tr("+ New Filter")),
+                    palette,
+                ) {
+                    action = Some(SidebarAction::OpenModal(ActiveModal::SmartFilterEditor));
+                }
+                if !state.smart_views_collapsed {
+                    nav_row(
+                        ui,
+                        NavRowSpec {
+                            active: &state.nav,
+                            target: NavSection::Pinned,
+                            icon: UiIcon::Pin,
+                            label: catalog.tr("Pinned"),
+                            count: Some(pinned_count),
+                            alert: false,
+                        },
+                        palette,
+                        &mut action,
+                    );
+                    nav_row(
+                        ui,
+                        NavRowSpec {
+                            active: &state.nav,
+                            target: NavSection::Duplicates,
+                            icon: UiIcon::GitMerge,
+                            label: catalog.tr("Duplicates"),
+                            count: Some(state.duplicates.len()),
+                            alert: true,
+                        },
+                        palette,
+                        &mut action,
+                    );
+                    nav_row(
+                        ui,
+                        NavRowSpec {
+                            active: &state.nav,
+                            target: NavSection::MissingPhone,
+                            icon: UiIcon::PhoneOff,
+                            label: catalog.tr("Missing Phone"),
+                            count: Some(missing_phone),
+                            alert: false,
+                        },
+                        palette,
+                        &mut action,
+                    );
+                    nav_row(
+                        ui,
+                        NavRowSpec {
+                            active: &state.nav,
+                            target: NavSection::MissingEmail,
+                            icon: UiIcon::MailWarning,
+                            label: catalog.tr("Missing Email"),
+                            count: Some(missing_email),
+                            alert: false,
+                        },
+                        palette,
+                        &mut action,
+                    );
+                    nav_row(
+                        ui,
+                        NavRowSpec {
+                            active: &state.nav,
+                            target: NavSection::NoCompany,
+                            icon: UiIcon::Building,
+                            label: catalog.tr("No Company"),
+                            count: Some(no_company),
+                            alert: false,
+                        },
+                        palette,
+                        &mut action,
+                    );
+                    render_custom_filters(ui, state, palette, &mut action);
+                }
+
+                render_sources_section(
+                    ui,
+                    state,
+                    &sources,
+                    single_source_count,
+                    catalog,
                     palette,
                     &mut action,
                 );
+                render_groups_section(ui, state, catalog, palette, &mut action);
             });
         });
 
@@ -445,64 +497,13 @@ fn render_sources_section(
     action: &mut Option<SidebarAction>,
 ) {
     ui.add_space(10.0);
-    let mut add_clicked = false;
-    let mut toggle_clicked = false;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let chevron = if state.sources_collapsed {
-            UiIcon::ChevronRight
-        } else {
-            UiIcon::ChevronDown
-        };
-        let (hdr_rect, hdr_resp) = ui.allocate_exact_size(
-            Vec2::new((ui.available_width() - 24.0).max(60.0), 18.0),
-            Sense::click(),
-        );
-        let icon_rect = egui::Rect::from_center_size(
-            egui::pos2(hdr_rect.left() + 6.0, hdr_rect.center().y),
-            Vec2::splat(11.0),
-        );
-        paint_ui_icon_in_rect(ui, icon_rect, chevron, palette.text_muted);
-        ui.painter().text(
-            egui::pos2(icon_rect.right() + 4.0, hdr_rect.center().y),
-            Align2::LEFT_CENTER,
-            catalog.tr("Sources").to_ascii_uppercase(),
-            semibold_font(10.0),
-            if hdr_resp.hovered() {
-                palette.text
-            } else {
-                palette.text_muted
-            },
-        );
-        if hdr_resp
-            .on_hover_text(if state.sources_collapsed {
-                "Expand sources"
-            } else {
-                "Collapse sources"
-            })
-            .clicked()
-        {
-            toggle_clicked = true;
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("+").color(palette.text_muted))
-                        .frame(false)
-                        .min_size(Vec2::new(18.0, 18.0)),
-                )
-                .on_hover_text("Add Sync Source")
-                .clicked()
-            {
-                add_clicked = true;
-            }
-        });
-    });
-    ui.add_space(2.0);
-    if toggle_clicked {
-        state.sources_collapsed = !state.sources_collapsed;
-    }
-    if add_clicked {
+    if collapsible_section_header(
+        ui,
+        catalog.tr("Sources"),
+        &mut state.sources_collapsed,
+        Some("Add Sync Source"),
+        palette,
+    ) {
         *action = Some(SidebarAction::OpenModal(ActiveModal::AddAccount));
     }
     if state.sources_collapsed {
@@ -775,22 +776,12 @@ fn deletable_nav_row(
     (resp.clicked() && !deleted, deleted)
 }
 
-fn render_filters_section(
+fn render_custom_filters(
     ui: &mut Ui,
     state: &UiState,
-    catalog: &Catalog,
     palette: &ThemePalette,
     action: &mut Option<SidebarAction>,
 ) {
-    ui.add_space(10.0);
-    if section_header_with_add(
-        ui,
-        catalog.tr("Smart Filters"),
-        catalog.tr("+ New Filter"),
-        palette,
-    ) {
-        *action = Some(SidebarAction::OpenModal(ActiveModal::SmartFilterEditor));
-    }
     for filter in &state.smart_filters {
         let selected = state.nav == NavSection::SmartFilter(filter.id.clone());
         let (clicked, deleted) = deletable_nav_row(
@@ -819,19 +810,23 @@ fn render_filters_section(
 
 fn render_groups_section(
     ui: &mut Ui,
-    state: &UiState,
+    state: &mut UiState,
     catalog: &Catalog,
     palette: &ThemePalette,
     action: &mut Option<SidebarAction>,
 ) {
     ui.add_space(10.0);
-    if section_header_with_add(
+    if collapsible_section_header(
         ui,
         catalog.tr("Groups & Lists"),
-        catalog.tr("+ New Group"),
+        &mut state.groups_collapsed,
+        Some(catalog.tr("+ New Group")),
         palette,
     ) {
         *action = Some(SidebarAction::OpenModal(ActiveModal::CreateGroup));
+    }
+    if state.groups_collapsed {
+        return;
     }
     for group in &state.groups {
         let selected = state.nav == NavSection::Group(group.id);

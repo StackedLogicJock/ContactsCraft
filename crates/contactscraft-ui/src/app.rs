@@ -634,6 +634,10 @@ impl ContactsCraftApp {
                 }
                 NavSection::SyncSources => {
                     let out = render_sync_sources(ui, &mut self.state, &self.catalog, &palette);
+                    if let Some(tab) = out.open_help_tab {
+                        self.state.help_tab = tab;
+                        self.open_modal(ActiveModal::Help);
+                    }
                     if let Some(m) = out.open_modal {
                         self.open_modal(m);
                     }
@@ -646,6 +650,10 @@ impl ContactsCraftApp {
                 }
                 NavSection::Backups => {
                     let out = render_backups(ui, &mut self.state, &self.catalog, &palette);
+                    if let Some(tab) = out.open_help_tab {
+                        self.state.help_tab = tab;
+                        self.open_modal(ActiveModal::Help);
+                    }
                     if let Some(m) = out.open_modal {
                         self.open_modal(m);
                     }
@@ -653,6 +661,10 @@ impl ContactsCraftApp {
                 }
                 NavSection::Trash => {
                     let out = render_trash(ui, &self.state, &self.catalog, &palette);
+                    if let Some(tab) = out.open_help_tab {
+                        self.state.help_tab = tab;
+                        self.open_modal(ActiveModal::Help);
+                    }
                     if let Some(m) = out.open_modal {
                         self.open_modal(m);
                     }

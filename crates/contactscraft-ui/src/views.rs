@@ -13,7 +13,7 @@ use crate::icons::{
     UiIcon, paint_backup_provider_icon, paint_linkedin_badge, paint_provider_icon, paint_spinner,
     paint_ui_icon_in_rect, toggle_switch,
 };
-use crate::state::{ActiveModal, ActivityFilter, ConfirmAction, HostAction, UiState};
+use crate::state::{ActiveModal, ActivityFilter, ConfirmAction, HelpTab, HostAction, UiState};
 use crate::theme::{
     ThemePalette, card_frame, danger_button, pill_badge, primary_button, semibold_font,
     subtle_card_frame,
@@ -25,6 +25,7 @@ pub struct ViewOutput {
     pub commands: Vec<Command>,
     pub host_actions: Vec<HostAction>,
     pub open_modal: Option<ActiveModal>,
+    pub open_help_tab: Option<HelpTab>,
     pub open_add_account: Option<ProviderKind>,
 }
 
@@ -130,13 +131,29 @@ pub fn render_sync_sources(
                             &mut out.host_actions,
                         );
                     });
-                    ui.label(
-                        RichText::new(
-                            "Manage connected address books and cloud providers. Credentials stay local on your machine.",
-                        )
-                        .small()
-                        .color(palette.text_muted),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.label(
+                            RichText::new(
+                                "Manage connected address books and cloud providers. Credentials stay local on your machine.",
+                            )
+                            .small()
+                            .color(palette.text_muted),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("How Sync Works →")
+                                        .small()
+                                        .color(palette.accent_text),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            out.open_help_tab = Some(HelpTab::HowSyncWorks);
+                        }
+                    });
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if primary_button(ui, "+ Add Source", palette).clicked() {
@@ -687,13 +704,29 @@ pub fn render_backups(
                             .font(semibold_font(20.0))
                             .color(palette.text),
                     );
-                    ui.label(
-                        RichText::new(
-                            "Automatic pre-sync, pre-merge, pre-import, and on-demand .vcf snapshots",
-                        )
-                        .small()
-                        .color(palette.text_muted),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.label(
+                            RichText::new(
+                                "Automatic pre-sync, pre-merge, pre-import, and on-demand .vcf snapshots",
+                            )
+                            .small()
+                            .color(palette.text_muted),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Backups & Safety Guide →")
+                                        .small()
+                                        .color(palette.accent_text),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            out.open_help_tab = Some(HelpTab::SafetyAndShortcuts);
+                        }
+                    });
                 });
             });
             ui.add_space(14.0);
@@ -1029,11 +1062,29 @@ pub fn render_trash(
                             .font(semibold_font(20.0))
                             .color(palette.text),
                     );
-                    ui.label(
-                        RichText::new("Deleted contacts remain recoverable for 90 days before permanent purge")
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.label(
+                            RichText::new(
+                                "Deleted contacts remain recoverable for 90 days before permanent purge",
+                            )
                             .small()
                             .color(palette.text_muted),
-                    );
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Backups & Safety Guide →")
+                                        .small()
+                                        .color(palette.accent_text),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            out.open_help_tab = Some(HelpTab::SafetyAndShortcuts);
+                        }
+                    });
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !state.trash.is_empty()

@@ -3059,6 +3059,16 @@ fn render_help_sync_tab(ui: &mut Ui, palette: &ThemePalette) {
 
     help_section_card(
         ui,
+        "Import, Export & Smart Fill",
+        "Use Import / Export in the top bar to import CSV, vCard (.vcf), or LinkedIn \
+         Connections.csv files (preserving LinkedIn profile URLs and Connected On notes, with \
+         automatic duplicate skipping on re-import), export unified CSV or .vcf archives, or run \
+         Smart Fill to parse pasted email signatures into new contacts.",
+        palette,
+    );
+
+    help_section_card(
+        ui,
         "Smart Duplicate & Loop Protection",
         "ContactsCraft tracks each remote record's ETag and normalized content hash after every \
          sync. Unchanged records are never overwritten, and photo hashes prevent re-upload loops.",
@@ -3152,15 +3162,17 @@ fn render_help_cloud_tab(
     help_section_card(
         ui,
         "2. Google Contacts",
-        "Select Google Contacts, enter your OAuth Client ID (and optional Client Secret for \
-         desktop clients), then click Add & Sign in with Browser. Up to 5 Google accounts are supported.",
+        "Select Google Contacts, choose your sync direction, and click Sign in with Google to \
+         authenticate in your browser. Open Advanced Settings to customize the account name, \
+         profile scope, OAuth Client ID, or manual access token. Up to 5 Google accounts are supported.",
         palette,
     );
     help_section_card(
         ui,
         "3. Microsoft 365 / Outlook.com",
-        "Select Microsoft 365, enter your Entra Application (Client) ID and Tenant ID (default: \
-         common), then click Add & Sign in with Browser.",
+        "Select Microsoft 365, choose your sync direction, and click Sign in with Microsoft to \
+         authenticate in your browser. Open Advanced Settings to customize the account name, \
+         profile scope, Entra Client ID, or Tenant ID (default: common).",
         palette,
     );
     help_section_card(
@@ -3232,6 +3244,16 @@ fn render_help_safety_tab(ui: &mut Ui, palette: &ThemePalette) {
         });
     });
     ui.add_space(10.0);
+
+    help_section_card(
+        ui,
+        "Merge, Bulk Edit & Inline Editing",
+        "Open Duplicates to compare records side-by-side and choose which field values to keep \
+         before merging. Select multiple rows in the contact table to run Bulk Edit (company, \
+         title, profile, pin, or groups), or double-click any cell to edit inline.",
+        palette,
+    );
+    ui.add_space(4.0);
 
     const SHORTCUTS: &[(&str, &str)] = &[
         ("Cmd/Ctrl + K", "Open Command Palette"),
