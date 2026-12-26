@@ -38,9 +38,22 @@ pub fn render_header_bar(
         .resizable(false)
         .show(ui, |ui| {
             let avail_w = ui.available_width();
-            let compact_header = avail_w < 780.0;
+            let has_dups = !state.duplicates.is_empty();
+            let has_pending = state.dry_run.total > 0 && !state.sync_running;
+            let compact_threshold = match (has_dups, has_pending) {
+                (true, true) => 1040.0,
+                (true, false) | (false, true) => 920.0,
+                (false, false) => 820.0,
+            };
+            let compact_header = avail_w < compact_threshold;
+            let right_est = 370.0
+                + if compact_header { 0.0 } else { 205.0 }
+                + if has_dups { 104.0 } else { 0.0 }
+                + if has_pending { 105.0 } else { 0.0 };
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().button_padding.x = 8.0;
             ui.horizontal(|ui| {
-                render_search_cluster(ui, state, avail_w, catalog, palette, &mut out);
+                render_search_cluster(ui, state, avail_w, right_est, catalog, palette, &mut out);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     render_right_actions(ui, state, compact_header, catalog, palette, &mut out);
                 });
@@ -54,11 +67,12 @@ fn render_search_cluster(
     ui: &mut Ui,
     state: &mut UiState,
     avail_w: f32,
+    right_est: f32,
     catalog: &Catalog,
     palette: &ThemePalette,
     out: &mut HeaderOutput,
 ) {
-    let search_w = (avail_w * 0.24).clamp(130.0, 230.0);
+    let search_w = (avail_w - right_est - 96.0).clamp(110.0, 210.0);
     let search_frame = egui::Frame::NONE
         .fill(palette.panel)
         .stroke(Stroke::new(1.0, palette.border))
@@ -207,15 +221,24 @@ fn render_sync_buttons(
         } else {
             catalog.tr("Sync Now")
         };
+        let sync_hint = if state.accounts.is_empty() {
+            "Connect a sync source first"
+        } else {
+            "Sync connected sources (S)"
+        };
         if ui
             .add_enabled(!state.sync_running, egui::Button::new(label))
-            .on_hover_text("Sync connected sources (S)")
+            .on_hover_text(sync_hint)
             .clicked()
         {
-            out.host_actions.push(HostAction::TriggerSync {
-                provider: None,
-                force: false,
-            });
+            if state.accounts.is_empty() {
+                out.open_modal = Some(ActiveModal::AddAccount);
+            } else {
+                out.host_actions.push(HostAction::TriggerSync {
+                    provider: None,
+                    force: false,
+                });
+            }
         }
         if !compact_header
             && ui

@@ -73,6 +73,12 @@ impl DesktopShell {
                         .pick_file()
                     {
                         match self.app.dispatch(Command::ImportFile { path }) {
+                            Ok(contactscraft_engine::CommandOutput::Imported(report)) => {
+                                self.app.notify(format!(
+                                    "Imported {} contact(s), skipped {} duplicate(s)",
+                                    report.imported, report.skipped
+                                ));
+                            }
                             Ok(_) => self.app.notify("Imported contacts file"),
                             Err(err) => self.app.notify(err.to_string()),
                         }
@@ -89,6 +95,17 @@ impl DesktopShell {
                         .save_file()
                     {
                         match self.app.dispatch(Command::ExportFile { path, format }) {
+                            Ok(contactscraft_engine::CommandOutput::Exported(report)) => {
+                                self.app.notify(format!(
+                                    "Exported {} contact(s) to {}",
+                                    report.exported,
+                                    report
+                                        .path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("export file")
+                                ));
+                            }
                             Ok(_) => self.app.notify("Exported contacts file"),
                             Err(err) => self.app.notify(err.to_string()),
                         }

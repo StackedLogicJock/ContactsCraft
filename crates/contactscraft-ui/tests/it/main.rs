@@ -472,3 +472,143 @@ fn account_draft_auto_fills_and_confirm_and_credentials_modals_render()
     out.textures_delta.clear();
     Ok(())
 }
+
+fn render_at_size(ctx: &Context, app: &mut ContactsCraftApp, width: f32, height: f32) {
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height))),
+        ..RawInput::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| {
+        app.render(ui);
+    });
+    output.textures_delta.clear();
+}
+
+#[test]
+fn end_to_end_workflows_and_all_screens_at_standard_and_narrow_sizes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ctx = Context::default();
+    let mut app = seeded_app()?;
+
+    // 1. Inspector dirty-draft discard guard: Esc once arms confirmation, Esc twice discards.
+    let first = app.ui_state().contacts[0].clone();
+    let mut draft = ContactDraft::from_contact(&first);
+    draft.company = "Edited Corp".to_owned();
+    app.ui_state_mut().inspector = Some(draft);
+    let esc_input = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1240.0, 780.0))),
+        events: vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..RawInput::default()
+    };
+    let mut out1 = ctx.run_ui(esc_input.clone(), |ui| app.render(ui));
+    out1.textures_delta.clear();
+    assert!(app.ui_state().inspector.is_some());
+    assert!(app.ui_state().inspector_discard_confirm);
+    let mut out2 = ctx.run_ui(esc_input, |ui| app.render(ui));
+    out2.textures_delta.clear();
+    assert!(app.ui_state().inspector.is_none());
+    assert!(!app.ui_state().inspector_discard_confirm);
+
+    // 2. Smart Fill signature parsing populates emails & phones and renders preview cleanly.
+    app.dispatch(Command::ParseSignature {
+        text: "Jordan Lee\nVP Engineering, Orbit Labs\njordan@orbit.example\n+1 (415) 555-0199"
+            .to_owned(),
+    })?;
+    assert!(app.ui_state().smart_fill_result.is_some());
+    app.open_modal(ActiveModal::SmartFill);
+    render_at_size(&ctx, &mut app, 1240.0, 780.0);
+    render_at_size(&ctx, &mut app, 960.0, 620.0);
+    app.open_modal(ActiveModal::None);
+
+    // 3. Render every primary screen & key modal at both 1240x780 and 960x620.
+    for &(w, h) in &[(1240.0, 780.0), (960.0, 620.0)] {
+        for nav in [
+            NavSection::Dashboard,
+            NavSection::AllContacts,
+            NavSection::SyncSources,
+            NavSection::Backups,
+            NavSection::Trash,
+            NavSection::Activity,
+        ] {
+            app.set_nav(nav);
+            render_at_size(&ctx, &mut app, w, h);
+        }
+        for modal in [
+            ActiveModal::MergeAndFix,
+            ActiveModal::BulkEdit,
+            ActiveModal::AddAccount,
+            ActiveModal::LinkedInImport,
+            ActiveModal::DryRunPreview,
+            ActiveModal::CommandPalette,
+            ActiveModal::Help,
+            ActiveModal::None,
+        ] {
+            app.open_modal(modal);
+            render_at_size(&ctx, &mut app, w, h);
+        }
+    }
+
+    // 4. Backup settings round-trip (default 30 -> 45).
+    assert_eq!(app.ui_state().backup_retention_count, 30);
+    app.dispatch(Command::UpdateBackupSettings {
+        retention_count: 45,
+        auto_backup_before_sync: false,
+    })?;
+    assert_eq!(app.ui_state().backup_retention_count, 45);
+    assert!(!app.ui_state().auto_backup_before_sync);
+
+    // 5. Merge duplicate cluster with field override reduces contacts and clears cluster.
+    let cluster = app.ui_state().duplicates[0].clone();
+    app.dispatch(Command::MergeContacts {
+        contact_ids: cluster.contacts.clone(),
+        primary_id: Some(cluster.contacts[0]),
+        overrides: Some(contactscraft_core::MergeFieldOverrides {
+            company: Some("Analytical Engines Ltd".to_owned()),
+            ..contactscraft_core::MergeFieldOverrides::default()
+        }),
+    })?;
+    assert!(app.ui_state().duplicates.is_empty());
+    assert!(
+        app.ui_state()
+            .contacts
+            .iter()
+            .any(|c| c.company.as_deref() == Some("Analytical Engines Ltd"))
+    );
+
+    // 6. Bulk edit updates company and group membership.
+    let cid = app.ui_state().contacts[0].id;
+    let gid = app.ui_state().groups[0].id;
+    app.dispatch(Command::BulkUpdateContacts {
+        contact_ids: vec![cid],
+        company: Some("Updated Co".to_owned()),
+        title: None,
+        profile: Some(contactscraft_core::ContactProfile::Work),
+        pinned: Some(true),
+        add_group_ids: vec![gid],
+        remove_group_ids: Vec::new(),
+        clear_notes: false,
+    })?;
+    let updated = app
+        .ui_state()
+        .contacts
+        .iter()
+        .find(|c| c.id == cid)
+        .ok_or("updated contact missing")?;
+    assert_eq!(updated.company.as_deref(), Some("Updated Co"));
+    assert!(updated.groups.contains(&gid));
+
+    // 7. Trash restore brings Grace Hopper back into active contacts.
+    let trashed_id = Uuid::parse_str(&app.ui_state().trash[0].contact_id)?;
+    app.dispatch(Command::RestoreTrash {
+        contact_id: trashed_id,
+    })?;
+    assert!(app.ui_state().trash.is_empty());
+    assert!(app.ui_state().contacts.iter().any(|c| c.id == trashed_id));
+    Ok(())
+}

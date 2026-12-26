@@ -320,7 +320,7 @@ impl ContactsCraftApp {
         }
         if let Ok(CommandOutput::Activity { events }) = self
             .engine
-            .dispatch(Command::ListActivity { limit: Some(100) })
+            .dispatch(Command::ListActivity { limit: Some(200) })
         {
             self.state.activity = events;
         }
@@ -351,6 +351,25 @@ impl ContactsCraftApp {
         };
         self.state.focused_contact_id = Some(rows[next_idx].id);
         self.state.scroll_to_focused = true;
+    }
+
+    fn inspector_is_dirty(&self) -> bool {
+        let Some(ref draft) = self.state.inspector else {
+            return false;
+        };
+        let base = self.state.contacts.iter().find(|c| c.id == draft.id);
+        draft.is_dirty(base)
+    }
+
+    fn request_open_inspector(&mut self, next: ContactDraft) {
+        if self.inspector_is_dirty() {
+            self.state.inspector_discard_confirm = true;
+            self.state.inspector_pending_draft = Some(next);
+        } else {
+            self.state.inspector = Some(next);
+            self.state.inspector_discard_confirm = false;
+            self.state.inspector_pending_draft = None;
+        }
     }
 
     fn handle_shortcuts(&mut self, ctx: &Context) {
@@ -388,7 +407,12 @@ impl ContactsCraftApp {
             } else if self.state.active_modal != ActiveModal::None {
                 self.state.active_modal = ActiveModal::None;
             } else if self.state.inspector.is_some() {
-                self.state.inspector = None;
+                if self.inspector_is_dirty() && !self.state.inspector_discard_confirm {
+                    self.state.inspector_discard_confirm = true;
+                } else {
+                    self.state.inspector = self.state.inspector_pending_draft.take();
+                    self.state.inspector_discard_confirm = false;
+                }
             }
         } else if !wants_kb
             && self.state.inline_edit.is_none()
@@ -520,8 +544,14 @@ impl ContactsCraftApp {
                         self.state.live_status =
                             format!("Saved {} {}", saved.first_name, saved.last_name);
                         self.state.inspector = None;
+                        self.state.inspector_discard_confirm = false;
+                        self.state.inspector_pending_draft = None;
                     }
-                    Ok(_) => self.state.inspector = None,
+                    Ok(_) => {
+                        self.state.inspector = None;
+                        self.state.inspector_discard_confirm = false;
+                        self.state.inspector_pending_draft = None;
+                    }
                     Err(err) => self.state.live_status = err.to_string(),
                 },
                 InspectorAction::Delete(cmd) => {
@@ -530,6 +560,8 @@ impl ContactsCraftApp {
                     } else {
                         self.state.live_status = "Moved contact to 90-day Trash".to_owned();
                         self.state.inspector = None;
+                        self.state.inspector_discard_confirm = false;
+                        self.state.inspector_pending_draft = None;
                     }
                 }
                 InspectorAction::PickPhoto(id) => {
@@ -551,7 +583,10 @@ impl ContactsCraftApp {
                     self.state.live_status = format!("Copied {label} to clipboard");
                 }
                 InspectorAction::OpenSmartFill => self.open_modal(ActiveModal::SmartFill),
-                InspectorAction::Close => self.state.inspector = None,
+                InspectorAction::Close => {
+                    self.state.inspector = self.state.inspector_pending_draft.take();
+                    self.state.inspector_discard_confirm = false;
+                }
             }
         }
 
@@ -616,8 +651,10 @@ impl ContactsCraftApp {
                     let out = render_contacts_view(ui, &mut self.state, &mut table_ctx);
                     if out.close_inspector {
                         self.state.inspector = None;
+                        self.state.inspector_discard_confirm = false;
+                        self.state.inspector_pending_draft = None;
                     } else if let Some(draft) = out.open_inspector {
-                        self.state.inspector = Some(draft);
+                        self.request_open_inspector(draft);
                     }
                     if let Some(modal) = out.open_modal {
                         self.open_modal(modal);

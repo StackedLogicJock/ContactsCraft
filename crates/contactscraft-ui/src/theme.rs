@@ -204,7 +204,11 @@ pub fn resolve_palette(mode: Mode, density: RowDensity) -> ThemePalette {
             } else {
                 Color32::from_rgb(255, 251, 235)
             },
-            bad: Color32::from_rgb(225, 29, 72),
+            bad: if is_dark {
+                Color32::from_rgb(251, 113, 133)
+            } else {
+                Color32::from_rgb(225, 29, 72)
+            },
             bad_soft: if is_dark {
                 Color32::from_rgb(64, 20, 32)
             } else {
@@ -475,6 +479,10 @@ pub fn provider_badge_style(key: &str, palette: &ThemePalette) -> (&'static str,
         )
     } else if lower.contains("macos") {
         ("macOS", palette.text_muted, palette.control)
+    } else if lower == "local" {
+        ("Local", palette.text_muted, palette.control)
+    } else if lower == "unified" {
+        ("Unified", palette.text_muted, palette.control)
     } else {
         ("Synced", palette.text_muted, palette.control)
     }

@@ -31,6 +31,8 @@ use crate::theme::{
 
 /// Fixed width reserved for the leading row-selection checkbox column.
 pub const CHECKBOX_COL_W: f32 = 40.0;
+/// Fixed width reserved on the right of the table header for the sticky `+` column picker.
+pub const COL_PICKER_W: f32 = 30.0;
 const HEADER_HEIGHT: f32 = 32.0;
 const CELL_PAD_X: f32 = 10.0;
 
@@ -77,7 +79,7 @@ pub fn compute_rendered_column_widths(
     }
 
     let avail = if available_width > 0.0 {
-        (available_width.floor() - CHECKBOX_COL_W).max(0.0)
+        (available_width.floor() - CHECKBOX_COL_W - COL_PICKER_W).max(0.0)
     } else {
         total_pref
     };
@@ -90,7 +92,7 @@ pub fn compute_rendered_column_widths(
                 min_by_col.get(&col).copied().unwrap_or(col.min_width()),
             );
         }
-        return (out, CHECKBOX_COL_W + total_min);
+        return (out, CHECKBOX_COL_W + total_min + COL_PICKER_W);
     }
 
     if avail < total_pref {
@@ -113,7 +115,7 @@ pub fn compute_rendered_column_widths(
             };
             out.insert(col, w);
         }
-        return (out, CHECKBOX_COL_W + avail);
+        return (out, CHECKBOX_COL_W + avail + COL_PICKER_W);
     }
 
     let surplus = avail - total_pref;
@@ -149,7 +151,7 @@ pub fn compute_rendered_column_widths(
         assigned += val;
     }
 
-    (out, CHECKBOX_COL_W + assigned)
+    (out, CHECKBOX_COL_W + assigned + COL_PICKER_W)
 }
 
 fn matches_nav(c: &CanonicalContact, state: &UiState) -> bool {
@@ -634,12 +636,17 @@ fn render_az_rail(ui: &mut Ui, state: &mut UiState, palette: &ThemePalette) {
     let frame = egui::Frame::NONE
         .fill(palette.panel)
         .stroke(Stroke::new(1.0, palette.divider))
-        .inner_margin(Margin::symmetric(2, 6));
+        .inner_margin(Margin::symmetric(2, 4));
     Panel::right("cc_az_rail")
         .frame(frame)
         .resizable(false)
         .exact_size(24.0)
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            ui.spacing_mut().button_padding = Vec2::ZERO;
+            let item_h = ((ui.available_height() - 4.0) / 28.0).clamp(11.0, 22.0);
+            ui.spacing_mut().interact_size = Vec2::new(18.0, item_h);
+            let font_size = (item_h * 0.56).clamp(8.5, 10.5);
             ui.vertical_centered(|ui| {
                 let all_active = state.letter_filter.is_none();
                 let all_color = if all_active {
@@ -648,14 +655,14 @@ fn render_az_rail(ui: &mut Ui, state: &mut UiState, palette: &ThemePalette) {
                     palette.text_muted
                 };
                 if ui
-                    .add(
+                    .add_sized(
+                        [18.0, item_h],
                         egui::Button::new(
                             RichText::new("•")
-                                .font(semibold_font(11.0))
+                                .font(semibold_font(font_size + 1.0))
                                 .color(all_color),
                         )
-                        .frame(false)
-                        .min_size(Vec2::new(18.0, 14.0)),
+                        .frame(false),
                     )
                     .on_hover_text("Show all letters")
                     .clicked()
@@ -674,16 +681,22 @@ fn render_az_rail(ui: &mut Ui, state: &mut UiState, palette: &ThemePalette) {
                     } else {
                         Color32::TRANSPARENT
                     };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(ch.to_string()).size(9.5).color(fg))
-                                .fill(fill)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(4))
-                                .min_size(Vec2::new(18.0, 13.0)),
+                    let resp = ui.add_sized(
+                        [18.0, item_h],
+                        egui::Button::new(RichText::new(ch.to_string()).size(font_size).color(fg))
+                            .fill(fill)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(4)),
+                    );
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::Button,
+                            true,
+                            active,
+                            format!("Filter by letter {ch}"),
                         )
-                        .clicked()
-                    {
+                    });
+                    if resp.clicked() {
                         state.letter_filter = if active { None } else { Some(ch) };
                     }
                 }
@@ -841,6 +854,7 @@ fn render_header_cell(
     cell_ui.shrink_clip_rect(inner_rect);
     cell_ui.spacing_mut().item_spacing.x = 4.0;
 
+    let title_max_w = (inner_rect.width() - 26.0).max(24.0);
     let label_text = RichText::new(format!("{}{arrow}", col.label().to_ascii_uppercase()))
         .font(semibold_font(10.0))
         .color(if sort_target == Some(state.sort_column) {
@@ -848,11 +862,12 @@ fn render_header_cell(
         } else {
             palette.text_muted
         });
-    let title_resp = cell_ui.add(
-        egui::Button::new(label_text)
-            .frame(false)
-            .min_size(Vec2::new(0.0, 22.0)),
-    );
+    let title_resp = cell_ui
+        .allocate_ui(Vec2::new(title_max_w, 22.0), |ui| {
+            let r = ui.add(egui::Label::new(label_text).truncate().selectable(false));
+            r.interact(Sense::click())
+        })
+        .inner;
     if title_resp.clicked()
         && let Some(target) = sort_target
     {
@@ -1127,10 +1142,16 @@ fn render_data_row(
     let visible_cols = state.visible_columns.clone();
     let display_name = format_contact_name(contact, state.name_format);
 
-    let (row_rect, _) = ui.allocate_exact_size(
+    let (row_rect, row_resp) = ui.allocate_exact_size(
         Vec2::new(layout.table_width, layout.row_height),
         Sense::hover(),
     );
+    row_resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Row, true, is_focused, &display_name)
+    });
+    if state.focused_contact_id == Some(contact.id) && state.scroll_to_focused {
+        row_resp.request_focus();
+    }
     let row_hovered = ui.rect_contains_pointer(row_rect);
 
     let row_bg = if is_focused {
@@ -1354,36 +1375,52 @@ fn render_name_cell(
         avatar_size,
         palette,
     );
+    let subtitle = if state.density == RowDensity::Comfy {
+        [
+            contact.title.as_deref().unwrap_or(""),
+            contact.company.as_deref().unwrap_or(""),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+    } else {
+        String::new()
+    };
     ui.allocate_ui(Vec2::new(text_width, cell.rect.height() - 4.0), |ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.add(
-                egui::Label::new(
-                    RichText::new(cell.val)
-                        .font(semibold_font(12.5))
-                        .color(palette.text),
-                )
-                .truncate(),
-            );
-            if state.density == RowDensity::Comfy {
-                let subtitle = [
-                    contact.title.as_deref().unwrap_or(""),
-                    contact.company.as_deref().unwrap_or(""),
-                ]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ");
-                if !subtitle.is_empty() {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(subtitle).size(11.0).color(palette.text_muted),
-                        )
-                        .truncate(),
-                    );
-                }
-            }
-        });
+        if subtitle.is_empty() {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(cell.val)
+                            .font(semibold_font(12.5))
+                            .color(palette.text),
+                    )
+                    .truncate(),
+                );
+            });
+        } else {
+            ui.vertical(|ui| {
+                ui.add_space(4.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(cell.val)
+                            .font(semibold_font(12.5))
+                            .color(palette.text),
+                    )
+                    .truncate(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&subtitle)
+                            .size(11.0)
+                            .color(palette.text_muted),
+                    )
+                    .truncate(),
+                );
+            });
+        }
     });
     if show_star {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

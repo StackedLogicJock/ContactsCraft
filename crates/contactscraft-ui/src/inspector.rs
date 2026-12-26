@@ -46,6 +46,7 @@ pub fn render_inspector(
     let existing_contacts = &state.contacts;
     let groups = &state.groups;
     let name_format = state.name_format;
+    let discard_confirm = &mut state.inspector_discard_confirm;
     let draft = state.inspector.as_mut()?;
 
     let frame = egui::Frame::NONE
@@ -59,7 +60,42 @@ pub fn render_inspector(
         .min_size(280.0)
         .show(ui, |ui| {
             let base_contact = existing_contacts.iter().find(|c| c.id == draft.id);
-            render_drawer_header(ui, draft, base_contact, name_format, palette, &mut action);
+            let is_dirty = draft.is_dirty(base_contact);
+            render_drawer_header(
+                ui,
+                draft,
+                base_contact,
+                name_format,
+                palette,
+                discard_confirm,
+                &mut action,
+            );
+            if *discard_confirm && is_dirty {
+                ui.add_space(6.0);
+                egui::Frame::NONE
+                    .fill(palette.warn_soft)
+                    .stroke(Stroke::new(1.0, palette.warn))
+                    .corner_radius(egui::CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            RichText::new("Discard unsaved changes?")
+                                .font(semibold_font(12.0))
+                                .color(palette.warn),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if danger_button(ui, "Discard", palette).clicked() {
+                                *discard_confirm = false;
+                                action = Some(InspectorAction::Close);
+                            }
+                            if ui.button("Keep Editing").clicked() {
+                                *discard_confirm = false;
+                            }
+                        });
+                    });
+            }
             ui.add_space(6.0);
 
             ScrollArea::vertical().show(ui, |ui| {
@@ -73,6 +109,7 @@ pub fn render_inspector(
                         palette,
                     };
                     subtle_card_frame(palette).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         render_avatar_section(ui, &mut avatar_ctx, &mut action);
                     });
                     ui.add_space(8.0);
@@ -206,6 +243,7 @@ fn render_drawer_header(
     base_contact: Option<&CanonicalContact>,
     name_format: NameFormat,
     palette: &ThemePalette,
+    discard_confirm: &mut bool,
     action: &mut Option<InspectorAction>,
 ) {
     ui.horizontal(|ui| {
@@ -216,6 +254,7 @@ fn render_drawer_header(
         } else {
             "Contact Details".to_owned()
         };
+        let is_dirty = draft.is_dirty(base_contact);
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 ui.label(
@@ -223,7 +262,7 @@ fn render_drawer_header(
                         .font(semibold_font(16.0))
                         .color(palette.text),
                 );
-                if draft.is_dirty(base_contact) {
+                if is_dirty {
                     pill_badge(
                         ui,
                         "Unsaved",
@@ -244,7 +283,11 @@ fn render_drawer_header(
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("×").on_hover_text("Close (Esc)").clicked() {
-                *action = Some(InspectorAction::Close);
+                if is_dirty {
+                    *discard_confirm = true;
+                } else {
+                    *action = Some(InspectorAction::Close);
+                }
             }
         });
     });
@@ -402,14 +445,18 @@ fn render_list_fields(
     let mut remove_idx = None;
     for (idx, (label, val)) in items.iter_mut().enumerate() {
         ui.horizontal(|ui| {
-            ui.add(TextEdit::singleline(label).desired_width(58.0));
-            let val_w = if val.trim().is_empty() { 185.0 } else { 148.0 };
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let has_val = !val.trim().is_empty();
+            let label_w = 64.0;
+            let actions_w = if has_val { 76.0 } else { 28.0 };
+            let val_w = (ui.available_width() - label_w - actions_w - 12.0).max(72.0);
+            ui.add(TextEdit::singleline(label).desired_width(label_w));
             ui.add(
                 TextEdit::singleline(val)
                     .hint_text(placeholder)
                     .desired_width(val_w),
             );
-            if !val.trim().is_empty()
+            if has_val
                 && ui
                     .small_button("Copy")
                     .on_hover_text(format!("Copy {heading}"))
@@ -451,21 +498,21 @@ fn render_address_fields(
             .hint_text("Street")
             .desired_width(f32::INFINITY),
     );
-    ui.horizontal(|ui| {
-        ui.add(
+    ui.columns(3, |cols| {
+        cols[0].add(
             TextEdit::singleline(&mut draft.city)
                 .hint_text("City")
-                .desired_width(120.0),
+                .desired_width(f32::INFINITY),
         );
-        ui.add(
+        cols[1].add(
             TextEdit::singleline(&mut draft.state)
                 .hint_text("State")
-                .desired_width(70.0),
+                .desired_width(f32::INFINITY),
         );
-        ui.add(
+        cols[2].add(
             TextEdit::singleline(&mut draft.zip)
                 .hint_text("Postal")
-                .desired_width(80.0),
+                .desired_width(f32::INFINITY),
         );
     });
     ui.add(

@@ -550,6 +550,128 @@ fn render_sources_section(
     }
 }
 
+fn deletable_nav_row(
+    ui: &mut Ui,
+    selected: bool,
+    label: &str,
+    count: Option<usize>,
+    delete_tooltip: &str,
+    palette: &ThemePalette,
+) -> (bool, bool) {
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+    let hovered = ui.rect_contains_pointer(rect);
+    let bg = if selected {
+        palette.raised
+    } else if hovered {
+        palette.hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if selected {
+        Stroke::new(1.0, palette.border)
+    } else {
+        Stroke::NONE
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(7),
+        bg,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    let mut right_edge = rect.right() - 8.0;
+    let mut deleted = false;
+    if hovered || selected {
+        let del_rect = egui::Rect::from_center_size(
+            egui::pos2(right_edge - 8.0, rect.center().y),
+            Vec2::splat(16.0),
+        );
+        let del_id = ui.scope_id().with(("cc_nav_del", label));
+        let del_resp = ui
+            .interact(del_rect, del_id, Sense::click())
+            .on_hover_text(delete_tooltip);
+        ui.painter().text(
+            del_rect.center(),
+            Align2::CENTER_CENTER,
+            "×",
+            semibold_font(12.0),
+            if del_resp.hovered() {
+                palette.bad
+            } else {
+                palette.text_muted
+            },
+        );
+        if del_resp.clicked() {
+            deleted = true;
+        }
+        right_edge = del_rect.left() - 4.0;
+    }
+
+    if let Some(n) = count {
+        let count_text = n.to_string();
+        let pill_w = (count_text.len() as f32 * 6.5 + 10.0).max(20.0);
+        let pill_rect = egui::Rect::from_center_size(
+            egui::pos2(right_edge - pill_w * 0.5, rect.center().y),
+            Vec2::new(pill_w, 17.0),
+        );
+        if selected {
+            ui.painter()
+                .rect_filled(pill_rect, CornerRadius::same(5), palette.control);
+        }
+        ui.painter().text(
+            pill_rect.center(),
+            Align2::CENTER_CENTER,
+            &count_text,
+            semibold_font(10.0),
+            if selected {
+                palette.text
+            } else {
+                palette.text_muted
+            },
+        );
+        right_edge = pill_rect.left() - 6.0;
+    }
+
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 10.0, rect.top()),
+        egui::pos2(right_edge.max(rect.left() + 30.0), rect.bottom()),
+    );
+    let mut text_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(text_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    text_ui.shrink_clip_rect(text_rect);
+    let text_color = if selected || hovered {
+        palette.text
+    } else {
+        palette.text_muted
+    };
+    text_ui.add(
+        egui::Label::new(
+            RichText::new(label)
+                .font(if selected {
+                    semibold_font(12.5)
+                } else {
+                    FontId::proportional(12.5)
+                })
+                .color(text_color),
+        )
+        .truncate()
+        .selectable(false),
+    );
+
+    let a11y = match count {
+        Some(n) => format!("{label} ({n})"),
+        None => label.to_owned(),
+    };
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &a11y));
+
+    (resp.clicked() && !deleted, deleted)
+}
+
 fn render_filters_section(
     ui: &mut Ui,
     state: &UiState,
@@ -567,32 +689,27 @@ fn render_filters_section(
         *action = Some(SidebarAction::OpenModal(ActiveModal::SmartFilterEditor));
     }
     for filter in &state.smart_filters {
-        ui.horizontal(|ui| {
-            let selected = state.nav == NavSection::SmartFilter(filter.id.clone());
-            if ui.selectable_label(selected, &filter.name).clicked() {
-                *action = Some(SidebarAction::Navigate(NavSection::SmartFilter(
-                    filter.id.clone(),
-                )));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("×").color(palette.text_muted))
-                            .frame(false)
-                            .min_size(Vec2::new(16.0, 16.0)),
-                    )
-                    .on_hover_text(format!("Delete filter {}", filter.name))
-                    .clicked()
-                {
-                    *action = Some(SidebarAction::OpenModal(ActiveModal::Confirm(
-                        ConfirmAction::DeleteSmartFilter {
-                            id: filter.id.clone(),
-                            name: filter.name.clone(),
-                        },
-                    )));
-                }
-            });
-        });
+        let selected = state.nav == NavSection::SmartFilter(filter.id.clone());
+        let (clicked, deleted) = deletable_nav_row(
+            ui,
+            selected,
+            &filter.name,
+            None,
+            &format!("Delete filter {}", filter.name),
+            palette,
+        );
+        if deleted {
+            *action = Some(SidebarAction::OpenModal(ActiveModal::Confirm(
+                ConfirmAction::DeleteSmartFilter {
+                    id: filter.id.clone(),
+                    name: filter.name.clone(),
+                },
+            )));
+        } else if clicked {
+            *action = Some(SidebarAction::Navigate(NavSection::SmartFilter(
+                filter.id.clone(),
+            )));
+        }
     }
 }
 
@@ -613,35 +730,24 @@ fn render_groups_section(
         *action = Some(SidebarAction::OpenModal(ActiveModal::CreateGroup));
     }
     for group in &state.groups {
-        ui.horizontal(|ui| {
-            let selected = state.nav == NavSection::Group(group.id);
-            if ui
-                .selectable_label(
-                    selected,
-                    format!("{} ({})", group.name, group.members.len()),
-                )
-                .clicked()
-            {
-                *action = Some(SidebarAction::Navigate(NavSection::Group(group.id)));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("×").color(palette.text_muted))
-                            .frame(false)
-                            .min_size(Vec2::new(16.0, 16.0)),
-                    )
-                    .on_hover_text(format!("Delete group {}", group.name))
-                    .clicked()
-                {
-                    *action = Some(SidebarAction::OpenModal(ActiveModal::Confirm(
-                        ConfirmAction::DeleteGroup {
-                            id: group.id,
-                            name: group.name.clone(),
-                        },
-                    )));
-                }
-            });
-        });
+        let selected = state.nav == NavSection::Group(group.id);
+        let (clicked, deleted) = deletable_nav_row(
+            ui,
+            selected,
+            &group.name,
+            Some(group.members.len()),
+            &format!("Delete group {}", group.name),
+            palette,
+        );
+        if deleted {
+            *action = Some(SidebarAction::OpenModal(ActiveModal::Confirm(
+                ConfirmAction::DeleteGroup {
+                    id: group.id,
+                    name: group.name.clone(),
+                },
+            )));
+        } else if clicked {
+            *action = Some(SidebarAction::Navigate(NavSection::Group(group.id)));
+        }
     }
 }

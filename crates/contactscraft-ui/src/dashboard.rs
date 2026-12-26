@@ -86,6 +86,7 @@ fn kpi_card(
 
 fn render_header_actions(
     ui: &mut Ui,
+    state: &UiState,
     catalog: &Catalog,
     palette: &ThemePalette,
     out: &mut DashboardOutput,
@@ -109,11 +110,24 @@ fn render_header_actions(
             if primary_button(ui, catalog.tr("+ New"), palette).clicked() {
                 out.open_inspector = Some(ContactDraft::new_empty());
             }
-            if ui.button(catalog.tr("Sync Now")).clicked() {
-                out.host_actions.push(HostAction::TriggerSync {
-                    provider: None,
-                    force: false,
-                });
+            let sync_hint = if state.accounts.is_empty() {
+                "Connect a sync source first"
+            } else {
+                "Sync connected sources"
+            };
+            if ui
+                .button(catalog.tr("Sync Now"))
+                .on_hover_text(sync_hint)
+                .clicked()
+            {
+                if state.accounts.is_empty() {
+                    out.open_modal = Some((ActiveModal::AddAccount, None));
+                } else {
+                    out.host_actions.push(HostAction::TriggerSync {
+                        provider: None,
+                        force: false,
+                    });
+                }
             }
             if ui.button(catalog.tr("Create Manual Backup")).clicked() {
                 out.commands.push(Command::CreateBackup {
@@ -495,7 +509,7 @@ pub fn render_dashboard(
         .fill(palette.panel)
         .inner_margin(Margin::same(20))
         .show(ui, |ui| {
-            render_header_actions(ui, catalog, palette, &mut out);
+            render_header_actions(ui, state, catalog, palette, &mut out);
             ui.add_space(14.0);
 
             ScrollArea::vertical()

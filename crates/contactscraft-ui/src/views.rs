@@ -124,6 +124,7 @@ pub fn render_sync_sources(
 
             if state.accounts.is_empty() {
                 card_frame(palette).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.label(
                         RichText::new(
                             "No sync accounts connected yet. Add Google Contacts, Apple iCloud CardDAV, Microsoft 365, or Local macOS Contacts.",
@@ -463,7 +464,7 @@ pub fn render_backups(
             // V1-style Backup Configuration bar (auto-backup toggle + retention limit defaulting to 30).
             card_frame(palette).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     if toggle_switch(
                         ui,
                         &mut state.auto_backup_before_sync,
@@ -476,18 +477,6 @@ pub fn render_backups(
                             retention_count: state.backup_retention_count,
                             auto_backup_before_sync: state.auto_backup_before_sync,
                         });
-                    }
-                    if !state.backup_dir_display.is_empty() {
-                        ui.add_space(8.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&state.backup_dir_display)
-                                    .small()
-                                    .monospace()
-                                    .color(palette.text_muted),
-                            )
-                            .truncate(),
-                        );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if primary_button(ui, "Save", palette).clicked() {
@@ -522,6 +511,25 @@ pub fn render_backups(
                         );
                     });
                 });
+                if !state.backup_dir_display.is_empty() {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Folder:")
+                                .small()
+                                .color(palette.text_muted),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&state.backup_dir_display)
+                                    .small()
+                                    .monospace()
+                                    .color(palette.text_muted),
+                            )
+                            .truncate(),
+                        );
+                    });
+                }
             });
 
             ui.add_space(12.0);
@@ -725,11 +733,13 @@ pub fn render_trash(
             ScrollArea::vertical().show(ui, |ui| {
                 if state.trash.is_empty() {
                     card_frame(palette).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         ui.label(RichText::new("Trash is empty.").color(palette.text_muted));
                     });
                 }
                 for item in &state.trash {
                     card_frame(palette).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&item.display_name).font(semibold_font(13.0)));
                             pill_badge(
@@ -1109,14 +1119,23 @@ fn backup_provider_slug(provider: BackupProvider) -> &'static str {
     }
 }
 
-fn format_backup_timestamp(iso: &str, short: bool) -> String {
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso) {
+fn format_backup_timestamp(raw: &str, short: bool) -> String {
+    let dt_utc = chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .ok()
+        .or_else(|| {
+            chrono::NaiveDateTime::parse_from_str(raw, "%Y%m%d_%H%M%S_%3f")
+                .or_else(|_| chrono::NaiveDateTime::parse_from_str(raw, "%Y%m%d_%H%M%S"))
+                .ok()
+                .map(|naive| naive.and_utc())
+        });
+    if let Some(dt) = dt_utc {
         if short {
-            dt.format("%b %d, %H:%M").to_string()
+            dt.format("%b %d, %H:%M UTC").to_string()
         } else {
             dt.format("%Y-%m-%d %H:%M:%S UTC").to_string()
         }
     } else {
-        iso.to_owned()
+        raw.to_owned()
     }
 }
