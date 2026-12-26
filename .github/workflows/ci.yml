@@ -1,238 +1,29 @@
 name: CI
 
+# Quality gates for pushes and pull requests (`cargo xtask ci`), through the
+# suite's shared gate workflow in storytold/craft-common-actions.
 on:
   push:
-    branches: [main]
-    tags: ['v*']
+    branches: [main, rust-v2]
   pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+# A newer push to a PR branch cancels its older run; every push to a branch runs to the end.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  backend-tests:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Install bridge dependencies
-        shell: bash
-        run: |
-          python -m venv bridge/.venv
-          if [ -x bridge/.venv/bin/python ]; then
-            PY=bridge/.venv/bin/python
-          else
-            PY=bridge/.venv/Scripts/python.exe
-          fi
-          "$PY" -m pip install --upgrade pip
-          "$PY" -m pip install -r bridge/requirements.txt
-      - name: Run isolated backend unit tests
-        shell: bash
-        run: |
-          if [ -x bridge/.venv/bin/python ]; then
-            PY=bridge/.venv/bin/python
-          else
-            PY=bridge/.venv/Scripts/python.exe
-          fi
-          "$PY" -m unittest discover -s bridge/tests -v
-
-  frontend-build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: npm
-          cache-dependency-path: app/package-lock.json
-      - name: Install and build frontend
-        run: |
-          cd app
-          npm ci
-          npm run build
-
-  packaging-lint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Validate packaging scripts
-        run: |
-          bash -n packaging/macos/package.sh packaging/macos/dmg.sh packaging/macos/verify.sh packaging/linux/package.sh packaging/linux/verify.sh
-          if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck packaging/macos/*.sh packaging/linux/*.sh
-          fi
-
-  package-macos:
-    needs: [backend-tests, frontend-build, packaging-lint]
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: npm
-          cache-dependency-path: app/package-lock.json
-      - name: Prepare optional OAuth client defaults
-        env:
-          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
-          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
-          M365_CLIENT_ID: ${{ secrets.M365_CLIENT_ID }}
-        run: |
-          : > .env
-          [ -n "$GOOGLE_CLIENT_ID" ] && echo "GOOGLE_CLIENT_ID=$GOOGLE_CLIENT_ID" >> .env || true
-          [ -n "$GOOGLE_CLIENT_SECRET" ] && echo "GOOGLE_CLIENT_SECRET=$GOOGLE_CLIENT_SECRET" >> .env || true
-          [ -n "$M365_CLIENT_ID" ] && echo "M365_CLIENT_ID=$M365_CLIENT_ID" >> .env || true
-      - name: Import Apple Developer ID certificate (optional)
-        env:
-          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
-          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-        run: |
-          if [ -z "$MACOS_CERT_P12" ] || [ -z "$MACOS_CERT_PASSWORD" ]; then
-            echo "No MACOS_CERT_P12 secret configured; using ad-hoc signing."
-            exit 0
-          fi
-          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
-          KEYCHAIN_PASS="$(openssl rand -hex 16)"
-          CERT_PATH="$RUNNER_TEMP/dev_id.p12"
-          echo "$MACOS_CERT_P12" | base64 --decode > "$CERT_PATH"
-          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain
-          rm -f "$CERT_PATH"
-          echo "BUILD_KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
-      - name: Build & verify macOS .dmg
-        env:
-          CONTACTSCRAFT_BUNDLE_ENV: "1"
-          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          VER="${GITHUB_REF_NAME#v}"
-          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then VER="0.1.8"; fi
-          ./packaging/macos/package.sh "$VER"
-          ./packaging/macos/verify.sh
-          ./packaging/macos/dmg.sh "$VER"
-      - name: Clean up temporary macOS keychain
-        if: always()
-        run: |
-          if [ -n "${BUILD_KEYCHAIN_PATH:-}" ] && [ -f "$BUILD_KEYCHAIN_PATH" ]; then
-            security delete-keychain "$BUILD_KEYCHAIN_PATH" || true
-          fi
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ContactsCraft-macos-dmg
-          path: dist/macos/ContactsCraft-*-macos.dmg
-
-  package-windows:
-    needs: [backend-tests, frontend-build, packaging-lint]
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: npm
-          cache-dependency-path: app/package-lock.json
-      - name: Prepare optional OAuth client defaults
-        shell: pwsh
-        env:
-          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
-          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
-          M365_CLIENT_ID: ${{ secrets.M365_CLIENT_ID }}
-        run: |
-          $lines = @()
-          if ($env:GOOGLE_CLIENT_ID) { $lines += "GOOGLE_CLIENT_ID=$($env:GOOGLE_CLIENT_ID)" }
-          if ($env:GOOGLE_CLIENT_SECRET) { $lines += "GOOGLE_CLIENT_SECRET=$($env:GOOGLE_CLIENT_SECRET)" }
-          if ($env:M365_CLIENT_ID) { $lines += "M365_CLIENT_ID=$($env:M365_CLIENT_ID)" }
-          Set-Content -Path ".env" -Value $lines -Encoding UTF8
-      - name: Build & verify Windows bundle
-        shell: pwsh
-        env:
-          CONTACTSCRAFT_BUNDLE_ENV: "1"
-        run: |
-          $ver = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.TrimStart('v') } else { '0.1.8' }
-          ./packaging/windows/package.ps1 -Version $ver
-          ./packaging/windows/verify.ps1
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ContactsCraft-windows-zip
-          path: dist/windows/ContactsCraft-*-windows.zip
-
-  package-linux:
-    needs: [backend-tests, frontend-build, packaging-lint]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: npm
-          cache-dependency-path: app/package-lock.json
-      - name: Prepare optional OAuth client defaults
-        env:
-          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
-          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
-          M365_CLIENT_ID: ${{ secrets.M365_CLIENT_ID }}
-        run: |
-          : > .env
-          [ -n "$GOOGLE_CLIENT_ID" ] && echo "GOOGLE_CLIENT_ID=$GOOGLE_CLIENT_ID" >> .env || true
-          [ -n "$GOOGLE_CLIENT_SECRET" ] && echo "GOOGLE_CLIENT_SECRET=$GOOGLE_CLIENT_SECRET" >> .env || true
-          [ -n "$M365_CLIENT_ID" ] && echo "M365_CLIENT_ID=$M365_CLIENT_ID" >> .env || true
-      - name: Build & verify Linux bundle
-        run: |
-          VER="${GITHUB_REF_NAME#v}"
-          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then VER="0.1.8"; fi
-          ./packaging/linux/package.sh "$VER"
-          ./packaging/linux/verify.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ContactsCraft-linux-tarball
-          path: dist/linux/ContactsCraft-*-linux.tar.gz
-
-  publish-release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [package-macos, package-windows, package-linux]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: release-artifacts
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ github.ref_name }}
-        run: |
-          gh release create "$TAG_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "ContactsCraft $TAG_NAME" \
-            --generate-notes \
-            release-artifacts/ContactsCraft-macos-dmg/* \
-            release-artifacts/ContactsCraft-windows-zip/* \
-            release-artifacts/ContactsCraft-linux-tarball/* || \
-          gh release upload "$TAG_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
-            --clobber \
-            release-artifacts/ContactsCraft-macos-dmg/* \
-            release-artifacts/ContactsCraft-windows-zip/* \
-            release-artifacts/ContactsCraft-linux-tarball/*
+  gate:
+    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["macos-latest", "ubuntu-24.04", "windows-latest"]'
+      craft-fonts-ref: ""
+      require-craft-fonts: false
+      packages: >-
+        libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+        libgtk-3-dev libayatana-appindicator3-dev libxdo-dev pkg-config
