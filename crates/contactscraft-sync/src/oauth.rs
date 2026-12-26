@@ -6,6 +6,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
+use contactscraft_core::ProviderKind;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -38,6 +39,36 @@ impl PkcePair {
             state,
         }
     }
+}
+
+/// Return the OAuth2 token endpoint URL for `provider`.
+pub fn oauth_token_url(
+    provider: ProviderKind,
+    tenant_id: Option<&str>,
+) -> Result<String, SyncError> {
+    match provider {
+        ProviderKind::Google => Ok("https://oauth2.googleapis.com/token".to_owned()),
+        ProviderKind::M365 => {
+            let tenant = tenant_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("common");
+            Ok(format!(
+                "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
+            ))
+        }
+        ProviderKind::ICloud | ProviderKind::MacOs | ProviderKind::Local => Err(
+            SyncError::Unsupported("OAuth2 token endpoint is only supported for Google and M365"),
+        ),
+    }
+}
+
+/// Build a reusable HTTP client for OAuth2 token exchanges with a 30s timeout.
+pub fn build_oauth_http_client() -> Result<reqwest::Client, SyncError> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| SyncError::Http(format!("failed building OAuth HTTP client: {e}")))
 }
 
 /// Build the Google OAuth2 authorization URL with PKCE S256.

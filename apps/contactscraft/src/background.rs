@@ -6,7 +6,22 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use contactscraft_engine::{Command, CommandOutput, Engine, FileCredentialStore};
+use contactscraft_core::ProviderKind;
+use contactscraft_engine::{Command, CommandOutput, CredentialStore, Engine, FileCredentialStore};
+use contactscraft_sync::{
+    LoopbackOAuthListener, PkcePair, TokenExchangeParams, build_google_auth_url,
+    build_m365_auth_url, build_oauth_http_client, exchange_oauth_code, oauth_token_url,
+};
+
+/// Parameters to run an interactive PKCE browser OAuth2 sign-in flow.
+#[derive(Debug, Clone)]
+pub struct OAuthStartParams {
+    pub account_id: String,
+    pub provider: ProviderKind,
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub tenant_id: Option<String>,
+}
 
 /// Commands sent from the UI thread to the background sync worker.
 #[derive(Debug, Clone)]
@@ -15,6 +30,7 @@ pub enum BackgroundSyncCommand {
         provider: Option<String>,
         force: bool,
     },
+    StartOAuth(OAuthStartParams),
     Shutdown,
 }
 
@@ -24,6 +40,9 @@ pub enum BackgroundSyncEvent {
     Started,
     Completed(String),
     Error(String),
+    OpenUrl(String),
+    OAuthCompleted(String),
+    OAuthFailed(String),
 }
 
 /// Handle controlling the background sync thread.
@@ -72,6 +91,9 @@ impl BackgroundSyncHandle {
                             );
                             last_auto_sync = Some(Utc::now());
                         }
+                        Ok(BackgroundSyncCommand::StartOAuth(params)) => {
+                            run_oauth_once(&rt, &creds_path, params, &evt_tx);
+                        }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if is_auto_sync_due(&db_path, &backup_dir, &creds_path, last_auto_sync)
                             {
@@ -104,6 +126,11 @@ impl BackgroundSyncHandle {
         let _ = self
             .tx
             .send(BackgroundSyncCommand::SyncNow { provider, force });
+    }
+
+    /// Start an interactive browser OAuth2 PKCE sign-in flow on the background runtime.
+    pub fn start_oauth(&self, params: OAuthStartParams) {
+        let _ = self.tx.send(BackgroundSyncCommand::StartOAuth(params));
     }
 
     /// Poll all pending background sync events without blocking the UI thread.
@@ -152,6 +179,84 @@ fn is_auto_sync_due(
         None => true,
         Some(prev) => Utc::now().signed_duration_since(prev).num_minutes() >= minutes,
     }
+}
+
+fn run_oauth_once(
+    rt: &tokio::runtime::Runtime,
+    creds_path: &Path,
+    params: OAuthStartParams,
+    evt_tx: &Sender<BackgroundSyncEvent>,
+) {
+    let result = rt.block_on(execute_oauth_flow(creds_path, &params, evt_tx));
+    match result {
+        Ok(msg) => {
+            let _ = evt_tx.send(BackgroundSyncEvent::OAuthCompleted(msg));
+        }
+        Err(err) => {
+            let _ = evt_tx.send(BackgroundSyncEvent::OAuthFailed(err));
+        }
+    }
+}
+
+async fn execute_oauth_flow(
+    creds_path: &Path,
+    params: &OAuthStartParams,
+    evt_tx: &Sender<BackgroundSyncEvent>,
+) -> Result<String, String> {
+    let listener = LoopbackOAuthListener::bind()
+        .await
+        .map_err(|e| e.to_string())?;
+    let pkce = PkcePair::generate();
+    let (auth_url, scope) = match params.provider {
+        ProviderKind::Google => (
+            build_google_auth_url(&params.client_id, listener.redirect_uri(), &pkce)
+                .map_err(|e| e.to_string())?,
+            Some("https://www.googleapis.com/auth/contacts"),
+        ),
+        ProviderKind::M365 => {
+            let tenant = params.tenant_id.as_deref().unwrap_or("common");
+            (
+                build_m365_auth_url(&params.client_id, tenant, listener.redirect_uri(), &pkce)
+                    .map_err(|e| e.to_string())?,
+                Some("offline_access User.Read Contacts.ReadWrite"),
+            )
+        }
+        _ => {
+            return Err("Browser OAuth2 is only supported for Google and Microsoft 365".to_owned());
+        }
+    };
+
+    let _ = evt_tx.send(BackgroundSyncEvent::OpenUrl(auth_url));
+    let redirect_uri = listener.redirect_uri().to_owned();
+    let code = listener
+        .wait_for_code(&pkce.state, Duration::from_secs(300))
+        .await
+        .map_err(|e| e.to_string())?;
+    let token_url =
+        oauth_token_url(params.provider, params.tenant_id.as_deref()).map_err(|e| e.to_string())?;
+    let http = build_oauth_http_client().map_err(|e| e.to_string())?;
+    let creds = exchange_oauth_code(
+        &http,
+        TokenExchangeParams {
+            token_url: &token_url,
+            client_id: &params.client_id,
+            client_secret: params.client_secret.as_deref(),
+            tenant_id: params.tenant_id.as_deref(),
+            code: &code,
+            verifier: &pkce.verifier,
+            redirect_uri: &redirect_uri,
+            scope,
+            now: Utc::now(),
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut store = FileCredentialStore::new(creds_path.to_path_buf());
+    store
+        .set(&params.account_id, creds)
+        .map_err(|e| e.to_string())?;
+    Ok(format!("Connected account {}", params.account_id))
 }
 
 fn run_sync_once(

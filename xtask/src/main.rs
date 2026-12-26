@@ -28,11 +28,22 @@ const LAYER_RULES: &[LayerRule] = &[
         forbidden_any: &["contactscraft-ui", "contactscraft-engine"],
     },
     LayerRule {
+        manifest: "crates/contactscraft-macos/Cargo.toml",
+        allowed_internal: &["contactscraft-core", "contactscraft-sync"],
+        forbidden_any: &[
+            "contactscraft-ui",
+            "contactscraft-engine",
+            "reqwest",
+            "rusqlite",
+        ],
+    },
+    LayerRule {
         manifest: "crates/contactscraft-engine/Cargo.toml",
         allowed_internal: &[
             "contactscraft-core",
             "contactscraft-vcard",
             "contactscraft-sync",
+            "contactscraft-macos",
         ],
         forbidden_any: &["contactscraft-ui"],
     },
@@ -46,6 +57,7 @@ const LAYER_RULES: &[LayerRule] = &[
         allowed_internal: &[
             "contactscraft-core",
             "contactscraft-engine",
+            "contactscraft-macos",
             "contactscraft-sync",
             "contactscraft-vcard",
         ],
@@ -57,6 +69,7 @@ const WORKSPACE_CRATES: &[&str] = &[
     "contactscraft-vcard",
     "contactscraft-core",
     "contactscraft-sync",
+    "contactscraft-macos",
     "contactscraft-engine",
     "contactscraft-ui",
 ];
@@ -78,10 +91,7 @@ fn parse_dependency_names(toml_text: &str) -> Vec<String> {
             continue;
         }
         if line.starts_with('[') {
-            in_deps = matches!(
-                line,
-                "[dependencies]" | "[dev-dependencies]" | "[build-dependencies]"
-            );
+            in_deps = line.ends_with("dependencies]");
             continue;
         }
         if !in_deps {
@@ -160,9 +170,50 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+fn has_macos_adapter_lints(toml_text: &str) -> bool {
+    let required = [
+        "unsafe_code = \"deny\"",
+        "unwrap_used = \"deny\"",
+        "expect_used = \"deny\"",
+        "panic = \"deny\"",
+        "todo = \"deny\"",
+        "unimplemented = \"deny\"",
+        "cognitive_complexity = \"deny\"",
+        "too_many_arguments = \"deny\"",
+        "wildcard_imports = \"deny\"",
+        "while_float = \"deny\"",
+    ];
+    required.iter().all(|needle| toml_text.contains(needle))
+}
+
+fn check_unsafe_safety_comments(path: &Path, text: &str, errors: &mut Vec<String>) {
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        if trimmed.contains("unsafe {") {
+            let start = idx.saturating_sub(4);
+            let has_safety = lines[start..=idx]
+                .iter()
+                .any(|prev| prev.contains("// SAFETY:"));
+            if !has_safety {
+                errors.push(format!(
+                    "missing `// SAFETY:` comment before `unsafe` block at {}:{}",
+                    path.display(),
+                    idx + 1
+                ));
+            }
+        }
+    }
+}
+
 fn check_lint_rules(root: &Path) -> Result<(), String> {
     let mut errors = Vec::new();
     let forbidden_exts = ["js", "ts", "tsx", "jsx", "py"];
+    let macos_manifest = root.join("crates/contactscraft-macos/Cargo.toml");
+    let macos_bridge = root.join("crates/contactscraft-macos/src/bridge.rs");
 
     let mut files = Vec::new();
     walk_files(&root.join("crates"), &mut files)?;
@@ -180,7 +231,14 @@ fn check_lint_rules(root: &Path) -> Result<(), String> {
         if file.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml") {
             let text = fs::read_to_string(&file)
                 .map_err(|err| format!("failed reading {}: {err}", file.display()))?;
-            if !has_workspace_lints(&text) {
+            if file == macos_manifest {
+                if !has_macos_adapter_lints(&text) {
+                    errors.push(format!(
+                        "missing required explicit lints in {}",
+                        file.display()
+                    ));
+                }
+            } else if !has_workspace_lints(&text) {
                 errors.push(format!(
                     "missing `[lints] workspace = true` in {}",
                     file.display()
@@ -191,10 +249,14 @@ fn check_lint_rules(root: &Path) -> Result<(), String> {
             let text = fs::read_to_string(&file)
                 .map_err(|err| format!("failed reading {}: {err}", file.display()))?;
             if text.contains("allow(unsafe_code)") {
-                errors.push(format!(
-                    "disallowed `allow(unsafe_code)` outside V2 platform adapter: {}",
-                    file.display()
-                ));
+                if file == macos_bridge {
+                    check_unsafe_safety_comments(&file, &text, &mut errors);
+                } else {
+                    errors.push(format!(
+                        "disallowed `allow(unsafe_code)` outside V2 platform adapter: {}",
+                        file.display()
+                    ));
+                }
             }
         }
     }

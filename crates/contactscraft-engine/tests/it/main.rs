@@ -239,3 +239,60 @@ fn sandboxed_import_linkedin_csv_and_export() -> Result<(), Box<dyn std::error::
     fs::remove_dir_all(&base)?;
     Ok(())
 }
+
+#[test]
+fn save_account_credentials_and_status_are_redacted() -> Result<(), Box<dyn std::error::Error>> {
+    let mut engine = Engine::new();
+    let secret = "fake-app-password-should-not-appear-in-log";
+
+    engine.dispatch(Command::AddAccount {
+        account: AccountConfig {
+            id: "icloud-test".to_owned(),
+            name: "Test iCloud".to_owned(),
+            provider: ProviderKind::ICloud,
+            enabled: true,
+            sync_direction: contactscraft_core::SyncDirection::TwoWay,
+            auto_sync_minutes: 15,
+            account_profile: contactscraft_core::AccountProfile::Personal,
+            scoped_groups: Vec::new(),
+            last_error: None,
+        },
+    })?;
+
+    assert!(matches!(
+        engine.dispatch(Command::SaveAccountCredentials {
+            account_id: "missing-account".to_owned(),
+            credentials: contactscraft_engine::ProviderCredentials::LocalOs,
+        }),
+        Err(EngineError::NotFound(_))
+    ));
+
+    let CommandOutput::CredentialsSaved { account_id } =
+        engine.dispatch(Command::SaveAccountCredentials {
+            account_id: "icloud-test".to_owned(),
+            credentials: contactscraft_engine::ProviderCredentials::AppPassword {
+                apple_id: "synthetic@example.com".to_owned(),
+                app_password: secret.to_owned(),
+            },
+        })?
+    else {
+        return Err("expected CredentialsSaved output".into());
+    };
+    assert_eq!(account_id, "icloud-test");
+
+    let CommandOutput::CredentialStatuses { account_ids } =
+        engine.dispatch(Command::ListCredentialStatuses)?
+    else {
+        return Err("expected CredentialStatuses output".into());
+    };
+    assert_eq!(account_ids, vec!["icloud-test".to_owned()]);
+
+    let CommandOutput::Activity { events } =
+        engine.dispatch(Command::ListActivity { limit: Some(10) })?
+    else {
+        return Err("expected Activity output".into());
+    };
+    assert!(!events.is_empty());
+    assert!(events.iter().all(|e| !e.detail.contains(secret)));
+    Ok(())
+}

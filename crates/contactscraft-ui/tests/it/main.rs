@@ -168,6 +168,19 @@ fn headless_egui_renders_all_views_and_modals() -> Result<(), Box<dyn std::error
         render_once(&ctx, &mut app);
     }
 
+    // Exercise AddAccount modal across iCloud App-Password and Local macOS Contacts providers.
+    app.open_modal(ActiveModal::AddAccount);
+    for provider in [
+        ProviderKind::Google,
+        ProviderKind::ICloud,
+        ProviderKind::M365,
+        ProviderKind::MacOs,
+    ] {
+        app.ui_state_mut().account_draft.provider = provider;
+        render_once(&ctx, &mut app);
+    }
+    app.open_modal(ActiveModal::None);
+
     assert!(!app.ui_state().duplicates.is_empty());
     assert!(!app.ui_state().trash.is_empty());
     assert!(!app.ui_state().backups.is_empty());

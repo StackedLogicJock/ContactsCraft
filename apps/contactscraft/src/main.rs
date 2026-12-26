@@ -11,7 +11,7 @@ use contactscraft_engine::{Command, Engine, ExportFormat, FileCredentialStore};
 use contactscraft_ui::{ContactsCraftApp, HostAction};
 use eframe::egui::ViewportCommand;
 
-use crate::background::{BackgroundSyncEvent, BackgroundSyncHandle};
+use crate::background::{BackgroundSyncEvent, BackgroundSyncHandle, OAuthStartParams};
 use crate::tray::{DesktopTray, TrayAction};
 
 #[derive(Debug, Parser)]
@@ -37,6 +37,23 @@ impl DesktopShell {
             match action {
                 HostAction::TriggerSync { provider, force } => {
                     self.bg_sync.trigger_sync(provider, force);
+                }
+                HostAction::StartBrowserOAuth {
+                    account_id,
+                    provider,
+                    client_id,
+                    client_secret,
+                    tenant_id,
+                } => {
+                    self.app.set_oauth_in_progress(Some(account_id.clone()));
+                    self.app.notify("Waiting for browser sign-in...");
+                    self.bg_sync.start_oauth(OAuthStartParams {
+                        account_id,
+                        provider,
+                        client_id,
+                        client_secret,
+                        tenant_id,
+                    });
                 }
                 HostAction::PickImportFile => {
                     if let Some(path) = rfd::FileDialog::new()
@@ -69,7 +86,7 @@ impl DesktopShell {
         }
     }
 
-    fn poll_background_events(&mut self) {
+    fn poll_background_events(&mut self, ctx: &eframe::egui::Context) {
         for evt in self.bg_sync.poll_events() {
             match evt {
                 BackgroundSyncEvent::Started => {
@@ -83,6 +100,18 @@ impl DesktopShell {
                 }
                 BackgroundSyncEvent::Error(err) => {
                     self.app.set_sync_running(false);
+                    self.app.notify(err);
+                }
+                BackgroundSyncEvent::OpenUrl(url) => {
+                    ctx.open_url(eframe::egui::OpenUrl::new_tab(url));
+                }
+                BackgroundSyncEvent::OAuthCompleted(message) => {
+                    self.app.set_oauth_in_progress(None);
+                    self.app.refresh();
+                    self.app.notify(message);
+                }
+                BackgroundSyncEvent::OAuthFailed(err) => {
+                    self.app.set_oauth_in_progress(None);
                     self.app.notify(err);
                 }
             }
@@ -114,7 +143,7 @@ impl eframe::App for DesktopShell {
     fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_tray(&ctx);
-        self.poll_background_events();
+        self.poll_background_events(&ctx);
         self.app.render(ui);
         self.handle_host_actions();
     }

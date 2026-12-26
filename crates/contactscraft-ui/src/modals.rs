@@ -6,7 +6,7 @@ use contactscraft_core::{
     SmartFilter, SmartFilterField, SmartFilterOperator, SmartFilterRule, SyncDirection,
     contact_display_name,
 };
-use contactscraft_engine::Command;
+use contactscraft_engine::{Command, ProviderCredentials};
 use egui::{ComboBox, Context, RichText, ScrollArea, TextEdit, Ui, Window};
 use uuid::Uuid;
 
@@ -532,6 +532,104 @@ fn render_command_palette(
         });
 }
 
+fn provider_label(provider: ProviderKind, catalog: &Catalog) -> &str {
+    match provider {
+        ProviderKind::Google => catalog.tr("Google Contacts"),
+        ProviderKind::ICloud => catalog.tr("Apple iCloud CardDAV"),
+        ProviderKind::M365 => catalog.tr("Microsoft 365"),
+        ProviderKind::MacOs => catalog.tr("Local macOS Contacts"),
+        ProviderKind::Local => "Local",
+    }
+}
+
+fn render_icloud_auth_fields(ui: &mut Ui, draft: &mut crate::state::AccountDraft) {
+    ui.label("Apple ID");
+    ui.text_edit_singleline(&mut draft.apple_id);
+    ui.label("App-Specific Password");
+    ui.add(TextEdit::singleline(&mut draft.app_password).password(true));
+}
+
+fn render_oauth_auth_fields(ui: &mut Ui, draft: &mut crate::state::AccountDraft, is_m365: bool) {
+    if is_m365 {
+        ui.label("Application (Client) ID");
+        ui.text_edit_singleline(&mut draft.oauth_client_id);
+        ui.label("Tenant ID");
+        ui.text_edit_singleline(&mut draft.oauth_tenant_id);
+    } else {
+        ui.label("OAuth Client ID");
+        ui.text_edit_singleline(&mut draft.oauth_client_id);
+        ui.label("Client Secret (optional)");
+        ui.add(TextEdit::singleline(&mut draft.oauth_client_secret).password(true));
+    }
+    ui.label("Manual Access Token (optional)");
+    ui.add(TextEdit::singleline(&mut draft.manual_access_token).password(true));
+}
+
+fn make_account_config(id: String, draft: &crate::state::AccountDraft) -> AccountConfig {
+    AccountConfig {
+        id,
+        name: draft.name.trim().to_owned(),
+        provider: draft.provider,
+        enabled: true,
+        sync_direction: draft.sync_direction,
+        auto_sync_minutes: draft.auto_sync_minutes,
+        account_profile: draft.account_profile,
+        scoped_groups: Vec::new(),
+        last_error: None,
+    }
+}
+
+fn push_manual_credentials(
+    account_id: &str,
+    draft: &crate::state::AccountDraft,
+    out: &mut ModalOutput,
+) {
+    match draft.provider {
+        ProviderKind::ICloud => {
+            if !draft.apple_id.trim().is_empty() && !draft.app_password.trim().is_empty() {
+                out.commands.push(Command::SaveAccountCredentials {
+                    account_id: account_id.to_owned(),
+                    credentials: ProviderCredentials::AppPassword {
+                        apple_id: draft.apple_id.trim().to_owned(),
+                        app_password: draft.app_password.trim().to_owned(),
+                    },
+                });
+            }
+        }
+        ProviderKind::Google | ProviderKind::M365 => {
+            if !draft.manual_access_token.trim().is_empty() {
+                let tenant_id = (draft.provider == ProviderKind::M365)
+                    .then(|| draft.oauth_tenant_id.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let client_secret = (draft.provider == ProviderKind::Google)
+                    .then(|| draft.oauth_client_secret.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                out.commands.push(Command::SaveAccountCredentials {
+                    account_id: account_id.to_owned(),
+                    credentials: ProviderCredentials::OAuth2 {
+                        client_id: draft.oauth_client_id.trim().to_owned(),
+                        client_secret,
+                        tenant_id,
+                        access_token: draft.manual_access_token.trim().to_owned(),
+                        refresh_token: None,
+                        expires_at: None,
+                        email: None,
+                    },
+                });
+            }
+        }
+        ProviderKind::MacOs => {
+            out.commands.push(Command::SaveAccountCredentials {
+                account_id: account_id.to_owned(),
+                credentials: ProviderCredentials::LocalOs,
+            });
+        }
+        ProviderKind::Local => {}
+    }
+}
+
 fn render_add_account_modal(
     ctx: &Context,
     state: &mut UiState,
@@ -540,9 +638,10 @@ fn render_add_account_modal(
 ) {
     Window::new("Add Sync Source")
         .collapsible(false)
+        .default_width(420.0)
         .show(ctx, |ui| {
             ComboBox::from_id_salt("add_acc_provider")
-                .selected_text(format!("{:?}", state.account_draft.provider))
+                .selected_text(provider_label(state.account_draft.provider, catalog))
                 .show_ui(ui, |ui| {
                     ui.selectable_value(
                         &mut state.account_draft.provider,
@@ -558,6 +657,11 @@ fn render_add_account_modal(
                         &mut state.account_draft.provider,
                         ProviderKind::M365,
                         catalog.tr("Microsoft 365"),
+                    );
+                    ui.selectable_value(
+                        &mut state.account_draft.provider,
+                        ProviderKind::MacOs,
+                        catalog.tr("Local macOS Contacts"),
                     );
                 });
             ui.label("Account Name");
@@ -607,30 +711,90 @@ fn render_add_account_modal(
                     );
                 });
 
+            ui.separator();
+            match state.account_draft.provider {
+                ProviderKind::ICloud => render_icloud_auth_fields(ui, &mut state.account_draft),
+                ProviderKind::Google => {
+                    render_oauth_auth_fields(ui, &mut state.account_draft, false);
+                }
+                ProviderKind::M365 => {
+                    render_oauth_auth_fields(ui, &mut state.account_draft, true);
+                }
+                ProviderKind::MacOs => {
+                    ui.label(
+                        "Uses native macOS Contacts permissions and automatically skips \
+                         mirrored Google, Exchange, or iCloud containers when direct connectors \
+                         are enabled.",
+                    );
+                }
+                ProviderKind::Local => {}
+            }
+
+            ui.separator();
+            let has_name = !state.account_draft.name.trim().is_empty();
+            let is_oauth = matches!(
+                state.account_draft.provider,
+                ProviderKind::Google | ProviderKind::M365
+            );
+            let can_browser_oauth =
+                has_name && is_oauth && !state.account_draft.oauth_client_id.trim().is_empty();
+
             ui.horizontal(|ui| {
-                if ui.button("Add").clicked() && !state.account_draft.name.trim().is_empty() {
+                if is_oauth
+                    && ui
+                        .add_enabled(
+                            can_browser_oauth,
+                            egui::Button::new(catalog.tr("Add & Sign in with Browser")),
+                        )
+                        .clicked()
+                {
                     let id = format!(
                         "{}-{}",
                         state.account_draft.provider.as_key(),
                         &Uuid::new_v4().to_string()[..8]
                     );
-                    out.commands.push(Command::AddAccount {
-                        account: AccountConfig {
-                            id,
-                            name: state.account_draft.name.trim().to_owned(),
-                            provider: state.account_draft.provider,
-                            enabled: true,
-                            sync_direction: state.account_draft.sync_direction,
-                            auto_sync_minutes: state.account_draft.auto_sync_minutes,
-                            account_profile: state.account_draft.account_profile,
-                            scoped_groups: Vec::new(),
-                            last_error: None,
-                        },
+                    let account = make_account_config(id.clone(), &state.account_draft);
+                    let client_secret = (state.account_draft.provider == ProviderKind::Google)
+                        .then(|| state.account_draft.oauth_client_secret.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let tenant_id = (state.account_draft.provider == ProviderKind::M365)
+                        .then(|| state.account_draft.oauth_tenant_id.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    out.commands.push(Command::AddAccount { account });
+                    out.host_actions.push(HostAction::StartBrowserOAuth {
+                        account_id: id,
+                        provider: state.account_draft.provider,
+                        client_id: state.account_draft.oauth_client_id.trim().to_owned(),
+                        client_secret,
+                        tenant_id,
                     });
                     state.account_draft.name.clear();
+                    state.account_draft.clear_secrets();
                     out.close = true;
                 }
+
+                let add_label = if is_oauth { "Add Account" } else { "Add" };
+                if ui
+                    .add_enabled(has_name, egui::Button::new(add_label))
+                    .clicked()
+                {
+                    let id = format!(
+                        "{}-{}",
+                        state.account_draft.provider.as_key(),
+                        &Uuid::new_v4().to_string()[..8]
+                    );
+                    let account = make_account_config(id.clone(), &state.account_draft);
+                    out.commands.push(Command::AddAccount { account });
+                    push_manual_credentials(&id, &state.account_draft, out);
+                    state.account_draft.name.clear();
+                    state.account_draft.clear_secrets();
+                    out.close = true;
+                }
+
                 if ui.button("Cancel").clicked() {
+                    state.account_draft.clear_secrets();
                     out.close = true;
                 }
             });

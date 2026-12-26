@@ -16,7 +16,10 @@ use contactscraft_core::{
     load_snapshot_contacts, merge_all_exact, merge_contacts, normalize_email, phone_match_keys,
     prune_expired_trash, purge_trash, redact_secrets, restore_from_trash,
 };
-use contactscraft_sync::{HubSyncEngine, ProviderClient, SyncRunParams, V1Provider};
+use contactscraft_sync::{
+    GoogleConnector, HubSyncEngine, ICloudConnector, M365Connector, ProviderClient,
+    ProviderCredentials, SyncRunParams, V1Provider,
+};
 use contactscraft_vcard::{
     VcardVersion, parse_csv, parse_signature, parse_vcards, serialize_contact_vcard,
     write_contacts_csv,
@@ -199,7 +202,7 @@ impl Engine {
                 contact_count: self.workspace.hub.contacts.len(),
                 group_count: self.workspace.hub.groups.len(),
                 account_count: self.workspace.hub.accounts.len(),
-                stage: "phase4-engine-sync-mcp".to_owned(),
+                stage: "v2-rust-pure".to_owned(),
             })),
             Command::ListContacts {
                 query,
@@ -284,6 +287,11 @@ impl Engine {
             Command::AddAccount { account } => self.add_account(account),
             Command::UpdateAccount { account } => self.update_account(account),
             Command::RemoveAccount { id } => self.remove_account(&id),
+            Command::SaveAccountCredentials {
+                account_id,
+                credentials,
+            } => self.save_account_credentials(account_id, credentials),
+            Command::ListCredentialStatuses => self.list_credential_statuses(),
             Command::SyncPreview => {
                 let plan = contactscraft_core::compute_dry_run_plan(
                     &self.workspace.hub.contacts,
@@ -370,12 +378,53 @@ impl Engine {
                         Utc::now(),
                     );
                 }
-                let creds = self.credentials.load_all()?;
+                let enabled_cloud_providers: HashSet<String> = self
+                    .workspace
+                    .hub
+                    .accounts
+                    .iter()
+                    .filter(|a| {
+                        a.enabled
+                            && matches!(
+                                a.provider,
+                                ProviderKind::Google | ProviderKind::ICloud | ProviderKind::M365
+                            )
+                    })
+                    .map(|a| a.provider.as_key().to_owned())
+                    .collect();
+
+                let mut effective_connectors = self.connectors.clone();
+                let mut creds = self.credentials.load_all()?;
+                for acc in &self.workspace.hub.accounts {
+                    if !acc.enabled {
+                        continue;
+                    }
+                    if !effective_connectors.contains_key(&acc.id) {
+                        let default_client: Option<Arc<dyn ProviderClient>> = match acc.provider {
+                            ProviderKind::Google => Some(Arc::new(GoogleConnector::default())),
+                            ProviderKind::ICloud => Some(Arc::new(ICloudConnector::default())),
+                            ProviderKind::M365 => Some(Arc::new(M365Connector::default())),
+                            ProviderKind::MacOs => {
+                                Some(Arc::new(contactscraft_macos::MacOsContactsConnector::new(
+                                    enabled_cloud_providers.clone(),
+                                )))
+                            }
+                            ProviderKind::Local => None,
+                        };
+                        if let Some(client) = default_client {
+                            effective_connectors.insert(acc.id.clone(), client);
+                        }
+                    }
+                    if acc.provider == ProviderKind::MacOs && !creds.contains_key(&acc.id) {
+                        creds.insert(acc.id.clone(), ProviderCredentials::LocalOs);
+                    }
+                }
+
                 let report = self
                     .sync_engine
                     .sync_with_connectors(
                         &mut self.workspace.hub,
-                        &self.connectors,
+                        &effective_connectors,
                         &creds,
                         SyncRunParams {
                             provider_filter: provider_filter.as_deref(),
@@ -384,6 +433,11 @@ impl Engine {
                         },
                     )
                     .await?;
+                for acc in &mut self.workspace.hub.accounts {
+                    if let Some(acc_report) = report.accounts.get(&acc.id) {
+                        acc.last_error = acc_report.error.clone();
+                    }
+                }
                 self.persist()?;
                 self.record_activity(
                     "sync",
@@ -946,6 +1000,38 @@ impl Engine {
         self.workspace.hub.sync_tokens.remove(id);
         self.persist()?;
         Ok(CommandOutput::Deleted { id: id.to_owned() })
+    }
+
+    fn save_account_credentials(
+        &mut self,
+        account_id: String,
+        credentials: ProviderCredentials,
+    ) -> Result<CommandOutput, EngineError> {
+        let Some(provider) = self
+            .workspace
+            .hub
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(|a| a.provider.as_key().to_owned())
+        else {
+            return Err(EngineError::NotFound(format!("account {account_id}")));
+        };
+        self.credentials.set(&account_id, credentials)?;
+        self.record_activity(
+            "auth",
+            "credentials_saved",
+            &format!("Saved credentials for account {account_id}"),
+            &provider,
+            Vec::new(),
+        );
+        Ok(CommandOutput::CredentialsSaved { account_id })
+    }
+
+    fn list_credential_statuses(&self) -> Result<CommandOutput, EngineError> {
+        let mut account_ids: Vec<String> = self.credentials.load_all()?.into_keys().collect();
+        account_ids.sort();
+        Ok(CommandOutput::CredentialStatuses { account_ids })
     }
 
     fn restore_backup(

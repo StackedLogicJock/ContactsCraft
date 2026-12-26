@@ -164,6 +164,13 @@ pub enum HostAction {
         provider: Option<String>,
         force: bool,
     },
+    StartBrowserOAuth {
+        account_id: String,
+        provider: ProviderKind,
+        client_id: String,
+        client_secret: Option<String>,
+        tenant_id: Option<String>,
+    },
     PickImportFile,
     PickExportFile(ExportFormat),
 }
@@ -368,6 +375,21 @@ pub struct AccountDraft {
     pub sync_direction: SyncDirection,
     pub account_profile: AccountProfile,
     pub auto_sync_minutes: u32,
+    pub apple_id: String,
+    pub app_password: String,
+    pub oauth_client_id: String,
+    pub oauth_client_secret: String,
+    pub oauth_tenant_id: String,
+    pub manual_access_token: String,
+}
+
+impl AccountDraft {
+    /// Wipe secret fields from memory after submitting or closing the modal.
+    pub fn clear_secrets(&mut self) {
+        self.app_password.clear();
+        self.oauth_client_secret.clear();
+        self.manual_access_token.clear();
+    }
 }
 
 impl Default for AccountDraft {
@@ -379,6 +401,12 @@ impl Default for AccountDraft {
             sync_direction: SyncDirection::TwoWay,
             account_profile: AccountProfile::All,
             auto_sync_minutes: 15,
+            apple_id: String::new(),
+            app_password: String::new(),
+            oauth_client_id: String::new(),
+            oauth_client_secret: String::new(),
+            oauth_tenant_id: "common".to_owned(),
+            manual_access_token: String::new(),
         }
     }
 }
@@ -413,6 +441,7 @@ pub struct UiState {
     pub focus_search: bool,
     pub focus_palette: bool,
     pub sync_running: bool,
+    pub oauth_in_progress: Option<String>,
     pub live_status: String,
 
     // Cached snapshots refreshed from Engine
@@ -420,6 +449,7 @@ pub struct UiState {
     pub groups: Vec<ContactGroup>,
     pub smart_filters: Vec<SmartFilter>,
     pub accounts: Vec<AccountConfig>,
+    pub configured_credential_ids: BTreeSet<String>,
     pub duplicates: Vec<DuplicateCluster>,
     pub hygiene: Vec<HygieneIssue>,
     pub dry_run: DryRunPlan,
@@ -463,11 +493,13 @@ impl Default for UiState {
             focus_search: false,
             focus_palette: false,
             sync_running: false,
+            oauth_in_progress: None,
             live_status: "Ready".to_owned(),
             contacts: Vec::new(),
             groups: Vec::new(),
             smart_filters: Vec::new(),
             accounts: Vec::new(),
+            configured_credential_ids: BTreeSet::new(),
             duplicates: Vec::new(),
             hygiene: Vec::new(),
             dry_run: DryRunPlan::default(),

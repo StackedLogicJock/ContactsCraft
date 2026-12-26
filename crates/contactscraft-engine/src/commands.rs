@@ -9,7 +9,7 @@ use contactscraft_core::{
     ContactGroup, ContactProfile, CoreError, DryRunPlan, DuplicateCluster, GroupProviderKind,
     HygieneIssue, HygieneIssueType, MergeFieldOverrides, SmartFilter, TrashedContactView,
 };
-use contactscraft_sync::{SyncCycleReport, SyncError, V1Provider};
+use contactscraft_sync::{ProviderCredentials, SyncCycleReport, SyncError, V1Provider};
 use contactscraft_vcard::{ParsedSignature, VcardError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -201,6 +201,11 @@ pub enum Command {
     RemoveAccount {
         id: String,
     },
+    SaveAccountCredentials {
+        account_id: String,
+        credentials: ProviderCredentials,
+    },
+    ListCredentialStatuses,
     SyncPreview,
     SyncRun {
         #[serde(default)]
@@ -352,6 +357,12 @@ pub enum CommandOutput {
         accounts: Vec<AccountConfig>,
     },
     Account(AccountConfig),
+    CredentialsSaved {
+        account_id: String,
+    },
+    CredentialStatuses {
+        account_ids: Vec<String>,
+    },
     SyncPreview(Box<DryRunPlan>),
     SyncResult(Box<SyncCycleReport>),
     Backups {

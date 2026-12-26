@@ -107,6 +107,8 @@ pub enum ProviderCredentials {
         apple_id: String,
         app_password: String,
     },
+    /// Local OS-managed address book permissions (no stored secret token).
+    LocalOs,
 }
 
 impl ProviderCredentials {
@@ -117,7 +119,7 @@ impl ProviderCredentials {
             Self::OAuth2 { expires_at, .. } => {
                 expires_at.is_some_and(|exp| exp <= now + Duration::seconds(leeway_secs))
             }
-            Self::AppPassword { .. } => false,
+            Self::AppPassword { .. } | Self::LocalOs => false,
         }
     }
 
@@ -126,7 +128,7 @@ impl ProviderCredentials {
     pub fn access_token(&self) -> Option<&str> {
         match self {
             Self::OAuth2 { access_token, .. } => Some(access_token.as_str()),
-            Self::AppPassword { .. } => None,
+            Self::AppPassword { .. } | Self::LocalOs => None,
         }
     }
 }

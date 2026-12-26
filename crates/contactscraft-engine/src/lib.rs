@@ -12,6 +12,7 @@ pub use commands::{
     ActivityEvent, Command, CommandOutput, EngineError, ExportFormat, ExportReport, HealthReport,
     ImportReport, MAX_ACCOUNTS_PER_PROVIDER, MergeExactReport, SignatureReport,
 };
+pub use contactscraft_sync::ProviderCredentials;
 pub use credentials::{CredentialStore, FileCredentialStore, InMemoryCredentialStore};
 pub use engine::Engine;
 pub use sandbox::AutomationRoots;

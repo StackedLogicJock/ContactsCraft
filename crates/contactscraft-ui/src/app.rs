@@ -84,6 +84,11 @@ impl ContactsCraftApp {
         self.state.sync_running = running;
     }
 
+    /// Track the account ID currently awaiting browser OAuth2 sign-in.
+    pub fn set_oauth_in_progress(&mut self, account_id: Option<String>) {
+        self.state.oauth_in_progress = account_id;
+    }
+
     /// Switch sidebar navigation section.
     pub fn set_nav(&mut self, nav: NavSection) {
         if let NavSection::SmartFilter(ref id) = nav
@@ -154,6 +159,11 @@ impl ContactsCraftApp {
             self.engine.dispatch(Command::ListAccounts)
         {
             self.state.accounts = accounts;
+        }
+        if let Ok(CommandOutput::CredentialStatuses { account_ids }) =
+            self.engine.dispatch(Command::ListCredentialStatuses)
+        {
+            self.state.configured_credential_ids = account_ids.into_iter().collect();
         }
         if let Ok(CommandOutput::Duplicates { clusters }) =
             self.engine.dispatch(Command::ScanDuplicates)
@@ -291,6 +301,7 @@ impl ContactsCraftApp {
                 if let Some(m) = out.open_modal {
                     self.open_modal(m);
                 }
+                self.pending_host_actions.extend(out.host_actions);
                 self.run_command_list(out.commands);
             }
             NavSection::Backups => {

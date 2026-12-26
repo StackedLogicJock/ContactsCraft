@@ -347,6 +347,46 @@ fn contact_group_names(contact: &CanonicalContact, groups: &[ContactGroup]) -> V
         .collect()
 }
 
+fn record_skipped_push(
+    contact: &mut CanonicalContact,
+    acc: &AccountConfig,
+    link_key: &str,
+    res: crate::types::PushResult,
+) {
+    let Some(reason) = res.skip_reason else {
+        return;
+    };
+    if let Some(link) = contact.links.get_mut(link_key) {
+        link.read_only = true;
+        link.read_only_reason = Some(reason);
+    } else if !res.remote_id.is_empty() {
+        contact.links.insert(
+            link_key.to_owned(),
+            ProviderLink {
+                provider: acc.provider,
+                remote_id: res.remote_id,
+                etag: res.etag,
+                last_synced_hash: None,
+                last_synced_avatar_hash: None,
+                last_pushed_photo_hash: None,
+                last_pushed_at: None,
+                raw_vcard: res.raw_vcard,
+                read_only: true,
+                read_only_reason: Some(reason),
+                metadata: res.metadata,
+            },
+        );
+    }
+    contact.dirty_providers.retain(|p| {
+        let low = p.to_ascii_lowercase();
+        low != link_key && low != acc.provider.as_key()
+    });
+    contact.create_in_providers.retain(|p| {
+        let low = p.to_ascii_lowercase();
+        low != link_key && low != acc.provider.as_key()
+    });
+}
+
 fn should_push_contact(
     contact: &CanonicalContact,
     account: &AccountConfig,
@@ -537,6 +577,7 @@ impl HubSyncEngine {
                 {
                     Ok(res) if res.skipped => {
                         acc_report.skipped += 1;
+                        record_skipped_push(contact, acc, &link_key, res);
                     }
                     Ok(res) => {
                         let new_hash = compute_contact_hash(contact);

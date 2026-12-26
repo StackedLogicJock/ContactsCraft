@@ -1,0 +1,691 @@
+//! Native macOS `Contacts.framework` connector (`ProviderClient` + `SyncConnector`).
+//!
+//! All `unsafe` Objective-C framework calls are confined strictly to `mod native` inside
+//! this file behind `#[cfg(target_os = "macos")]`, with a `// SAFETY:` comment on every block.
+
+use std::collections::HashSet;
+
+use contactscraft_core::{CanonicalContact, ProviderKind, ProviderLink};
+use contactscraft_sync::{
+    BoxFuture, ProviderClient, ProviderCredentials, PullResult, PushResult, RemoteContactRecord,
+    SyncConnector, SyncError,
+};
+
+/// Connector targeting the local macOS `Contacts.framework` store.
+#[derive(Debug, Clone, Default)]
+pub struct MacOsContactsConnector {
+    enabled_cloud_providers: HashSet<String>,
+}
+
+impl MacOsContactsConnector {
+    /// Construct a connector skipping mirrored containers whose direct cloud provider key
+    /// appears in `enabled_cloud_providers`.
+    #[must_use]
+    pub fn new(enabled_cloud_providers: HashSet<String>) -> Self {
+        let normalized = enabled_cloud_providers
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect();
+        Self {
+            enabled_cloud_providers: normalized,
+        }
+    }
+
+    /// Return the set of direct cloud provider keys whose mirrored containers are skipped.
+    #[must_use]
+    pub fn enabled_cloud_providers(&self) -> &HashSet<String> {
+        &self.enabled_cloud_providers
+    }
+}
+
+impl SyncConnector for MacOsContactsConnector {
+    fn provider(&self) -> ProviderKind {
+        ProviderKind::MacOs
+    }
+
+    fn check_health(&self) -> Result<(), SyncError> {
+        #[cfg(target_os = "macos")]
+        {
+            native::check_authorization()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(SyncError::Unsupported(
+                "Local macOS Contacts is only available on macOS",
+            ))
+        }
+    }
+}
+
+impl ProviderClient for MacOsContactsConnector {
+    fn provider(&self) -> ProviderKind {
+        ProviderKind::MacOs
+    }
+
+    fn pull<'a>(
+        &'a self,
+        _creds: &'a ProviderCredentials,
+        _sync_token: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PullResult, SyncError>> {
+        let enabled = self.enabled_cloud_providers.clone();
+        Box::pin(async move {
+            #[cfg(target_os = "macos")]
+            {
+                tokio::task::spawn_blocking(move || native::pull_blocking(&enabled))
+                    .await
+                    .map_err(|e| SyncError::Io(format!("macOS Contacts worker failed: {e}")))?
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = enabled;
+                Err(SyncError::Unsupported(
+                    "Local macOS Contacts is only available on macOS",
+                ))
+            }
+        })
+    }
+
+    fn push<'a>(
+        &'a self,
+        _creds: &'a ProviderCredentials,
+        contact: &'a CanonicalContact,
+        existing_link: Option<&'a ProviderLink>,
+        _existing_remote: &'a [RemoteContactRecord],
+        _group_names: &'a [String],
+    ) -> BoxFuture<'a, Result<PushResult, SyncError>> {
+        let enabled = self.enabled_cloud_providers.clone();
+        let contact_owned = contact.clone();
+        let existing_id = existing_link.map(|l| l.remote_id.clone());
+        Box::pin(async move {
+            #[cfg(target_os = "macos")]
+            {
+                tokio::task::spawn_blocking(move || {
+                    native::push_blocking(&enabled, &contact_owned, existing_id.as_deref())
+                })
+                .await
+                .map_err(|e| SyncError::Io(format!("macOS Contacts worker failed: {e}")))?
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (enabled, contact_owned, existing_id);
+                Err(SyncError::Unsupported(
+                    "Local macOS Contacts is only available on macOS",
+                ))
+            }
+        })
+    }
+
+    fn delete_contact<'a>(
+        &'a self,
+        _creds: &'a ProviderCredentials,
+        remote_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, SyncError>> {
+        let rid = remote_id.to_owned();
+        Box::pin(async move {
+            #[cfg(target_os = "macos")]
+            {
+                tokio::task::spawn_blocking(move || native::delete_blocking(&rid))
+                    .await
+                    .map_err(|e| SyncError::Io(format!("macOS Contacts worker failed: {e}")))?
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = rid;
+                Err(SyncError::Unsupported(
+                    "Local macOS Contacts is only available on macOS",
+                ))
+            }
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod native {
+    use std::collections::{BTreeMap, HashSet};
+
+    use contactscraft_core::{
+        AddressEntry, CanonicalContact, EmailEntry, PhoneEntry, ProviderKind,
+    };
+    use contactscraft_sync::{PullResult, PushResult, RemoteContactRecord, SyncError};
+    use objc2::AnyThread;
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+    use objc2_contacts::{
+        CNAuthorizationStatus, CNContact, CNContactBirthdayKey, CNContactEmailAddressesKey,
+        CNContactFamilyNameKey, CNContactGivenNameKey, CNContactIdentifierKey,
+        CNContactImageDataAvailableKey, CNContactJobTitleKey, CNContactNicknameKey,
+        CNContactNoteKey, CNContactOrganizationNameKey, CNContactPhoneNumbersKey,
+        CNContactPostalAddressesKey, CNContactStore, CNContactThumbnailImageDataKey, CNContainer,
+        CNEntityType, CNGroup, CNKeyDescriptor, CNLabeledValue, CNMutableContact,
+        CNMutablePostalAddress, CNPhoneNumber, CNPostalAddress, CNSaveRequest,
+    };
+    use objc2_foundation::{NSArray, NSData, NSDateComponents, NSMutableCopying, NSString};
+    use sha2::{Digest, Sha256};
+
+    use crate::policy::{
+        BridgedContainer, ContainerKind, MacOsSaveErrorKind, classify_macos_save_error,
+        container_display_label, select_primary_write_container, should_skip_mirrored_container,
+        skip_reason_label,
+    };
+
+    pub(crate) fn check_authorization() -> Result<(), SyncError> {
+        // SAFETY: Class method on `CNContactStore` is documented thread-safe and takes a plain
+        // `NSInteger` enum value with no borrowed pointers.
+        let status =
+            unsafe { CNContactStore::authorizationStatusForEntityType(CNEntityType::Contacts) };
+        match status {
+            CNAuthorizationStatus::Authorized | CNAuthorizationStatus::Limited => Ok(()),
+            CNAuthorizationStatus::Denied => Err(SyncError::Auth(
+                "macOS Contacts access denied; enable ContactsCraft in System Settings > Privacy & Security > Contacts".to_owned(),
+            )),
+            CNAuthorizationStatus::Restricted => Err(SyncError::Auth(
+                "macOS Contacts access is restricted by system policy".to_owned(),
+            )),
+            _ => Err(SyncError::Auth(
+                "macOS Contacts permission not yet granted; allow ContactsCraft in System Settings > Privacy & Security > Contacts".to_owned(),
+            )),
+        }
+    }
+
+    fn fetch_keys() -> Retained<NSArray<ProtocolObject<dyn CNKeyDescriptor>>> {
+        // SAFETY: All imported `CNContact*Key` extern statics are valid immutable `NSString`
+        // constants owned by Apple's `Contacts.framework`, and `NSString` conforms to
+        // `CNKeyDescriptor`.
+        unsafe {
+            let keys: [&ProtocolObject<dyn CNKeyDescriptor>; 13] = [
+                ProtocolObject::from_ref(CNContactIdentifierKey),
+                ProtocolObject::from_ref(CNContactGivenNameKey),
+                ProtocolObject::from_ref(CNContactFamilyNameKey),
+                ProtocolObject::from_ref(CNContactNicknameKey),
+                ProtocolObject::from_ref(CNContactOrganizationNameKey),
+                ProtocolObject::from_ref(CNContactJobTitleKey),
+                ProtocolObject::from_ref(CNContactEmailAddressesKey),
+                ProtocolObject::from_ref(CNContactPhoneNumbersKey),
+                ProtocolObject::from_ref(CNContactPostalAddressesKey),
+                ProtocolObject::from_ref(CNContactBirthdayKey),
+                ProtocolObject::from_ref(CNContactNoteKey),
+                ProtocolObject::from_ref(CNContactImageDataAvailableKey),
+                ProtocolObject::from_ref(CNContactThumbnailImageDataKey),
+            ];
+            NSArray::from_slice(&keys)
+        }
+    }
+
+    fn list_containers(store: &CNContactStore) -> Result<Vec<BridgedContainer>, SyncError> {
+        // SAFETY: `defaultContainerIdentifier` and `containersMatchingPredicate_error(None)`
+        // are standard read-only methods on `CNContactStore`; returned objects are retained.
+        let (default_id, ns_containers) = unsafe {
+            let def = store.defaultContainerIdentifier().to_string();
+            let list = store
+                .containersMatchingPredicate_error(None)
+                .map_err(|err| SyncError::Io(format!("failed listing containers: {err}")))?;
+            (def, list)
+        };
+
+        let mut out = Vec::with_capacity(ns_containers.count());
+        for c in ns_containers.iter() {
+            out.push(map_container(&c, &default_id));
+        }
+        Ok(out)
+    }
+
+    fn map_container(c: &CNContainer, default_id: &str) -> BridgedContainer {
+        // SAFETY: Reading immutable value properties on a retained `CNContainer`.
+        unsafe {
+            let id = c.identifier().to_string();
+            let name = c.name().to_string();
+            let kind = ContainerKind::from_raw(c.r#type().0);
+            BridgedContainer {
+                is_default: !default_id.is_empty() && id == default_id,
+                id,
+                name,
+                kind,
+            }
+        }
+    }
+
+    fn clean_label(label: Option<Retained<NSString>>, fallback: &str) -> String {
+        let Some(raw) = label else {
+            return fallback.to_owned();
+        };
+        // SAFETY: `localizedStringForLabel:` is a pure class method returning a retained string.
+        let localized = unsafe { CNLabeledValue::<NSString>::localizedStringForLabel(&raw) };
+        let s = localized.to_string();
+        if s.trim().is_empty() {
+            fallback.to_owned()
+        } else {
+            s
+        }
+    }
+
+    fn opt_non_empty(s: String) -> Option<String> {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    fn cn_contact_to_record(c: &CNContact, container: &BridgedContainer) -> RemoteContactRecord {
+        // SAFETY: All accessed keys were requested in `fetch_keys()` when querying `CNContactStore`,
+        // and each returned Objective-C object is retained by `objc2`.
+        unsafe {
+            let remote_id = c.identifier().to_string();
+            let first_name = c.givenName().to_string();
+            let last_name = c.familyName().to_string();
+            let nick_name = opt_non_empty(c.nickname().to_string());
+            let company = opt_non_empty(c.organizationName().to_string());
+            let title = opt_non_empty(c.jobTitle().to_string());
+            let notes = opt_non_empty(c.note().to_string());
+
+            let emails: Vec<EmailEntry> = c
+                .emailAddresses()
+                .iter()
+                .filter_map(|item| {
+                    let email = item.value().to_string();
+                    (!email.trim().is_empty()).then(|| EmailEntry {
+                        label: clean_label(item.label(), "Other"),
+                        email: email.trim().to_owned(),
+                    })
+                })
+                .collect();
+
+            let phones: Vec<PhoneEntry> = c
+                .phoneNumbers()
+                .iter()
+                .filter_map(|item| {
+                    let number = item.value().stringValue().to_string();
+                    (!number.trim().is_empty()).then(|| PhoneEntry {
+                        label: clean_label(item.label(), "Mobile"),
+                        number: number.trim().to_owned(),
+                        country_code: None,
+                    })
+                })
+                .collect();
+
+            let addresses: Vec<AddressEntry> = c
+                .postalAddresses()
+                .iter()
+                .map(|item| {
+                    let addr = item.value();
+                    AddressEntry {
+                        label: clean_label(item.label(), "Home"),
+                        street: opt_non_empty(addr.street().to_string()),
+                        city: opt_non_empty(addr.city().to_string()),
+                        state: opt_non_empty(addr.state().to_string()),
+                        zip: opt_non_empty(addr.postalCode().to_string()),
+                        country: opt_non_empty(addr.country().to_string()),
+                        formatted: None,
+                    }
+                })
+                .collect();
+
+            let birthday = c.birthday().and_then(|dc| {
+                let m = dc.month();
+                let d = dc.day();
+                let y = dc.year();
+                if (1..=12).contains(&m) && (1..=31).contains(&d) {
+                    if (1..=9999).contains(&y) {
+                        Some(format!("{y:04}-{m:02}-{d:02}"))
+                    } else {
+                        Some(format!("--{m:02}-{d:02}"))
+                    }
+                } else {
+                    None
+                }
+            });
+
+            let (avatar_bytes, avatar_hash) = if c.imageDataAvailable() {
+                c.thumbnailImageData()
+                    .map(|data| {
+                        let bytes = data.to_vec();
+                        let hash = hex::encode(Sha256::digest(&bytes));
+                        (Some(bytes), Some(hash))
+                    })
+                    .unwrap_or((None, None))
+            } else {
+                (None, None)
+            };
+
+            let mut metadata = BTreeMap::new();
+            metadata.insert("container_id".to_owned(), container.id.clone());
+            metadata.insert(
+                "container_label".to_owned(),
+                container_display_label(container),
+            );
+
+            RemoteContactRecord {
+                provider: Some(ProviderKind::MacOs),
+                remote_id,
+                etag: None,
+                deleted: false,
+                first_name,
+                last_name,
+                nick_name,
+                company,
+                title,
+                emails,
+                phones,
+                addresses,
+                birthday,
+                notes,
+                group_refs: Vec::new(),
+                raw_vcard: None,
+                avatar_bytes,
+                avatar_hash,
+                updated_at: None,
+                metadata,
+            }
+        }
+    }
+
+    pub(crate) fn pull_blocking(
+        enabled_cloud_providers: &HashSet<String>,
+    ) -> Result<PullResult, SyncError> {
+        check_authorization()?;
+        // SAFETY: `CNContactStore::new()` allocates a thread-safe store handle.
+        let store = unsafe { CNContactStore::new() };
+        let containers = list_containers(&store)?;
+        let keys = fetch_keys();
+
+        let mut records = Vec::new();
+        for container in &containers {
+            if should_skip_mirrored_container(container, enabled_cloud_providers) {
+                continue;
+            }
+            let ns_id = NSString::from_str(&container.id);
+            // SAFETY: Valid `NSString` container identifier and retained key descriptor array.
+            let fetched = unsafe {
+                let pred = CNContact::predicateForContactsInContainerWithIdentifier(&ns_id);
+                store.unifiedContactsMatchingPredicate_keysToFetch_error(&pred, &keys)
+            };
+            if let Ok(list) = fetched {
+                for contact in list.iter() {
+                    records.push(cn_contact_to_record(&contact, container));
+                }
+            }
+        }
+
+        // SAFETY: `groupsMatchingPredicate_error(None)` reads all groups without mutating state.
+        let groups = unsafe {
+            store
+                .groupsMatchingPredicate_error(None)
+                .map(|arr| {
+                    arr.iter()
+                        .map(
+                            |g: Retained<CNGroup>| contactscraft_sync::RemoteGroupRecord {
+                                remote_id: g.identifier().to_string(),
+                                name: g.name().to_string(),
+                                member_remote_ids: Vec::new(),
+                            },
+                        )
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        Ok(PullResult {
+            records,
+            deleted_remote_ids: Vec::new(),
+            next_sync_token: None,
+            groups,
+        })
+    }
+
+    fn apply_fields(mutable: &CNMutableContact, contact: &CanonicalContact) {
+        // SAFETY: `mutable` is a freshly allocated or exclusively owned `CNMutableContact`
+        // accessed on a single thread; all setters copy their `NSString` / `NSArray` arguments.
+        unsafe {
+            mutable.setGivenName(&NSString::from_str(&contact.first_name));
+            mutable.setFamilyName(&NSString::from_str(&contact.last_name));
+            mutable.setNickname(&NSString::from_str(
+                contact.nick_name.as_deref().unwrap_or(""),
+            ));
+            mutable.setOrganizationName(&NSString::from_str(
+                contact.company.as_deref().unwrap_or(""),
+            ));
+            mutable.setJobTitle(&NSString::from_str(contact.title.as_deref().unwrap_or("")));
+            mutable.setNote(&NSString::from_str(contact.notes.as_deref().unwrap_or("")));
+
+            let emails: Vec<Retained<CNLabeledValue<NSString>>> = contact
+                .emails
+                .iter()
+                .map(|e| {
+                    let lbl = NSString::from_str(&e.label);
+                    let val = NSString::from_str(&e.email);
+                    CNLabeledValue::labeledValueWithLabel_value(Some(&lbl), &*val)
+                })
+                .collect();
+            let email_arr = NSArray::from_retained_slice(&emails);
+            mutable.setEmailAddresses(&email_arr);
+
+            let phones: Vec<Retained<CNLabeledValue<CNPhoneNumber>>> = contact
+                .phones
+                .iter()
+                .map(|p| {
+                    let lbl = NSString::from_str(&p.label);
+                    let num = CNPhoneNumber::initWithStringValue(
+                        CNPhoneNumber::alloc(),
+                        &NSString::from_str(&p.number),
+                    );
+                    CNLabeledValue::labeledValueWithLabel_value(Some(&lbl), &*num)
+                })
+                .collect();
+            let phone_arr = NSArray::from_retained_slice(&phones);
+            mutable.setPhoneNumbers(&phone_arr);
+
+            let addrs: Vec<Retained<CNLabeledValue<CNPostalAddress>>> = contact
+                .addresses
+                .iter()
+                .map(|a| {
+                    let pa = CNMutablePostalAddress::new();
+                    pa.setStreet(&NSString::from_str(a.street.as_deref().unwrap_or("")));
+                    pa.setCity(&NSString::from_str(a.city.as_deref().unwrap_or("")));
+                    pa.setState(&NSString::from_str(a.state.as_deref().unwrap_or("")));
+                    pa.setPostalCode(&NSString::from_str(a.zip.as_deref().unwrap_or("")));
+                    pa.setCountry(&NSString::from_str(a.country.as_deref().unwrap_or("")));
+                    let lbl = NSString::from_str(&a.label);
+                    let immutable: Retained<CNPostalAddress> = Retained::into_super(pa);
+                    CNLabeledValue::labeledValueWithLabel_value(Some(&lbl), &*immutable)
+                })
+                .collect();
+            let addr_arr = NSArray::from_retained_slice(&addrs);
+            mutable.setPostalAddresses(&addr_arr);
+
+            if let Some(bday) = contact.birthday.as_deref()
+                && let Some(dc) = parse_birthday_components(bday)
+            {
+                mutable.setBirthday(Some(&dc));
+            }
+
+            if let Some(bytes) = contact.avatar_bytes.as_deref() {
+                let data = NSData::with_bytes(bytes);
+                mutable.setImageData(Some(&data));
+            }
+        }
+    }
+
+    fn parse_birthday_components(bday: &str) -> Option<Retained<NSDateComponents>> {
+        let parts: Vec<&str> = bday.split('-').collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        let year = parts[0].parse::<isize>().ok()?;
+        let month = parts[1].parse::<isize>().ok()?;
+        let day = parts[2].parse::<isize>().ok()?;
+        if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+            return None;
+        }
+        let dc = NSDateComponents::new();
+        dc.setYear(year);
+        dc.setMonth(month);
+        dc.setDay(day);
+        Some(dc)
+    }
+
+    fn map_save_error_to_push(
+        remote_id: String,
+        domain: &str,
+        code: i64,
+        msg: String,
+    ) -> Result<PushResult, SyncError> {
+        let kind = classify_macos_save_error(domain, code);
+        if let Some(reason) = skip_reason_label(kind) {
+            return Ok(PushResult {
+                remote_id,
+                etag: None,
+                raw_vcard: None,
+                conflict: false,
+                synced_avatar_hash: None,
+                skipped: true,
+                skip_reason: Some(reason.to_owned()),
+                metadata: BTreeMap::new(),
+            });
+        }
+        Err(SyncError::Io(format!(
+            "macOS Contacts save failed ({domain} {code}): {msg}"
+        )))
+    }
+
+    pub(crate) fn push_blocking(
+        enabled_cloud_providers: &HashSet<String>,
+        contact: &CanonicalContact,
+        existing_id: Option<&str>,
+    ) -> Result<PushResult, SyncError> {
+        check_authorization()?;
+        // SAFETY: `CNContactStore::new()` allocates a thread-safe store handle.
+        let store = unsafe { CNContactStore::new() };
+        let keys = fetch_keys();
+
+        if let Some(rid) = existing_id.filter(|s| !s.is_empty()) {
+            let ns_id = NSString::from_str(rid);
+            // SAFETY: Valid identifier string and key descriptors.
+            let found =
+                unsafe { store.unifiedContactWithIdentifier_keysToFetch_error(&ns_id, &keys) };
+            if let Ok(existing) = found {
+                let mutable: Retained<CNMutableContact> = existing.mutableCopy();
+                apply_fields(&mutable, contact);
+                // SAFETY: `CNSaveRequest` owns the queued update until `executeSaveRequest_error`.
+                let res = unsafe {
+                    let req = CNSaveRequest::new();
+                    req.updateContact(&mutable);
+                    store.executeSaveRequest_error(&req)
+                };
+                return match res {
+                    Ok(()) => Ok(PushResult {
+                        remote_id: rid.to_owned(),
+                        etag: None,
+                        raw_vcard: None,
+                        conflict: false,
+                        synced_avatar_hash: contact.avatar_hash.clone(),
+                        skipped: false,
+                        skip_reason: None,
+                        metadata: BTreeMap::new(),
+                    }),
+                    Err(err) => {
+                        let domain = err.domain().to_string();
+                        let code = err.code() as i64;
+                        map_save_error_to_push(rid.to_owned(), &domain, code, err.to_string())
+                    }
+                };
+            }
+        }
+
+        let containers = list_containers(&store)?;
+        let Some(target) = select_primary_write_container(&containers, enabled_cloud_providers)
+        else {
+            return Ok(PushResult {
+                remote_id: String::new(),
+                etag: None,
+                raw_vcard: None,
+                conflict: false,
+                synced_avatar_hash: None,
+                skipped: true,
+                skip_reason: Some("no_writable_primary_container".to_owned()),
+                metadata: BTreeMap::new(),
+            });
+        };
+
+        // SAFETY: Allocates an unattached `CNMutableContact`, populates it, and saves into an
+        // explicit verified primary container identifier (never `None`).
+        let (res, new_id) = unsafe {
+            let mutable = CNMutableContact::new();
+            apply_fields(&mutable, contact);
+            let req = CNSaveRequest::new();
+            let ns_container = NSString::from_str(&target.id);
+            req.addContact_toContainerWithIdentifier(&mutable, Some(&ns_container));
+            let save_res = store.executeSaveRequest_error(&req);
+            let id = mutable.identifier().to_string();
+            (save_res, id)
+        };
+        match res {
+            Ok(()) => {
+                let mut metadata = BTreeMap::new();
+                metadata.insert("container_id".to_owned(), target.id.clone());
+                metadata.insert(
+                    "container_label".to_owned(),
+                    container_display_label(&target),
+                );
+                Ok(PushResult {
+                    remote_id: new_id,
+                    etag: None,
+                    raw_vcard: None,
+                    conflict: false,
+                    synced_avatar_hash: contact.avatar_hash.clone(),
+                    skipped: false,
+                    skip_reason: None,
+                    metadata,
+                })
+            }
+            Err(err) => {
+                let domain = err.domain().to_string();
+                let code = err.code() as i64;
+                map_save_error_to_push(String::new(), &domain, code, err.to_string())
+            }
+        }
+    }
+
+    pub(crate) fn delete_blocking(remote_id: &str) -> Result<bool, SyncError> {
+        check_authorization()?;
+        // SAFETY: `CNContactStore::new()` allocates a thread-safe store handle.
+        let store = unsafe { CNContactStore::new() };
+        let keys = fetch_keys();
+        let ns_id = NSString::from_str(remote_id);
+        // SAFETY: Valid identifier string and key descriptors.
+        let found = unsafe { store.unifiedContactWithIdentifier_keysToFetch_error(&ns_id, &keys) };
+        let existing = match found {
+            Ok(c) => c,
+            Err(err) => {
+                let domain = err.domain().to_string();
+                let code = err.code() as i64;
+                if classify_macos_save_error(&domain, code) == MacOsSaveErrorKind::RecordNotFound {
+                    return Ok(true);
+                }
+                return Err(SyncError::Io(format!(
+                    "macOS Contacts fetch for delete failed ({domain} {code}): {err}"
+                )));
+            }
+        };
+        let mutable: Retained<CNMutableContact> = existing.mutableCopy();
+        // SAFETY: `CNSaveRequest` owns the queued delete until `executeSaveRequest_error`.
+        let res = unsafe {
+            let req = CNSaveRequest::new();
+            req.deleteContact(&mutable);
+            store.executeSaveRequest_error(&req)
+        };
+        match res {
+            Ok(()) => Ok(true),
+            Err(err) => {
+                let domain = err.domain().to_string();
+                let code = err.code() as i64;
+                match classify_macos_save_error(&domain, code) {
+                    MacOsSaveErrorKind::RecordNotFound => Ok(true),
+                    MacOsSaveErrorKind::SkippedReadOnly
+                    | MacOsSaveErrorKind::ReadOnlyContainer
+                    | MacOsSaveErrorKind::MirroredOrFaultingContainer => Ok(false),
+                    MacOsSaveErrorKind::Other => Err(SyncError::Io(format!(
+                        "macOS Contacts delete failed ({domain} {code}): {err}"
+                    ))),
+                }
+            }
+        }
+    }
+}

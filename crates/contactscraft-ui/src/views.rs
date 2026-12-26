@@ -1,19 +1,32 @@
 //! Secondary workspace views: Sync Sources, Backups, 90-Day Trash, and Activity Log.
 
-use contactscraft_core::{AccountProfile, BackupProvider, BackupReason, SyncDirection};
+use contactscraft_core::{
+    AccountProfile, BackupProvider, BackupReason, ProviderKind, SyncDirection,
+};
 use contactscraft_engine::Command;
 use egui::{ComboBox, RichText, ScrollArea, Ui};
 use uuid::Uuid;
 
 use crate::i18n::Catalog;
-use crate::state::{ActiveModal, UiState};
+use crate::state::{ActiveModal, HostAction, UiState};
 use crate::theme::ThemePalette;
 
 /// Output emitted by secondary views.
 #[derive(Default)]
 pub struct ViewOutput {
     pub commands: Vec<Command>,
+    pub host_actions: Vec<HostAction>,
     pub open_modal: Option<ActiveModal>,
+}
+
+fn account_provider_badge(provider: ProviderKind, catalog: &Catalog) -> &str {
+    match provider {
+        ProviderKind::Google => catalog.tr("Google Contacts"),
+        ProviderKind::ICloud => catalog.tr("Apple iCloud CardDAV"),
+        ProviderKind::M365 => catalog.tr("Microsoft 365"),
+        ProviderKind::MacOs => catalog.tr("macOS (Local)"),
+        ProviderKind::Local => "Local",
+    }
 }
 
 /// Render Sync Sources account management view.
@@ -34,8 +47,11 @@ pub fn render_sync_sources(
 
     if state.accounts.is_empty() {
         ui.label(
-            RichText::new("No sync accounts connected yet. Add Google, Apple iCloud CardDAV, or Microsoft 365.")
-                .color(palette.text_muted),
+            RichText::new(
+                "No sync accounts connected yet. Add Google, Apple iCloud CardDAV, \
+                 Microsoft 365, or Local macOS Contacts.",
+            )
+            .color(palette.text_muted),
         );
         return out;
     }
@@ -44,16 +60,42 @@ pub fn render_sync_sources(
         for acc in &state.accounts {
             let mut updated = acc.clone();
             let mut changed = false;
+            let is_connected = acc.provider == ProviderKind::MacOs
+                || state.configured_credential_ids.contains(&acc.id);
             ui.group(|ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&acc.name).strong());
                     ui.label(
-                        RichText::new(format!("[{}]", acc.provider.as_key()))
-                            .small()
-                            .color(palette.accent_text),
+                        RichText::new(format!(
+                            "[{}]",
+                            account_provider_badge(acc.provider, catalog)
+                        ))
+                        .small()
+                        .color(palette.accent_text),
                     );
+                    if is_connected {
+                        ui.label(
+                            RichText::new(catalog.tr("Connected"))
+                                .small()
+                                .color(palette.good),
+                        );
+                    } else if state.oauth_in_progress.as_deref() == Some(acc.id.as_str()) {
+                        ui.label(RichText::new("Signing in...").small().color(palette.warn));
+                    } else {
+                        ui.label(
+                            RichText::new(catalog.tr("Not connected"))
+                                .small()
+                                .color(palette.warn),
+                        );
+                    }
                     if ui.checkbox(&mut updated.enabled, "Enabled").changed() {
                         changed = true;
+                    }
+                    if ui.button(catalog.tr("Sync Now")).clicked() {
+                        out.host_actions.push(HostAction::TriggerSync {
+                            provider: Some(acc.id.clone()),
+                            force: false,
+                        });
                     }
                     if ui.button("Remove").clicked() {
                         out.commands

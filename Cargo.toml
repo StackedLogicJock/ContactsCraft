@@ -4,6 +4,7 @@ members = [
     "crates/contactscraft-vcard",
     "crates/contactscraft-core",
     "crates/contactscraft-sync",
+    "crates/contactscraft-macos",
     "crates/contactscraft-engine",
     "crates/contactscraft-ui",
     "apps/contactscraft",
@@ -38,6 +39,7 @@ dbg_macro = "warn"
 contactscraft-vcard = { path = "crates/contactscraft-vcard" }
 contactscraft-core = { path = "crates/contactscraft-core" }
 contactscraft-sync = { path = "crates/contactscraft-sync" }
+contactscraft-macos = { path = "crates/contactscraft-macos" }
 contactscraft-engine = { path = "crates/contactscraft-engine" }
 contactscraft-ui = { path = "crates/contactscraft-ui" }
 
@@ -52,6 +54,7 @@ craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "0b4a2d362ef
 
 # Foundation crates
 base64 = "0.23"
+block2 = "0.6"
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "7"
@@ -59,6 +62,9 @@ eframe = { version = "0.37", default-features = false, features = ["default_font
 egui = { version = "0.37", default-features = false }
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+objc2 = "0.6"
+objc2-contacts = "0.3.2"
+objc2-foundation = "0.3.2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 rfd = "0.17"
