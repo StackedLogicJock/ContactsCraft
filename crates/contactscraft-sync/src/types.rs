@@ -262,4 +262,17 @@ pub trait ProviderClient: Send + Sync {
     ) -> BoxFuture<'a, Result<bool, SyncError>> {
         Box::pin(async { Ok(true) })
     }
+
+    /// Create or update a group/label and synchronize its member remote IDs.
+    /// Returns `Ok(Some(remote_id))` when the provider returns or confirms a remote ID.
+    fn push_group<'a>(
+        &'a self,
+        _creds: &'a ProviderCredentials,
+        _group_id: &'a str,
+        _name: &'a str,
+        _existing_remote_id: Option<&'a str>,
+        _member_remote_ids: &'a [String],
+    ) -> BoxFuture<'a, Result<Option<String>, SyncError>> {
+        Box::pin(async { Ok(None) })
+    }
 }

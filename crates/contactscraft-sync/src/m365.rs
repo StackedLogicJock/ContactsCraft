@@ -2,6 +2,7 @@
 //! and pre-create duplicate consolidation).
 
 use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
 
 use chrono::DateTime;
 use contactscraft_core::{
@@ -10,7 +11,8 @@ use contactscraft_core::{
 };
 use serde_json::{Value, json};
 
-use crate::photo::prepare_m365_photo_jpeg;
+use crate::oauth::build_sync_http_client;
+use crate::photo::{compute_photo_sha256, prepare_m365_photo_jpeg};
 use crate::types::{
     BoxFuture, ProviderClient, ProviderCredentials, PullResult, PushResult, RemoteContactRecord,
     RemoteGroupRecord, SyncError,
@@ -172,6 +174,13 @@ pub fn graph_json_to_record(item: &Value) -> Option<RemoteContactRecord> {
         })
         .unwrap_or_default();
 
+    let birthday = item
+        .get("birthday")
+        .and_then(Value::as_str)
+        .and_then(|s| s.get(..10))
+        .filter(|s| s.len() == 10 && s.contains('-'))
+        .map(str::to_owned);
+
     let updated_at = item
         .get("lastModifiedDateTime")
         .and_then(Value::as_str)
@@ -191,6 +200,7 @@ pub fn graph_json_to_record(item: &Value) -> Option<RemoteContactRecord> {
         emails,
         phones,
         addresses,
+        birthday,
         notes,
         group_refs,
         updated_at,
@@ -198,26 +208,40 @@ pub fn graph_json_to_record(item: &Value) -> Option<RemoteContactRecord> {
     })
 }
 
+/// Percent-encode a Graph contact ID for safe interpolation inside a URL path segment.
+fn encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        let safe = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if safe {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 /// Serialize a `CanonicalContact` and its unified group names into a Microsoft Graph contact JSON body.
 #[must_use]
 pub fn canonical_to_graph_payload(contact: &CanonicalContact, group_names: &[String]) -> Value {
-    let mobile = contact
-        .phones
-        .iter()
-        .find(|p| p.label.eq_ignore_ascii_case("mobile"))
-        .map(|p| normalize_phone_e164(&p.number, p.country_code.as_deref()));
-    let business: Vec<String> = contact
-        .phones
-        .iter()
-        .filter(|p| p.label.eq_ignore_ascii_case("work"))
-        .map(|p| normalize_phone_e164(&p.number, p.country_code.as_deref()))
-        .collect();
-    let home: Vec<String> = contact
-        .phones
-        .iter()
-        .filter(|p| p.label.eq_ignore_ascii_case("home"))
-        .map(|p| normalize_phone_e164(&p.number, p.country_code.as_deref()))
-        .collect();
+    let mut mobile: Option<String> = None;
+    let mut business: Vec<String> = Vec::new();
+    let mut home: Vec<String> = Vec::new();
+
+    for p in &contact.phones {
+        let e164 = normalize_phone_e164(&p.number, p.country_code.as_deref());
+        let label = p.label.trim().to_ascii_lowercase();
+        if label == "mobile" && mobile.is_none() {
+            mobile = Some(e164);
+        } else if label == "home" && home.len() < 2 {
+            home.push(e164);
+        } else if business.len() < 2 {
+            business.push(e164);
+        } else if home.len() < 2 {
+            home.push(e164);
+        }
+    }
 
     let display = format!("{} {}", contact.first_name.trim(), contact.last_name.trim())
         .trim()
@@ -240,6 +264,12 @@ pub fn canonical_to_graph_payload(contact: &CanonicalContact, group_names: &[Str
     });
     if let Some(m) = mobile {
         body["mobilePhone"] = json!(m);
+    }
+    if let Some(bday) = contact.birthday.as_deref()
+        && bday.len() == 10
+        && !bday.starts_with("--")
+    {
+        body["birthday"] = json!(format!("{bday}T00:00:00Z"));
     }
     if let Some(addr) = contact.addresses.first() {
         let field = if addr.label.eq_ignore_ascii_case("home") {
@@ -316,7 +346,7 @@ impl M365Connector {
     #[must_use]
     pub fn new(api_base: &str) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: build_sync_http_client(),
             api_base: api_base.trim_end_matches('/').to_owned(),
         }
     }
@@ -328,28 +358,82 @@ impl M365Connector {
             .ok_or_else(|| SyncError::Auth("M365 connector requires OAuth2 token".to_owned()))
     }
 
-    /// Pull all contacts following `@odata.nextLink` and derive groups from `categories`.
+    async fn send_with_backoff(
+        &self,
+        make_req: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, SyncError> {
+        const BACKOFF_MS: [u64; 3] = [1_000, 3_000, 8_000];
+        let mut attempt = 0usize;
+        loop {
+            let resp = make_req()
+                .send()
+                .await
+                .map_err(|e| SyncError::Http(e.to_string()))?;
+            if resp.status().as_u16() == 429 && attempt < BACKOFF_MS.len() {
+                let retry_ms = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|secs| secs.clamp(1, 120) * 1000)
+                    .unwrap_or(BACKOFF_MS[attempt]);
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(retry_ms)).await;
+                continue;
+            }
+            return Ok(resp);
+        }
+    }
+
+    async fn download_photo(&self, token: &str, encoded_id: &str) -> Option<Vec<u8>> {
+        let url = format!("{}/me/contacts/{encoded_id}/photo/$value", self.api_base);
+        let resp = self.client.get(&url).bearer_auth(token).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        (!bytes.is_empty()).then(|| bytes.to_vec())
+    }
+
+    /// Pull contacts via `/me/contacts/delta` (falling back to `/me/contacts?$top=100` if delta
+    /// returns 404/405), tracking `@removed` deletions and `@odata.deltaLink`.
     pub async fn pull_contacts(
         &self,
         creds: &ProviderCredentials,
     ) -> Result<PullResult, SyncError> {
+        self.pull_contacts_with_token(creds, None).await
+    }
+
+    /// Incremental variant of `pull_contacts` accepting a prior `@odata.deltaLink`.
+    pub async fn pull_contacts_with_token(
+        &self,
+        creds: &ProviderCredentials,
+        sync_token: Option<&str>,
+    ) -> Result<PullResult, SyncError> {
         let token = Self::bearer(creds)?;
-        let mut next_url = Some(format!("{}/me/contacts?$top=100", self.api_base));
+        let mut next_url = match sync_token.filter(|s| s.starts_with("http")) {
+            Some(delta) => Some(delta.to_owned()),
+            None => Some(format!("{}/me/contacts/delta", self.api_base)),
+        };
+        let mut tried_fallback = false;
+        let mut next_sync_token: Option<String> = None;
+        let mut deleted_remote_ids = Vec::new();
         let mut records = Vec::new();
         let mut group_members: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
         while let Some(url) = next_url {
             let resp = self
-                .client
-                .get(&url)
-                .bearer_auth(token)
-                .send()
-                .await
-                .map_err(|e| SyncError::Http(e.to_string()))?;
+                .send_with_backoff(|| self.client.get(&url).bearer_auth(token))
+                .await?;
+            let status = resp.status().as_u16();
+            if matches!(status, 404 | 405) && !tried_fallback && url.contains("/delta") {
+                tried_fallback = true;
+                next_url = Some(format!("{}/me/contacts?$top=100", self.api_base));
+                continue;
+            }
             if !resp.status().is_success() {
                 return Err(SyncError::Http(format!(
-                    "M365 GET /me/contacts HTTP {}",
-                    resp.status().as_u16()
+                    "M365 GET /me/contacts HTTP {status}"
                 )));
             }
             let body: Value = resp
@@ -358,7 +442,18 @@ impl M365Connector {
                 .map_err(|e| SyncError::Http(e.to_string()))?;
             if let Some(items) = body.get("value").and_then(Value::as_array) {
                 for item in items {
-                    if let Some(rec) = graph_json_to_record(item) {
+                    if item.get("@removed").is_some() {
+                        if let Some(rid) = item.get("id").and_then(Value::as_str) {
+                            deleted_remote_ids.push(rid.to_owned());
+                        }
+                        continue;
+                    }
+                    if let Some(mut rec) = graph_json_to_record(item) {
+                        let encoded = encode_path_segment(&rec.remote_id);
+                        if let Some(bytes) = self.download_photo(token, &encoded).await {
+                            rec.avatar_hash = Some(compute_photo_sha256(&bytes));
+                            rec.avatar_bytes = Some(bytes);
+                        }
                         for cat in &rec.group_refs {
                             group_members
                                 .entry(cat.clone())
@@ -368,6 +463,9 @@ impl M365Connector {
                         records.push(rec);
                     }
                 }
+            }
+            if let Some(delta_link) = body.get("@odata.deltaLink").and_then(Value::as_str) {
+                next_sync_token = Some(delta_link.to_owned());
             }
             next_url = body
                 .get("@odata.nextLink")
@@ -386,8 +484,8 @@ impl M365Connector {
 
         Ok(PullResult {
             records,
-            deleted_remote_ids: Vec::new(),
-            next_sync_token: None,
+            deleted_remote_ids,
+            next_sync_token,
             groups,
         })
     }
@@ -410,15 +508,11 @@ impl M365Connector {
             .or_else(|| find_existing_m365_match(contact, existing_remote));
 
         let (remote_id, etag) = if let Some(id) = target_id {
-            let url = format!("{}/me/contacts/{id}", self.api_base);
+            let encoded = encode_path_segment(&id);
+            let url = format!("{}/me/contacts/{encoded}", self.api_base);
             let resp = self
-                .client
-                .patch(&url)
-                .bearer_auth(token)
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|e| SyncError::Http(e.to_string()))?;
+                .send_with_backoff(|| self.client.patch(&url).bearer_auth(token).json(&payload))
+                .await?;
             if !resp.status().is_success() {
                 return Err(SyncError::Http(format!(
                     "M365 PATCH /me/contacts HTTP {}",
@@ -468,16 +562,17 @@ impl M365Connector {
             && contact.avatar_hash.as_deref() != synced_avatar_hash.as_deref()
         {
             let jpeg = prepare_m365_photo_jpeg(raw_photo)?;
-            let photo_url = format!("{}/me/contacts/{remote_id}/photo/$value", self.api_base);
+            let encoded = encode_path_segment(&remote_id);
+            let photo_url = format!("{}/me/contacts/{encoded}/photo/$value", self.api_base);
             let resp = self
-                .client
-                .put(&photo_url)
-                .bearer_auth(token)
-                .header("Content-Type", "image/jpeg")
-                .body(jpeg)
-                .send()
-                .await
-                .map_err(|e| SyncError::Http(e.to_string()))?;
+                .send_with_backoff(|| {
+                    self.client
+                        .put(&photo_url)
+                        .bearer_auth(token)
+                        .header("Content-Type", "image/jpeg")
+                        .body(jpeg.clone())
+                })
+                .await?;
             if !resp.status().is_success() {
                 return Err(SyncError::Http(format!(
                     "M365 photo upload HTTP {}",
@@ -506,14 +601,11 @@ impl M365Connector {
         remote_id: &str,
     ) -> Result<bool, SyncError> {
         let token = Self::bearer(creds)?;
-        let url = format!("{}/me/contacts/{remote_id}", self.api_base);
+        let encoded = encode_path_segment(remote_id);
+        let url = format!("{}/me/contacts/{encoded}", self.api_base);
         let resp = self
-            .client
-            .delete(&url)
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|e| SyncError::Http(e.to_string()))?;
+            .send_with_backoff(|| self.client.delete(&url).bearer_auth(token))
+            .await?;
         let code = resp.status().as_u16();
         if resp.status().is_success() || code == 404 {
             Ok(true)
@@ -533,9 +625,9 @@ impl ProviderClient for M365Connector {
     fn pull<'a>(
         &'a self,
         creds: &'a ProviderCredentials,
-        _sync_token: Option<&'a str>,
+        sync_token: Option<&'a str>,
     ) -> BoxFuture<'a, Result<PullResult, SyncError>> {
-        Box::pin(self.pull_contacts(creds))
+        Box::pin(self.pull_contacts_with_token(creds, sync_token))
     }
 
     fn push<'a>(

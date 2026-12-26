@@ -110,7 +110,34 @@ impl BackgroundSyncHandle {
                             last_auto_sync = Some(Utc::now());
                         }
                         Ok(BackgroundSyncCommand::StartOAuth(params)) => {
-                            run_oauth_once(&rt, &creds_path, params, &evt_tx, &egui_ctx);
+                            let oauth_creds_path = creds_path.clone();
+                            let oauth_evt_tx = evt_tx.clone();
+                            let oauth_egui_ctx = egui_ctx.clone();
+                            let _ = thread::Builder::new()
+                                .name("contactscraft-oauth".to_owned())
+                                .spawn(move || {
+                                    let Ok(oauth_rt) =
+                                        tokio::runtime::Builder::new_current_thread()
+                                            .enable_all()
+                                            .build()
+                                    else {
+                                        emit_event(
+                                            &oauth_evt_tx,
+                                            &oauth_egui_ctx,
+                                            BackgroundSyncEvent::OAuthFailed(
+                                                "failed starting OAuth runtime".to_owned(),
+                                            ),
+                                        );
+                                        return;
+                                    };
+                                    run_oauth_once(
+                                        &oauth_rt,
+                                        &oauth_creds_path,
+                                        params,
+                                        &oauth_evt_tx,
+                                        &oauth_egui_ctx,
+                                    );
+                                });
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if is_auto_sync_due(&db_path, &backup_dir, &creds_path, last_auto_sync)

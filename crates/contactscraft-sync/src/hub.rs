@@ -8,8 +8,9 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use contactscraft_core::{
     AccountConfig, CanonicalContact, ContactGroup, DeletedContactTombstone, DeletedGroupTombstone,
-    ProviderKind, ProviderLink, check_mass_deletion_guard, compute_contact_content_hash,
-    compute_contact_hash, contact_matches_account_scope, normalize_email, phone_match_keys,
+    GroupOrigin, GroupProviderKind, ProviderKind, ProviderLink, check_mass_deletion_guard,
+    compute_contact_content_hash, compute_contact_hash, contact_matches_account_scope,
+    normalize_email, phone_match_keys,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -224,7 +225,116 @@ fn merge_remote_record(
     if let Some(ts) = rec.updated_at {
         target.updated_at = Some(ts);
     }
+    if rec.avatar_bytes.is_some() {
+        target.avatar_bytes = rec.avatar_bytes.clone();
+        target.avatar_hash = rec.avatar_hash.clone();
+    }
     true
+}
+
+const fn group_provider_for(provider: ProviderKind) -> GroupProviderKind {
+    match provider {
+        ProviderKind::Google => GroupProviderKind::Google,
+        ProviderKind::ICloud => GroupProviderKind::ICloud,
+        ProviderKind::M365 => GroupProviderKind::M365,
+        ProviderKind::MacOs => GroupProviderKind::MacOs,
+        ProviderKind::Local => GroupProviderKind::Local,
+    }
+}
+
+fn group_matches_account(group: &ContactGroup, provider: ProviderKind) -> bool {
+    group.provider == GroupProviderKind::All || group.provider == group_provider_for(provider)
+}
+
+fn reconcile_pulled_groups(state: &mut HubState, account: &AccountConfig, pull: &PullResult) {
+    if pull.groups.is_empty() {
+        return;
+    }
+    let link_key = account.id.trim().to_ascii_lowercase();
+    for rg in &pull.groups {
+        let name_low = rg.name.trim().to_ascii_lowercase();
+        let group_idx = if let Some(idx) = state
+            .groups
+            .iter()
+            .position(|g| g.remote_ids.get(&link_key) == Some(&rg.remote_id))
+        {
+            idx
+        } else if let Some(idx) = state
+            .groups
+            .iter()
+            .position(|g| g.name.trim().to_ascii_lowercase() == name_low)
+        {
+            idx
+        } else {
+            state.groups.push(ContactGroup {
+                id: Uuid::new_v4(),
+                name: rg.name.trim().to_owned(),
+                origin: GroupOrigin::Sync,
+                provider: group_provider_for(account.provider),
+                remote_id: Some(rg.remote_id.clone()),
+                remote_ids: BTreeMap::new(),
+                members: Vec::new(),
+            });
+            state.groups.len() - 1
+        };
+
+        let group_id = state.groups[group_idx].id;
+        state.groups[group_idx]
+            .remote_ids
+            .insert(link_key.clone(), rg.remote_id.clone());
+
+        for contact in &mut state.contacts {
+            let link_rid = contact.links.get(&link_key).map(|l| l.remote_id.as_str());
+            let in_member_list =
+                link_rid.is_some_and(|rid| rg.member_remote_ids.iter().any(|m| m == rid));
+            let in_tags = contact
+                .tags
+                .iter()
+                .any(|t| t == &rg.remote_id || t.eq_ignore_ascii_case(&rg.name));
+            if in_member_list || in_tags {
+                if !contact.groups.contains(&group_id) {
+                    contact.groups.push(group_id);
+                }
+                if !state.groups[group_idx].members.contains(&contact.id) {
+                    state.groups[group_idx].members.push(contact.id);
+                }
+            }
+        }
+    }
+}
+
+async fn push_account_groups(
+    state: &mut HubState,
+    acc: &AccountConfig,
+    client: &Arc<dyn ProviderClient>,
+    creds: &ProviderCredentials,
+) {
+    let link_key = acc.id.trim().to_ascii_lowercase();
+    for group in &mut state.groups {
+        if !group_matches_account(group, acc.provider) {
+            continue;
+        }
+        let member_remote_ids: Vec<String> = state
+            .contacts
+            .iter()
+            .filter(|c| c.groups.contains(&group.id) || group.members.contains(&c.id))
+            .filter_map(|c| c.links.get(&link_key).map(|l| l.remote_id.clone()))
+            .collect();
+        let existing_rid = group.remote_ids.get(&link_key).cloned();
+        let gid_str = group.id.to_string();
+        if let Ok(Some(remote_id)) = client
+            .push_group(
+                creds,
+                &gid_str,
+                &group.name,
+                existing_rid.as_deref(),
+                &member_remote_ids,
+            )
+            .await
+        {
+            group.remote_ids.insert(link_key.clone(), remote_id);
+        }
+    }
 }
 
 fn count_planned_deletions(state: &HubState, pulls: &BTreeMap<String, PullResult>) -> usize {
@@ -340,6 +450,10 @@ fn apply_pull_result(
 
             let prev_link = matched.links.get(&link_key).cloned();
             let remote_applied = merge_remote_record(matched, rec, provider, prev_link.as_ref());
+            if !remote_applied && matched.avatar_bytes.is_none() && rec.avatar_bytes.is_some() {
+                matched.avatar_bytes = rec.avatar_bytes.clone();
+                matched.avatar_hash = rec.avatar_hash.clone();
+            }
             let mut metadata = prev_link
                 .as_ref()
                 .map(|l| l.metadata.clone())
@@ -408,6 +522,7 @@ fn apply_pull_result(
     if let Some(token) = &pull.next_sync_token {
         state.sync_tokens.insert(account.id.clone(), token.clone());
     }
+    reconcile_pulled_groups(state, account, pull);
 }
 
 fn contact_group_names(contact: &CanonicalContact, groups: &[ContactGroup]) -> Vec<String> {
@@ -812,6 +927,7 @@ impl HubSyncEngine {
                 acc_report,
             )
             .await;
+            push_account_groups(state, acc, client, creds).await;
         }
 
         for acc_report in report.accounts.values() {

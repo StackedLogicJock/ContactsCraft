@@ -12,6 +12,8 @@ use contactscraft_core::{
 };
 use serde_json::{Value, json};
 
+use crate::oauth::build_sync_http_client;
+use crate::photo::compute_photo_sha256;
 use crate::types::{
     BoxFuture, ProviderClient, ProviderCredentials, PullResult, PushResult, RemoteContactRecord,
     RemoteGroupRecord, SyncError,
@@ -194,6 +196,20 @@ pub fn person_json_to_record(person: &Value) -> Option<RemoteContactRecord> {
         .and_then(Value::as_str)
         .map(str::to_owned);
 
+    let birthday = person
+        .get("birthdays")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|b| b.get("date"))
+        .and_then(|d| {
+            let m = d.get("month").and_then(Value::as_u64)?;
+            let day = d.get("day").and_then(Value::as_u64)?;
+            match d.get("year").and_then(Value::as_u64) {
+                Some(y) if y > 0 => Some(format!("{y:04}-{m:02}-{day:02}")),
+                _ => Some(format!("--{m:02}-{day:02}")),
+            }
+        });
+
     let group_refs = person
         .get("memberships")
         .and_then(Value::as_array)
@@ -210,6 +226,24 @@ pub fn person_json_to_record(person: &Value) -> Option<RemoteContactRecord> {
         })
         .unwrap_or_default();
 
+    let mut metadata = BTreeMap::new();
+    if let Some(photo_url) = person
+        .get("photos")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find(|p| {
+                !p.get("default").and_then(Value::as_bool).unwrap_or(false)
+                    && p.get("url")
+                        .and_then(Value::as_str)
+                        .is_some_and(|u| !u.is_empty())
+            })
+        })
+        .and_then(|p| p.get("url"))
+        .and_then(Value::as_str)
+    {
+        metadata.insert("photo_url".to_owned(), photo_url.to_owned());
+    }
+
     Some(RemoteContactRecord {
         provider: Some(ProviderKind::Google),
         remote_id,
@@ -223,8 +257,10 @@ pub fn person_json_to_record(person: &Value) -> Option<RemoteContactRecord> {
         emails,
         phones,
         addresses,
+        birthday,
         notes,
         group_refs,
+        metadata,
         ..RemoteContactRecord::default()
     })
 }
@@ -267,10 +303,33 @@ pub fn canonical_to_google_person_payload(contact: &CanonicalContact, etag: Opti
     if let Some(notes) = &contact.notes {
         body["biographies"] = json!([{ "value": notes, "contentType": "TEXT_PLAIN" }]);
     }
+    if let Some(bday) = contact.birthday.as_deref()
+        && let Some(date_obj) = parse_google_birthday(bday)
+    {
+        body["birthdays"] = json!([{ "date": date_obj }]);
+    }
     if let Some(et) = etag.filter(|s| !s.is_empty()) {
         body["etag"] = json!(et);
     }
     body
+}
+
+fn parse_google_birthday(bday: &str) -> Option<Value> {
+    let trimmed = bday.trim();
+    if let Some(rest) = trimmed.strip_prefix("--") {
+        let (m, d) = rest.split_once('-')?;
+        let month = m.parse::<u32>().ok()?;
+        let day = d.parse::<u32>().ok()?;
+        return Some(json!({ "month": month, "day": day }));
+    }
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if parts.len() == 3 {
+        let year = parts[0].parse::<u32>().ok()?;
+        let month = parts[1].parse::<u32>().ok()?;
+        let day = parts[2].parse::<u32>().ok()?;
+        return Some(json!({ "year": year, "month": month, "day": day }));
+    }
+    None
 }
 
 /// Match an unlinked canonical contact against existing Google connections by normalized email,
@@ -344,7 +403,7 @@ impl GoogleConnector {
     #[must_use]
     pub fn new(api_base: &str) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: build_sync_http_client(),
             api_base: api_base.trim_end_matches('/').to_owned(),
             backoff_ms: vec![5_000, 15_000, 35_000, 65_000],
         }
@@ -375,7 +434,13 @@ impl GoogleConnector {
                 .await
                 .map_err(|e| SyncError::Http(e.to_string()))?;
             if resp.status().as_u16() == 429 && attempt < self.backoff_ms.len() {
-                let wait_ms = self.backoff_ms[attempt];
+                let retry_after_ms = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|secs| secs.clamp(1, 120) * 1000);
+                let wait_ms = retry_after_ms.unwrap_or(self.backoff_ms[attempt]);
                 attempt += 1;
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                 continue;
@@ -384,13 +449,16 @@ impl GoogleConnector {
         }
     }
 
-    /// Pull paginated connections and user contact groups.
+    /// Pull paginated connections and user contact groups, automatically recovering once
+    /// from HTTP `410 Gone` expired sync tokens.
     pub async fn pull_connections(
         &self,
         creds: &ProviderCredentials,
         sync_token: Option<&str>,
     ) -> Result<PullResult, SyncError> {
         let token = Self::bearer(creds)?;
+        let mut active_sync_token = sync_token.filter(|s| !s.trim().is_empty());
+        let mut retried_full = false;
         let mut records = Vec::new();
         let mut deleted_remote_ids = Vec::new();
         let mut page_token: Option<String> = None;
@@ -400,12 +468,12 @@ impl GoogleConnector {
             let url = format!("{}/people/me/connections", self.api_base);
             let resp = self
                 .send_with_backoff(|| {
-                    let mut req = self
-                        .client
-                        .get(&url)
-                        .bearer_auth(token)
-                        .query(&[("personFields", GOOGLE_PERSON_FIELDS), ("pageSize", "1000")]);
-                    if let Some(st) = sync_token {
+                    let mut req = self.client.get(&url).bearer_auth(token).query(&[
+                        ("personFields", GOOGLE_PERSON_FIELDS),
+                        ("pageSize", "1000"),
+                        ("requestSyncToken", "true"),
+                    ]);
+                    if let Some(st) = active_sync_token {
                         req = req.query(&[("syncToken", st)]);
                     }
                     if let Some(pt) = page_token.as_deref() {
@@ -414,6 +482,14 @@ impl GoogleConnector {
                     req
                 })
                 .await?;
+            if resp.status().as_u16() == 410 && active_sync_token.is_some() && !retried_full {
+                active_sync_token = None;
+                page_token = None;
+                records.clear();
+                deleted_remote_ids.clear();
+                retried_full = true;
+                continue;
+            }
             if !resp.status().is_success() {
                 return Err(SyncError::Http(format!(
                     "Google connections.list HTTP {}",
@@ -426,10 +502,16 @@ impl GoogleConnector {
                 .map_err(|e| SyncError::Http(e.to_string()))?;
             if let Some(conns) = body.get("connections").and_then(Value::as_array) {
                 for person in conns {
-                    if let Some(rec) = person_json_to_record(person) {
+                    if let Some(mut rec) = person_json_to_record(person) {
                         if rec.deleted {
                             deleted_remote_ids.push(rec.remote_id);
                         } else {
+                            if let Some(photo_url) = rec.metadata.get("photo_url").cloned()
+                                && let Some(bytes) = self.download_photo(&photo_url).await
+                            {
+                                rec.avatar_hash = Some(compute_photo_sha256(&bytes));
+                                rec.avatar_bytes = Some(bytes);
+                            }
                             records.push(rec);
                         }
                     }
@@ -451,6 +533,15 @@ impl GoogleConnector {
             next_sync_token,
             groups,
         })
+    }
+
+    async fn download_photo(&self, url: &str) -> Option<Vec<u8>> {
+        let resp = self.client.get(url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        (!bytes.is_empty()).then(|| bytes.to_vec())
     }
 
     async fn pull_groups(&self, token: &str) -> Result<Vec<RemoteGroupRecord>, SyncError> {
@@ -513,7 +604,7 @@ impl GoogleConnector {
             }
             let body = json!({
                 "contacts": contacts_map,
-                "updateMask": "names,nicknames,emailAddresses,phoneNumbers,organizations,addresses,biographies",
+                "updateMask": "names,nicknames,emailAddresses,phoneNumbers,organizations,addresses,biographies,birthdays",
                 "readMask": "metadata",
             });
             let url = format!("{}/people:batchUpdateContacts", self.api_base);
@@ -660,7 +751,12 @@ impl ProviderClient for GoogleConnector {
                 .or_else(|| find_existing_google_match(contact, existing_remote));
 
             let (remote_id, etag) = if let Some(rn) = matched_rn {
-                let known_etag = existing_link.and_then(|l| l.etag.as_deref());
+                let known_etag = existing_link.and_then(|l| l.etag.as_deref()).or_else(|| {
+                    existing_remote
+                        .iter()
+                        .find(|r| r.remote_id == rn)
+                        .and_then(|r| r.etag.as_deref())
+                });
                 let payload = canonical_to_google_person_payload(contact, known_etag);
                 let map = self
                     .batch_update_contacts(creds, &[(rn.clone(), payload)])
@@ -712,6 +808,76 @@ impl ProviderClient for GoogleConnector {
             self.batch_delete_contacts(creds, &[remote_id.to_owned()])
                 .await?;
             Ok(true)
+        })
+    }
+
+    fn delete_group<'a>(
+        &'a self,
+        creds: &'a ProviderCredentials,
+        remote_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, SyncError>> {
+        let rid = remote_id.to_owned();
+        Box::pin(async move {
+            let token = Self::bearer(creds)?;
+            let url = format!("{}/{rid}", self.api_base);
+            let resp = self
+                .send_with_backoff(|| self.client.delete(&url).bearer_auth(token))
+                .await?;
+            let code = resp.status().as_u16();
+            if resp.status().is_success() || code == 404 {
+                Ok(true)
+            } else {
+                Err(SyncError::Http(format!(
+                    "Google delete contactGroup HTTP {code}"
+                )))
+            }
+        })
+    }
+
+    fn push_group<'a>(
+        &'a self,
+        creds: &'a ProviderCredentials,
+        _group_id: &'a str,
+        name: &'a str,
+        existing_remote_id: Option<&'a str>,
+        member_remote_ids: &'a [String],
+    ) -> BoxFuture<'a, Result<Option<String>, SyncError>> {
+        let name_owned = name.to_owned();
+        let existing_owned = existing_remote_id.map(str::to_owned);
+        let members = member_remote_ids.to_vec();
+        Box::pin(async move {
+            let token = Self::bearer(creds)?;
+            let resource_name = if let Some(rn) = existing_owned.filter(|s| !s.is_empty()) {
+                rn
+            } else {
+                let url = format!("{}/contactGroups", self.api_base);
+                let body = json!({ "contactGroup": { "name": name_owned } });
+                let resp = self
+                    .send_with_backoff(|| self.client.post(&url).bearer_auth(token).json(&body))
+                    .await?;
+                if !resp.status().is_success() {
+                    return Err(SyncError::Http(format!(
+                        "Google create contactGroup HTTP {}",
+                        resp.status().as_u16()
+                    )));
+                }
+                let created: Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| SyncError::Http(e.to_string()))?;
+                let Some(rn) = created.get("resourceName").and_then(Value::as_str) else {
+                    return Ok(None);
+                };
+                rn.to_owned()
+            };
+            if !members.is_empty() {
+                let url = format!("{}/{resource_name}/members:modify", self.api_base);
+                let body = json!({ "resourceNamesToAdd": members });
+                let _ = self
+                    .send_with_backoff(|| self.client.post(&url).bearer_auth(token).json(&body))
+                    .await;
+            }
+            Ok(Some(resource_name))
         })
     }
 }

@@ -144,23 +144,31 @@ impl ProviderClient for MacOsContactsConnector {
 mod native {
     use std::collections::{BTreeMap, HashSet};
 
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use block2::RcBlock;
     use contactscraft_core::{
         AddressEntry, CanonicalContact, EmailEntry, PhoneEntry, ProviderKind,
     };
     use contactscraft_sync::{PullResult, PushResult, RemoteContactRecord, SyncError};
     use objc2::AnyThread;
     use objc2::rc::Retained;
-    use objc2::runtime::ProtocolObject;
+    use objc2::runtime::{Bool, ProtocolObject};
     use objc2_contacts::{
         CNAuthorizationStatus, CNContact, CNContactBirthdayKey, CNContactEmailAddressesKey,
         CNContactFamilyNameKey, CNContactGivenNameKey, CNContactIdentifierKey,
         CNContactImageDataAvailableKey, CNContactJobTitleKey, CNContactNicknameKey,
         CNContactNoteKey, CNContactOrganizationNameKey, CNContactPhoneNumbersKey,
         CNContactPostalAddressesKey, CNContactStore, CNContactThumbnailImageDataKey, CNContainer,
-        CNEntityType, CNGroup, CNKeyDescriptor, CNLabeledValue, CNMutableContact,
+        CNEntityType, CNGroup, CNKeyDescriptor, CNLabelHome, CNLabelOther, CNLabelPhoneNumberMain,
+        CNLabelPhoneNumberMobile, CNLabelWork, CNLabeledValue, CNMutableContact,
         CNMutablePostalAddress, CNPhoneNumber, CNPostalAddress, CNSaveRequest,
     };
-    use objc2_foundation::{NSArray, NSData, NSDateComponents, NSMutableCopying, NSString};
+    use objc2_foundation::{
+        NSArray, NSCalendar, NSCalendarIdentifierGregorian, NSCopying, NSData, NSDateComponents,
+        NSError, NSMutableCopying, NSString,
+    };
     use sha2::{Digest, Sha256};
 
     use crate::policy::{
@@ -169,6 +177,36 @@ mod native {
         skip_reason_label,
     };
 
+    fn request_contacts_access() -> Result<(), SyncError> {
+        let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let block = RcBlock::new(move |granted: Bool, err: *mut NSError| {
+            let outcome = if granted.as_bool() {
+                Ok(())
+            } else if !err.is_null() {
+                // SAFETY: Non-null `NSError` pointer provided by `Contacts.framework` for the
+                // duration of this completion callback.
+                let msg = unsafe { (&*err).to_string() };
+                Err(msg)
+            } else {
+                Err("macOS Contacts permission denied".to_owned())
+            };
+            let _ = tx.send(outcome);
+        });
+        // SAFETY: `CNContactStore::new()` allocates a thread-safe store handle and
+        // `requestAccessForEntityType:completionHandler:` retains/invokes the Objective-C block.
+        unsafe {
+            let store = CNContactStore::new();
+            store.requestAccessForEntityType_completionHandler(CNEntityType::Contacts, &block);
+        }
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(msg)) => Err(SyncError::Auth(msg)),
+            Err(_) => Err(SyncError::Auth(
+                "timed out waiting for macOS Contacts permission prompt".to_owned(),
+            )),
+        }
+    }
+
     pub(crate) fn check_authorization() -> Result<(), SyncError> {
         // SAFETY: Class method on `CNContactStore` is documented thread-safe and takes a plain
         // `NSInteger` enum value with no borrowed pointers.
@@ -176,6 +214,7 @@ mod native {
             unsafe { CNContactStore::authorizationStatusForEntityType(CNEntityType::Contacts) };
         match status {
             CNAuthorizationStatus::Authorized | CNAuthorizationStatus::Limited => Ok(()),
+            CNAuthorizationStatus::NotDetermined => request_contacts_access(),
             CNAuthorizationStatus::Denied => Err(SyncError::Auth(
                 "macOS Contacts access denied; enable ContactsCraft in System Settings > Privacy & Security > Contacts".to_owned(),
             )),
@@ -188,12 +227,12 @@ mod native {
         }
     }
 
-    fn fetch_keys() -> Retained<NSArray<ProtocolObject<dyn CNKeyDescriptor>>> {
+    fn fetch_keys(include_notes: bool) -> Retained<NSArray<ProtocolObject<dyn CNKeyDescriptor>>> {
         // SAFETY: All imported `CNContact*Key` extern statics are valid immutable `NSString`
         // constants owned by Apple's `Contacts.framework`, and `NSString` conforms to
         // `CNKeyDescriptor`.
         unsafe {
-            let keys: [&ProtocolObject<dyn CNKeyDescriptor>; 13] = [
+            let mut keys: Vec<&ProtocolObject<dyn CNKeyDescriptor>> = vec![
                 ProtocolObject::from_ref(CNContactIdentifierKey),
                 ProtocolObject::from_ref(CNContactGivenNameKey),
                 ProtocolObject::from_ref(CNContactFamilyNameKey),
@@ -204,12 +243,18 @@ mod native {
                 ProtocolObject::from_ref(CNContactPhoneNumbersKey),
                 ProtocolObject::from_ref(CNContactPostalAddressesKey),
                 ProtocolObject::from_ref(CNContactBirthdayKey),
-                ProtocolObject::from_ref(CNContactNoteKey),
                 ProtocolObject::from_ref(CNContactImageDataAvailableKey),
                 ProtocolObject::from_ref(CNContactThumbnailImageDataKey),
             ];
+            if include_notes {
+                keys.push(ProtocolObject::from_ref(CNContactNoteKey));
+            }
             NSArray::from_slice(&keys)
         }
+    }
+
+    fn is_notes_entitlement_error(err: &NSError) -> bool {
+        err.domain().to_string() == "CNErrorDomain" && err.code() == 102
     }
 
     fn list_containers(store: &CNContactStore) -> Result<Vec<BridgedContainer>, SyncError> {
@@ -264,9 +309,13 @@ mod native {
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
 
-    fn cn_contact_to_record(c: &CNContact, container: &BridgedContainer) -> RemoteContactRecord {
-        // SAFETY: All accessed keys were requested in `fetch_keys()` when querying `CNContactStore`,
-        // and each returned Objective-C object is retained by `objc2`.
+    fn cn_contact_to_record(
+        c: &CNContact,
+        container: &BridgedContainer,
+        include_notes: bool,
+    ) -> RemoteContactRecord {
+        // SAFETY: All accessed keys were requested in `fetch_keys(include_notes)` when querying
+        // `CNContactStore`, and each returned Objective-C object is retained by `objc2`.
         unsafe {
             let remote_id = c.identifier().to_string();
             let first_name = c.givenName().to_string();
@@ -274,7 +323,9 @@ mod native {
             let nick_name = opt_non_empty(c.nickname().to_string());
             let company = opt_non_empty(c.organizationName().to_string());
             let title = opt_non_empty(c.jobTitle().to_string());
-            let notes = opt_non_empty(c.note().to_string());
+            let notes = include_notes
+                .then(|| opt_non_empty(c.note().to_string()))
+                .flatten();
 
             let emails: Vec<EmailEntry> = c
                 .emailAddresses()
@@ -377,6 +428,19 @@ mod native {
         }
     }
 
+    fn fetch_group_member_ids(store: &CNContactStore, group_id: &NSString) -> Vec<String> {
+        // SAFETY: `CNContactIdentifierKey` is a valid `CNKeyDescriptor` static and predicate is
+        // scoped to a valid `NSString` group identifier.
+        unsafe {
+            let keys = NSArray::from_slice(&[ProtocolObject::from_ref(CNContactIdentifierKey)]);
+            let pred = CNContact::predicateForContactsInGroupWithIdentifier(group_id);
+            store
+                .unifiedContactsMatchingPredicate_keysToFetch_error(&pred, &keys)
+                .map(|arr| arr.iter().map(|c| c.identifier().to_string()).collect())
+                .unwrap_or_default()
+        }
+    }
+
     pub(crate) fn pull_blocking(
         enabled_cloud_providers: &HashSet<String>,
     ) -> Result<PullResult, SyncError> {
@@ -384,9 +448,11 @@ mod native {
         // SAFETY: `CNContactStore::new()` allocates a thread-safe store handle.
         let store = unsafe { CNContactStore::new() };
         let containers = list_containers(&store)?;
-        let keys = fetch_keys();
-
+        let mut include_notes = true;
+        let mut keys = fetch_keys(true);
+        let mut seen_ids: HashSet<String> = HashSet::new();
         let mut records = Vec::new();
+
         for container in &containers {
             if should_skip_mirrored_container(container, enabled_cloud_providers) {
                 continue;
@@ -397,9 +463,29 @@ mod native {
                 let pred = CNContact::predicateForContactsInContainerWithIdentifier(&ns_id);
                 store.unifiedContactsMatchingPredicate_keysToFetch_error(&pred, &keys)
             };
-            if let Ok(list) = fetched {
-                for contact in list.iter() {
-                    records.push(cn_contact_to_record(&contact, container));
+            let list = match fetched {
+                Ok(list) => list,
+                Err(err) if include_notes && is_notes_entitlement_error(&err) => {
+                    include_notes = false;
+                    keys = fetch_keys(false);
+                    // SAFETY: Retrying the same read-only container fetch without `CNContactNoteKey`.
+                    unsafe {
+                        let pred = CNContact::predicateForContactsInContainerWithIdentifier(&ns_id);
+                        store
+                            .unifiedContactsMatchingPredicate_keysToFetch_error(&pred, &keys)
+                            .map_err(|e| {
+                                SyncError::Io(format!("macOS Contacts fetch failed: {e}"))
+                            })?
+                    }
+                }
+                Err(err) => {
+                    return Err(SyncError::Io(format!("macOS Contacts fetch failed: {err}")));
+                }
+            };
+            for contact in list.iter() {
+                let rec = cn_contact_to_record(&contact, container, include_notes);
+                if seen_ids.insert(rec.remote_id.clone()) {
+                    records.push(rec);
                 }
             }
         }
@@ -410,13 +496,15 @@ mod native {
                 .groupsMatchingPredicate_error(None)
                 .map(|arr| {
                     arr.iter()
-                        .map(
-                            |g: Retained<CNGroup>| contactscraft_sync::RemoteGroupRecord {
-                                remote_id: g.identifier().to_string(),
+                        .map(|g: Retained<CNGroup>| {
+                            let gid = g.identifier();
+                            let member_remote_ids = fetch_group_member_ids(&store, &gid);
+                            contactscraft_sync::RemoteGroupRecord {
+                                remote_id: gid.to_string(),
                                 name: g.name().to_string(),
-                                member_remote_ids: Vec::new(),
-                            },
-                        )
+                                member_remote_ids,
+                            }
+                        })
                         .collect()
                 })
                 .unwrap_or_default()
@@ -430,7 +518,32 @@ mod native {
         })
     }
 
-    fn apply_fields(mutable: &CNMutableContact, contact: &CanonicalContact) {
+    fn cn_general_label(label: &str) -> Retained<NSString> {
+        let low = label.trim().to_ascii_lowercase();
+        // SAFETY: `CNLabel*` statics are immutable constants owned by Apple's `Contacts.framework`.
+        unsafe {
+            match low.as_str() {
+                "work" => CNLabelWork.copy(),
+                "home" => CNLabelHome.copy(),
+                "other" => CNLabelOther.copy(),
+                _ => NSString::from_str(label),
+            }
+        }
+    }
+
+    fn cn_phone_label(label: &str) -> Retained<NSString> {
+        let low = label.trim().to_ascii_lowercase();
+        // SAFETY: `CNLabel*` statics are immutable constants owned by Apple's `Contacts.framework`.
+        unsafe {
+            match low.as_str() {
+                "mobile" | "cell" => CNLabelPhoneNumberMobile.copy(),
+                "main" => CNLabelPhoneNumberMain.copy(),
+                _ => cn_general_label(label),
+            }
+        }
+    }
+
+    fn apply_fields(mutable: &CNMutableContact, contact: &CanonicalContact, include_notes: bool) {
         // SAFETY: `mutable` is a freshly allocated or exclusively owned `CNMutableContact`
         // accessed on a single thread; all setters copy their `NSString` / `NSArray` arguments.
         unsafe {
@@ -443,13 +556,15 @@ mod native {
                 contact.company.as_deref().unwrap_or(""),
             ));
             mutable.setJobTitle(&NSString::from_str(contact.title.as_deref().unwrap_or("")));
-            mutable.setNote(&NSString::from_str(contact.notes.as_deref().unwrap_or("")));
+            if include_notes {
+                mutable.setNote(&NSString::from_str(contact.notes.as_deref().unwrap_or("")));
+            }
 
             let emails: Vec<Retained<CNLabeledValue<NSString>>> = contact
                 .emails
                 .iter()
                 .map(|e| {
-                    let lbl = NSString::from_str(&e.label);
+                    let lbl = cn_general_label(&e.label);
                     let val = NSString::from_str(&e.email);
                     CNLabeledValue::labeledValueWithLabel_value(Some(&lbl), &*val)
                 })
@@ -461,7 +576,7 @@ mod native {
                 .phones
                 .iter()
                 .map(|p| {
-                    let lbl = NSString::from_str(&p.label);
+                    let lbl = cn_phone_label(&p.label);
                     let num = CNPhoneNumber::initWithStringValue(
                         CNPhoneNumber::alloc(),
                         &NSString::from_str(&p.number),
@@ -482,7 +597,7 @@ mod native {
                     pa.setState(&NSString::from_str(a.state.as_deref().unwrap_or("")));
                     pa.setPostalCode(&NSString::from_str(a.zip.as_deref().unwrap_or("")));
                     pa.setCountry(&NSString::from_str(a.country.as_deref().unwrap_or("")));
-                    let lbl = NSString::from_str(&a.label);
+                    let lbl = cn_general_label(&a.label);
                     let immutable: Retained<CNPostalAddress> = Retained::into_super(pa);
                     CNLabeledValue::labeledValueWithLabel_value(Some(&lbl), &*immutable)
                 })
@@ -490,10 +605,13 @@ mod native {
             let addr_arr = NSArray::from_retained_slice(&addrs);
             mutable.setPostalAddresses(&addr_arr);
 
-            if let Some(bday) = contact.birthday.as_deref()
-                && let Some(dc) = parse_birthday_components(bday)
+            match contact
+                .birthday
+                .as_deref()
+                .and_then(parse_birthday_components)
             {
-                mutable.setBirthday(Some(&dc));
+                Some(dc) => mutable.setBirthday(Some(&dc)),
+                None => mutable.setBirthday(None),
             }
 
             if let Some(bytes) = contact.avatar_bytes.as_deref() {
@@ -504,20 +622,37 @@ mod native {
     }
 
     fn parse_birthday_components(bday: &str) -> Option<Retained<NSDateComponents>> {
-        let parts: Vec<&str> = bday.split('-').collect();
-        if parts.len() != 3 {
-            return None;
-        }
-        let year = parts[0].parse::<isize>().ok()?;
-        let month = parts[1].parse::<isize>().ok()?;
-        let day = parts[2].parse::<isize>().ok()?;
-        if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-            return None;
-        }
+        let trimmed = bday.trim();
         let dc = NSDateComponents::new();
-        dc.setYear(year);
-        dc.setMonth(month);
-        dc.setDay(day);
+        if let Some(rest) = trimmed.strip_prefix("--") {
+            let (m_str, d_str) = rest.split_once('-')?;
+            let month = m_str.parse::<isize>().ok()?;
+            let day = d_str.parse::<isize>().ok()?;
+            if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+                return None;
+            }
+            dc.setMonth(month);
+            dc.setDay(day);
+        } else {
+            let parts: Vec<&str> = trimmed.split('-').collect();
+            if parts.len() != 3 {
+                return None;
+            }
+            let year = parts[0].parse::<isize>().ok()?;
+            let month = parts[1].parse::<isize>().ok()?;
+            let day = parts[2].parse::<isize>().ok()?;
+            if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+                return None;
+            }
+            dc.setYear(year);
+            dc.setMonth(month);
+            dc.setDay(day);
+        }
+        // SAFETY: `NSCalendarIdentifierGregorian` is a valid Foundation constant.
+        let cal = unsafe { NSCalendar::calendarWithIdentifier(NSCalendarIdentifierGregorian) };
+        if let Some(c) = cal {
+            dc.setCalendar(Some(&c));
+        }
         Some(dc)
     }
 
@@ -553,16 +688,56 @@ mod native {
         check_authorization()?;
         // SAFETY: `CNContactStore::new()` allocates a thread-safe store handle.
         let store = unsafe { CNContactStore::new() };
-        let keys = fetch_keys();
+        let mut include_notes = true;
+        let keys = fetch_keys(true);
 
         if let Some(rid) = existing_id.filter(|s| !s.is_empty()) {
             let ns_id = NSString::from_str(rid);
             // SAFETY: Valid identifier string and key descriptors.
             let found =
                 unsafe { store.unifiedContactWithIdentifier_keysToFetch_error(&ns_id, &keys) };
-            if let Ok(existing) = found {
+            let maybe_existing = match found {
+                Ok(c) => Some(c),
+                Err(err) if is_notes_entitlement_error(&err) => {
+                    include_notes = false;
+                    let fallback_keys = fetch_keys(false);
+                    // SAFETY: Retrying identifier fetch without `CNContactNoteKey`.
+                    match unsafe {
+                        store.unifiedContactWithIdentifier_keysToFetch_error(&ns_id, &fallback_keys)
+                    } {
+                        Ok(c) => Some(c),
+                        Err(err2) => {
+                            let domain = err2.domain().to_string();
+                            let code = err2.code() as i64;
+                            if classify_macos_save_error(&domain, code)
+                                == MacOsSaveErrorKind::RecordNotFound
+                            {
+                                None
+                            } else {
+                                return Err(SyncError::Io(format!(
+                                    "macOS Contacts fetch failed ({domain} {code}): {err2}"
+                                )));
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    let domain = err.domain().to_string();
+                    let code = err.code() as i64;
+                    if classify_macos_save_error(&domain, code)
+                        == MacOsSaveErrorKind::RecordNotFound
+                    {
+                        None
+                    } else {
+                        return Err(SyncError::Io(format!(
+                            "macOS Contacts fetch failed ({domain} {code}): {err}"
+                        )));
+                    }
+                }
+            };
+            if let Some(existing) = maybe_existing {
                 let mutable: Retained<CNMutableContact> = existing.mutableCopy();
-                apply_fields(&mutable, contact);
+                apply_fields(&mutable, contact, include_notes);
                 // SAFETY: `CNSaveRequest` owns the queued update until `executeSaveRequest_error`.
                 let res = unsafe {
                     let req = CNSaveRequest::new();
@@ -608,7 +783,7 @@ mod native {
         // explicit verified primary container identifier (never `None`).
         let (res, new_id) = unsafe {
             let mutable = CNMutableContact::new();
-            apply_fields(&mutable, contact);
+            apply_fields(&mutable, contact, include_notes);
             let req = CNSaveRequest::new();
             let ns_container = NSString::from_str(&target.id);
             req.addContact_toContainerWithIdentifier(&mutable, Some(&ns_container));
@@ -647,7 +822,7 @@ mod native {
         check_authorization()?;
         // SAFETY: `CNContactStore::new()` allocates a thread-safe store handle.
         let store = unsafe { CNContactStore::new() };
-        let keys = fetch_keys();
+        let keys = fetch_keys(false);
         let ns_id = NSString::from_str(remote_id);
         // SAFETY: Valid identifier string and key descriptors.
         let found = unsafe { store.unifiedContactWithIdentifier_keysToFetch_error(&ns_id, &keys) };

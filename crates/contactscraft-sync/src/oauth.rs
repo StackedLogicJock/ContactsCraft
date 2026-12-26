@@ -63,9 +63,20 @@ pub fn oauth_token_url(
     }
 }
 
+/// Build a shared HTTP client for sync connectors with connect/request timeouts.
+#[must_use]
+pub fn build_sync_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(45))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 /// Build a reusable HTTP client for OAuth2 token exchanges with a 30s timeout.
 pub fn build_oauth_http_client() -> Result<reqwest::Client, SyncError> {
     reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| SyncError::Http(format!("failed building OAuth HTTP client: {e}")))
@@ -138,7 +149,7 @@ impl LoopbackOAuthListener {
             .port();
         Ok(Self {
             listener,
-            redirect_uri: format!("http://localhost:{port}/callback"),
+            redirect_uri: format!("http://127.0.0.1:{port}/callback"),
         })
     }
 
@@ -148,62 +159,114 @@ impl LoopbackOAuthListener {
         &self.redirect_uri
     }
 
-    /// Wait for the OAuth2 redirect, verify `state`, and return the authorization code.
+    /// Wait for the OAuth2 redirect, ignoring `/favicon.ico` and empty speculative connects,
+    /// verifying CSRF `state`, and returning the authorization code.
     pub async fn wait_for_code(
         self,
         expected_state: &str,
         timeout: Duration,
     ) -> Result<String, SyncError> {
-        let (mut socket, _addr) = tokio::time::timeout(timeout, self.listener.accept())
-            .await
-            .map_err(|_| SyncError::Auth("OAuth callback timed out".to_owned()))?
-            .map_err(|e| SyncError::Auth(format!("OAuth accept failed: {e}")))?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let (mut socket, _addr) = tokio::time::timeout_at(deadline, self.listener.accept())
+                .await
+                .map_err(|_| SyncError::Auth("OAuth callback timed out".to_owned()))?
+                .map_err(|e| SyncError::Auth(format!("OAuth accept failed: {e}")))?;
 
-        let mut buf = [0u8; 4096];
-        let n = socket
-            .read(&mut buf)
-            .await
-            .map_err(|e| SyncError::Auth(format!("OAuth read failed: {e}")))?;
-        let req = String::from_utf8_lossy(&buf[..n]);
-        let request_line = req.lines().next().unwrap_or("");
-        let target = request_line.split_whitespace().nth(1).unwrap_or("/");
+            let req = match read_http_headers(&mut socket).await {
+                Ok(text) if !text.trim().is_empty() => text,
+                _ => continue,
+            };
+            let request_line = req.lines().next().unwrap_or("");
+            let target = request_line.split_whitespace().nth(1).unwrap_or("/");
+            let parsed = match Url::parse(&format!("http://127.0.0.1{target}")) {
+                Ok(u) => u,
+                Err(_) => {
+                    write_html_response(&mut socket, 400, "Invalid callback request").await;
+                    continue;
+                }
+            };
+            if parsed.path() != "/callback" {
+                write_html_response(&mut socket, 404, "Not found").await;
+                continue;
+            }
 
-        let parsed = Url::parse(&format!("http://localhost{target}"))
-            .map_err(|e| SyncError::Auth(format!("invalid callback URL: {e}")))?;
-        if parsed.path() != "/callback" {
-            write_html_response(&mut socket, 404, "Not found").await;
-            return Err(SyncError::Auth("unexpected OAuth callback path".to_owned()));
+            return handle_oauth_callback(&mut socket, &parsed, expected_state).await;
         }
-
-        let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
-        if let Some(err) = params.get("error") {
-            write_html_response(&mut socket, 400, "Sign-in failed").await;
-            return Err(SyncError::Auth(format!("OAuth error: {err}")));
-        }
-        let got_state = params.get("state").map(String::as_str).unwrap_or("");
-        if got_state != expected_state {
-            write_html_response(&mut socket, 400, "Invalid OAuth state").await;
-            return Err(SyncError::Auth("invalid OAuth state".to_owned()));
-        }
-        let Some(code) = params.get("code").filter(|c| !c.is_empty()) else {
-            write_html_response(&mut socket, 400, "Missing authorization code").await;
-            return Err(SyncError::Auth("missing authorization code".to_owned()));
-        };
-
-        write_html_response(
-            &mut socket,
-            200,
-            "Connected to ContactsCraft. You may close this tab.",
-        )
-        .await;
-        Ok(code.clone())
     }
 }
 
+async fn read_http_headers(socket: &mut tokio::net::TcpStream) -> Result<String, SyncError> {
+    const MAX_BYTES: usize = 16_384;
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let read_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if buf.len() >= MAX_BYTES {
+            break;
+        }
+        let n = tokio::time::timeout_at(read_deadline, socket.read(&mut chunk))
+            .await
+            .map_err(|_| SyncError::Auth("OAuth read timed out".to_owned()))?
+            .map_err(|e| SyncError::Auth(format!("OAuth read failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        let take = n.min(MAX_BYTES - buf.len());
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+async fn handle_oauth_callback(
+    socket: &mut tokio::net::TcpStream,
+    parsed: &Url,
+    expected_state: &str,
+) -> Result<String, SyncError> {
+    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    if let Some(err) = params.get("error") {
+        write_html_response(socket, 400, "Sign-in failed").await;
+        return Err(SyncError::Auth(format!("OAuth error: {err}")));
+    }
+    let got_state = params.get("state").map(String::as_str).unwrap_or("");
+    if got_state != expected_state {
+        write_html_response(socket, 400, "Invalid OAuth state").await;
+        return Err(SyncError::Auth("invalid OAuth state".to_owned()));
+    }
+    let Some(code) = params.get("code").filter(|c| !c.is_empty()) else {
+        write_html_response(socket, 400, "Missing authorization code").await;
+        return Err(SyncError::Auth("missing authorization code".to_owned()));
+    };
+
+    write_html_response(
+        socket,
+        200,
+        "Connected to ContactsCraft. You may close this tab.",
+    )
+    .await;
+    Ok(code.clone())
+}
+
+fn escape_html(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 async fn write_html_response(socket: &mut tokio::net::TcpStream, status: u16, message: &str) {
-    let reason = if status == 200 { "OK" } else { "Bad Request" };
+    let reason = match status {
+        200 => "OK",
+        404 => "Not Found",
+        _ => "Bad Request",
+    };
+    let escaped = escape_html(message);
     let body = format!(
-        "<html><body style='font-family:system-ui;padding:32px'><h2>{message}</h2></body></html>"
+        "<html><body style='font-family:system-ui;padding:32px'><h2>{escaped}</h2></body></html>"
     );
     let resp = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

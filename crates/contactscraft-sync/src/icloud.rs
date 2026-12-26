@@ -12,7 +12,8 @@ use contactscraft_vcard::{
 };
 use reqwest::Method;
 
-use crate::photo::prepare_icloud_photo_jpeg;
+use crate::oauth::build_sync_http_client;
+use crate::photo::{compute_photo_sha256, prepare_icloud_photo_jpeg};
 use crate::types::{
     BoxFuture, ProviderClient, ProviderCredentials, PullResult, PushResult, RemoteContactRecord,
     RemoteGroupRecord, SyncError,
@@ -58,7 +59,7 @@ impl ICloudConnector {
     #[must_use]
     pub fn new(base_url: &str) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: build_sync_http_client(),
             base_url: base_url.trim_end_matches('/').to_owned(),
             addressbook_url: None,
         }
@@ -75,7 +76,17 @@ impl ICloudConnector {
         if href.starts_with("http://") || href.starts_with("https://") {
             return href.to_owned();
         }
-        format!("{}/{}", self.base_url, href.trim_start_matches('/'))
+        let origin = self
+            .addressbook_url
+            .as_deref()
+            .and_then(|u| url::Url::parse(u).ok())
+            .map(|parsed| parsed.origin().ascii_serialization());
+        let base = origin.as_deref().unwrap_or(&self.base_url);
+        format!(
+            "{}/{}",
+            base.trim_end_matches('/'),
+            href.trim_start_matches('/')
+        )
     }
 
     fn basic_auth(creds: &ProviderCredentials) -> Result<(&str, &str), SyncError> {
@@ -301,6 +312,18 @@ impl ICloudConnector {
             .await
             .map_err(|e| SyncError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
+        if status == 412 {
+            return Ok(PushResult {
+                remote_id: target_url,
+                etag: existing_link.and_then(|l| l.etag.clone()),
+                raw_vcard: Some(vcard),
+                conflict: true,
+                synced_avatar_hash: None,
+                skipped: false,
+                skip_reason: None,
+                metadata: BTreeMap::new(),
+            });
+        }
         if status == 403 {
             return Ok(PushResult {
                 remote_id: target_url,
@@ -436,10 +459,15 @@ fn extract_etag_header(headers: &reqwest::header::HeaderMap) -> Option<String> {
         .get(reqwest::header::ETAG)
         .and_then(|v| v.to_str().ok())
         .map(|s| {
-            let t = s.trim();
-            t.strip_prefix('"')
+            let trimmed = s.trim();
+            let no_weak = trimmed
+                .strip_prefix("W/")
+                .or_else(|| trimmed.strip_prefix("w/"))
+                .unwrap_or(trimmed);
+            no_weak
+                .strip_prefix('"')
                 .and_then(|x| x.strip_suffix('"'))
-                .unwrap_or(t)
+                .unwrap_or(no_weak)
                 .to_owned()
         })
         .filter(|s| !s.is_empty())
@@ -450,6 +478,8 @@ fn parsed_to_remote(
     href: &str,
     etag: Option<String>,
 ) -> RemoteContactRecord {
+    let avatar_bytes = parsed.photo.map(|p| p.bytes);
+    let avatar_hash = avatar_bytes.as_deref().map(compute_photo_sha256);
     RemoteContactRecord {
         provider: Some(ProviderKind::ICloud),
         remote_id: href.to_owned(),
@@ -494,8 +524,8 @@ fn parsed_to_remote(
         notes: parsed.notes,
         group_refs: parsed.groups,
         raw_vcard: parsed.raw_vcard,
-        avatar_bytes: parsed.photo.map(|p| p.bytes),
-        avatar_hash: None,
+        avatar_bytes,
+        avatar_hash,
         updated_at: None,
         metadata: BTreeMap::new(),
     }
@@ -539,5 +569,27 @@ impl ProviderClient for ICloudConnector {
         remote_id: &'a str,
     ) -> BoxFuture<'a, Result<bool, SyncError>> {
         Box::pin(self.delete_resource(creds, remote_id))
+    }
+
+    fn push_group<'a>(
+        &'a self,
+        creds: &'a ProviderCredentials,
+        group_id: &'a str,
+        name: &'a str,
+        existing_remote_id: Option<&'a str>,
+        member_remote_ids: &'a [String],
+    ) -> BoxFuture<'a, Result<Option<String>, SyncError>> {
+        let uid = existing_remote_id
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|rid| rid.rsplit('/').next())
+            .map(|s| s.trim_end_matches(".vcf"))
+            .unwrap_or(group_id)
+            .to_owned();
+        let name_owned = name.to_owned();
+        let members = member_remote_ids.to_vec();
+        Box::pin(async move {
+            let url = self.push_group(creds, &uid, &name_owned, &members).await?;
+            Ok(Some(url))
+        })
     }
 }
