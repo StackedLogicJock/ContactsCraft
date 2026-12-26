@@ -438,9 +438,16 @@ fn apply_pull_result(
                     &remote_content_hash,
                 )
             {
+                if matched.avatar_bytes.is_none() && rec.avatar_bytes.is_some() {
+                    matched.avatar_bytes = rec.avatar_bytes.clone();
+                    matched.avatar_hash = rec.avatar_hash.clone();
+                }
                 if let Some(link) = matched.links.get_mut(&link_key) {
                     if let Some(et) = &rec.etag {
                         link.etag = Some(et.clone());
+                    }
+                    if link.last_synced_avatar_hash.is_none() && rec.avatar_hash.is_some() {
+                        link.last_synced_avatar_hash = rec.avatar_hash.clone();
                     }
                     link.metadata
                         .insert("last_synced_remote_hash".to_owned(), remote_content_hash);

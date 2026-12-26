@@ -11,6 +11,7 @@ use egui::{Align2, ComboBox, Context, RichText, ScrollArea, TextEdit, Ui, Window
 use uuid::Uuid;
 
 use crate::i18n::Catalog;
+use crate::icons::paint_provider_icon;
 use crate::state::{
     ActiveModal, BulkEditDraft, ConfirmAction, ContactDraft, HelpTab, HostAction, MergeTab,
     NavSection, UiState,
@@ -1018,28 +1019,32 @@ fn render_provider_cards(
             ProviderKind::Google,
             catalog.tr("Google Contacts"),
             "OAuth2 · Full two-way sync",
+            "Recommended",
         ),
         (
             1usize,
             ProviderKind::M365,
             catalog.tr("Microsoft 365"),
             "OAuth2 · Outlook & Exchange",
+            "Recommended",
         ),
         (
             0usize,
             ProviderKind::ICloud,
             catalog.tr("Apple iCloud CardDAV"),
-            "App-specific password",
+            "Direct cloud · App-specific password",
+            "iCloud",
         ),
         (
             1usize,
             ProviderKind::MacOs,
             catalog.tr("Local macOS Contacts"),
-            "Optional Mac fallback",
+            "Native Mac address book fallback",
+            "1-Click",
         ),
     ];
     ui.columns(2, |cols| {
-        for (col_idx, kind, title, hint) in choices {
+        for (col_idx, kind, title, hint, tag) in choices {
             let selected = state.account_draft.provider == kind;
             let fill = if selected {
                 palette.accent_soft
@@ -1054,16 +1059,39 @@ fn render_provider_cards(
             let resp = egui::Frame::NONE
                 .fill(fill)
                 .stroke(stroke)
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(10))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(11))
                 .show(&mut cols[col_idx], |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.label(
-                        RichText::new(title)
-                            .font(semibold_font(12.5))
-                            .color(palette.text),
-                    );
-                    ui.label(RichText::new(hint).small().color(palette.text_muted));
+                    ui.horizontal(|ui| {
+                        paint_provider_icon(ui, kind, 26.0, palette);
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(title)
+                                        .font(semibold_font(12.5))
+                                        .color(palette.text),
+                                );
+                                pill_badge(
+                                    ui,
+                                    tag,
+                                    if selected {
+                                        palette.accent_text
+                                    } else {
+                                        palette.text_muted
+                                    },
+                                    if selected {
+                                        palette.raised
+                                    } else {
+                                        palette.control
+                                    },
+                                    palette.border,
+                                );
+                            });
+                            ui.label(RichText::new(hint).small().color(palette.text_muted));
+                        });
+                    });
                 })
                 .response;
             let card_resp = resp.interact(egui::Sense::click());

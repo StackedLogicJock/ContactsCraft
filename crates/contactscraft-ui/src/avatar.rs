@@ -55,8 +55,23 @@ impl AvatarCache {
 
 fn decode_avatar_texture(ctx: &Context, key: &str, bytes: &[u8]) -> Option<TextureHandle> {
     let img = image::load_from_memory(bytes).ok()?;
-    let thumb = img.resize_to_fill(96, 96, FilterType::Triangle).to_rgba8();
-    let size = [thumb.width() as usize, thumb.height() as usize];
+    let mut thumb = img.resize_to_fill(96, 96, FilterType::Triangle).to_rgba8();
+    let (w, h) = thumb.dimensions();
+    let cx = (w as f32 - 1.0) * 0.5;
+    let cy = (h as f32 - 1.0) * 0.5;
+    let r = (w.min(h) as f32) * 0.5;
+    for (x, y, px) in thumb.enumerate_pixels_mut() {
+        let dx = x as f32 - cx;
+        let dy = y as f32 - cy;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist > r {
+            px[3] = 0;
+        } else if dist > r - 1.2 {
+            let cov = ((r - dist) / 1.2).clamp(0.0, 1.0);
+            px[3] = (f32::from(px[3]) * cov) as u8;
+        }
+    }
+    let size = [w as usize, h as usize];
     let color_image = ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
     Some(ctx.load_texture(format!("avatar_{key}"), color_image, TextureOptions::LINEAR))
 }

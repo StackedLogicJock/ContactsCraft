@@ -1,14 +1,14 @@
 //! Modern Dashboard overview with elevated coverage cards, progress bars, hygiene checklist, and connected sources.
 
-use contactscraft_core::{BackupProvider, BackupReason, ProviderKind, SyncDirection};
+use contactscraft_core::{BackupProvider, BackupReason, ProviderKind};
 use contactscraft_engine::Command;
 use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Sense, Ui, Vec2};
 
 use crate::i18n::Catalog;
+use crate::icons::paint_provider_icon;
 use crate::state::{ActiveModal, ContactDraft, HostAction, MergeTab, NavSection, UiState};
 use crate::theme::{
-    ThemePalette, card_frame, pill_badge, primary_button, provider_badge_style, semibold_font,
-    subtle_card_frame,
+    ThemePalette, card_frame, pill_badge, primary_button, semibold_font, subtle_card_frame,
 };
 
 /// Actions emitted by the Dashboard view.
@@ -51,7 +51,8 @@ fn kpi_card(
 ) -> bool {
     let resp = card_frame(palette)
         .show(ui, |ui| {
-            ui.set_min_size(Vec2::new(190.0, 92.0));
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(88.0);
             ui.vertical(|ui| {
                 ui.label(
                     RichText::new(title.to_ascii_uppercase())
@@ -61,7 +62,10 @@ fn kpi_card(
                 ui.add_space(4.0);
                 ui.label(RichText::new(value).font(semibold_font(24.0)).color(accent));
                 ui.add_space(2.0);
-                ui.label(RichText::new(subtitle).small().color(palette.text_muted));
+                ui.add(
+                    egui::Label::new(RichText::new(subtitle).small().color(palette.text_muted))
+                        .truncate(),
+                );
                 if let Some(p) = pct {
                     ui.add_space(6.0);
                     progress_bar(ui, p, accent, palette.control);
@@ -155,9 +159,9 @@ fn render_kpi_row(
     let phone_pct = coverage_pct(with_phone, total);
     let company_pct = coverage_pct(with_company, total);
 
-    ui.horizontal_wrapped(|ui| {
+    ui.columns(4, |cols| {
         if kpi_card(
-            ui,
+            &mut cols[0],
             catalog.tr("All Contacts"),
             &total.to_string(),
             &format!(
@@ -172,7 +176,7 @@ fn render_kpi_row(
             out.navigate = Some(NavSection::AllContacts);
         }
         if kpi_card(
-            ui,
+            &mut cols[1],
             catalog.tr("Emails"),
             &format!("{email_pct}%"),
             &format!("{missing_email} missing email"),
@@ -187,7 +191,7 @@ fn render_kpi_row(
             out.navigate = Some(NavSection::MissingEmail);
         }
         if kpi_card(
-            ui,
+            &mut cols[2],
             catalog.tr("Phones"),
             &format!("{phone_pct}%"),
             &format!("{missing_phone} missing phone"),
@@ -202,7 +206,7 @@ fn render_kpi_row(
             out.navigate = Some(NavSection::MissingPhone);
         }
         if kpi_card(
-            ui,
+            &mut cols[3],
             "Company",
             &format!("{company_pct}%"),
             &format!("{missing_company} missing company"),
@@ -366,14 +370,6 @@ fn render_hygiene_card(
     });
 }
 
-fn direction_name(dir: SyncDirection, catalog: &Catalog) -> &str {
-    match dir {
-        SyncDirection::TwoWay => catalog.tr("Two-Way Sync"),
-        SyncDirection::PullOnly => catalog.tr("Download Only"),
-        SyncDirection::PushOnly => catalog.tr("Upload Only"),
-    }
-}
-
 fn render_sources_and_activity(
     ui: &mut Ui,
     state: &UiState,
@@ -409,16 +405,13 @@ fn render_sources_and_activity(
             for acc in &state.accounts {
                 let connected = acc.provider == ProviderKind::MacOs
                     || state.configured_credential_ids.contains(&acc.id);
-                let (badge_label, badge_fg, badge_bg) =
-                    provider_badge_style(acc.provider.as_key(), palette);
                 subtle_card_frame(palette).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        pill_badge(ui, badge_label, badge_fg, badge_bg, palette.border);
-                        ui.label(RichText::new(&acc.name).font(semibold_font(12.5)));
-                        ui.label(
-                            RichText::new(direction_name(acc.sync_direction, catalog))
-                                .small()
-                                .color(palette.text_muted),
+                        paint_provider_icon(ui, acc.provider, 18.0, palette);
+                        ui.add(
+                            egui::Label::new(RichText::new(&acc.name).font(semibold_font(12.5)))
+                                .truncate(),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if connected {

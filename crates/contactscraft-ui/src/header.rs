@@ -4,6 +4,7 @@ use contactscraft_engine::ExportFormat;
 use egui::{CornerRadius, Margin, Panel, RichText, Stroke, TextEdit, Ui, Vec2};
 
 use crate::i18n::Catalog;
+use crate::icons::paint_search_icon;
 use crate::state::{
     ALL_COLUMNS, ActiveModal, ColumnId, ContactDraft, HostAction, SortColumn, SortDir, UiState,
 };
@@ -65,7 +66,7 @@ fn render_search_cluster(
         .inner_margin(Margin::symmetric(10, 4));
     search_frame.show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("⌕").color(palette.text_muted));
+            paint_search_icon(ui, 14.0, palette.text_muted);
             let resp = ui.add(
                 TextEdit::singleline(&mut state.search_query)
                     .id(egui::Id::unique("cc_search_input"))
@@ -82,17 +83,22 @@ fn render_search_cluster(
             {
                 state.search_query.clear();
             }
+            let shortcut_hint = if cfg!(target_os = "macos") {
+                "Cmd+K"
+            } else {
+                "Ctrl+K"
+            };
             if ui
                 .add(
                     egui::Button::new(
-                        RichText::new("⌘K")
-                            .font(semibold_font(10.5))
+                        RichText::new(shortcut_hint)
+                            .font(semibold_font(10.0))
                             .color(palette.text_muted),
                     )
                     .fill(palette.raised)
                     .stroke(Stroke::new(1.0, palette.border))
                     .corner_radius(CornerRadius::same(5))
-                    .min_size(Vec2::new(28.0, 20.0)),
+                    .min_size(Vec2::new(42.0, 20.0)),
                 )
                 .on_hover_text("Command Palette (Cmd+K)")
                 .clicked()

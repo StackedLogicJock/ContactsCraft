@@ -16,6 +16,9 @@ use uuid::Uuid;
 
 use crate::avatar::{AvatarCache, paint_avatar};
 use crate::i18n::Catalog;
+use crate::icons::{
+    paint_filter_chevron, paint_provider_icon, paint_star_button, provider_kind_from_key,
+};
 use crate::sidebar::contact_source_keys;
 use crate::state::{
     ActiveModal, ColumnFilterMode, ColumnId, ConfirmAction, ContactDraft, HostAction,
@@ -780,7 +783,7 @@ fn render_header_cell(
             .max_rect(inner_rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    cell_ui.set_clip_rect(inner_rect);
+    cell_ui.shrink_clip_rect(inner_rect);
     cell_ui.spacing_mut().item_spacing.x = 4.0;
 
     let label_text = RichText::new(format!("{}{arrow}", col.label().to_ascii_uppercase()))
@@ -810,17 +813,17 @@ fn render_header_cell(
     }
 
     cell_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let glyph = if filter_active { "●" } else { "⌄" };
         let color = if filter_active {
             palette.accent_text
         } else {
             palette.text_muted
         };
         let btn_resp = ui
-            .menu_button(RichText::new(glyph).size(11.0).color(color), |ui| {
+            .menu_button(RichText::new("  ").size(11.0), |ui| {
                 render_column_filter_menu(ui, state, col);
             })
             .response;
+        paint_filter_chevron(ui, btn_resp.rect, filter_active, color);
         btn_resp.on_hover_text(format!("Filter {}", col.label()));
     });
 
@@ -1225,7 +1228,7 @@ fn render_cell(
             .max_rect(inner_rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    cell_ui.set_clip_rect(inner_rect);
+    cell_ui.shrink_clip_rect(inner_rect);
     let mut star_clicked = false;
     match col {
         ColumnId::Name => {
@@ -1329,14 +1332,12 @@ fn render_name_cell(
     });
     if show_star {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let star = if contact.pinned { "★" } else { "☆" };
             let star_color = if contact.pinned {
                 palette.warn
             } else {
                 palette.text_muted
             };
-            if ui
-                .add(egui::Button::new(RichText::new(star).color(star_color)).frame(false))
+            if paint_star_button(ui, 16.0, contact.pinned, star_color)
                 .on_hover_text("Toggle pin")
                 .clicked()
             {
@@ -1360,8 +1361,20 @@ fn render_sources_cell(ui: &mut Ui, contact: &CanonicalContact, palette: &ThemeP
     }
     ui.spacing_mut().item_spacing.x = 4.0;
     for key in keys.into_iter().take(3) {
+        let kind = provider_kind_from_key(&key);
         let (label, fg, bg) = provider_badge_style(&key, palette);
-        pill_badge(ui, label, fg, bg, palette.border);
+        egui::Frame::NONE
+            .fill(bg)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::symmetric(5, 2))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    paint_provider_icon(ui, kind, 12.0, palette);
+                    ui.label(RichText::new(label).font(semibold_font(10.5)).color(fg));
+                });
+            });
     }
 }
 

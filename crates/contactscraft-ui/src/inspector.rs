@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::avatar::{AvatarCache, paint_avatar};
 use crate::i18n::Catalog;
+use crate::icons::toggle_switch;
 use crate::state::{ActiveModal, ContactDraft, UiState, format_contact_name};
 use crate::theme::{
     NameFormat, ThemePalette, danger_button, pill_badge, primary_button, provider_badge_style,
@@ -369,7 +370,7 @@ fn render_identity_fields(
                     catalog.tr("Personal"),
                 );
             });
-        ui.checkbox(&mut draft.pinned, catalog.tr("Pinned"));
+        toggle_switch(ui, &mut draft.pinned, catalog.tr("Pinned"), palette);
     });
 }
 

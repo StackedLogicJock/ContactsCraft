@@ -566,7 +566,7 @@ impl ContactsCraftApp {
                     self.run_command_list(out.commands);
                 }
                 NavSection::Backups => {
-                    let out = render_backups(ui, &self.state, &self.catalog, &palette);
+                    let out = render_backups(ui, &mut self.state, &self.catalog, &palette);
                     if let Some(m) = out.open_modal {
                         self.open_modal(m);
                     }

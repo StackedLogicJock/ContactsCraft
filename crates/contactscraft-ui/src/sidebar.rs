@@ -9,8 +9,9 @@ use egui::{
 };
 
 use crate::i18n::Catalog;
+use crate::icons::{paint_provider_icon_in_rect, provider_kind_from_key};
 use crate::state::{ActiveModal, ConfirmAction, NavSection, UiState};
-use crate::theme::{ThemePalette, pill_badge, provider_badge_style, semibold_font};
+use crate::theme::{ThemePalette, semibold_font};
 
 /// Actions triggered by sidebar navigation clicks.
 pub enum SidebarAction {
@@ -357,7 +358,7 @@ pub fn render_sidebar(
                     NavRowSpec {
                         active: &state.nav,
                         target: NavSection::SyncSources,
-                        label: catalog.tr("Sync Sources"),
+                        label: "Manage Sources",
                         count: Some(state.accounts.len()),
                         alert: false,
                     },
@@ -426,41 +427,127 @@ fn render_sources_section(
     palette: &ThemePalette,
     action: &mut Option<SidebarAction>,
 ) {
-    if sources.is_empty() && single_source_count == 0 {
-        return;
-    }
     ui.add_space(10.0);
-    section_kicker(ui, catalog.tr("Sources"), palette);
-    for (src, count) in sources {
-        let (badge, fg, bg) = provider_badge_style(src, palette);
-        ui.horizontal(|ui| {
-            let selected = state.nav == NavSection::Source(src.clone());
-            let row_btn = ui.selectable_label(selected, src);
-            if row_btn.clicked() {
-                *action = Some(SidebarAction::Navigate(NavSection::Source(src.clone())));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(count.to_string())
-                        .small()
-                        .color(palette.text_muted),
-                );
-                pill_badge(ui, badge, fg, bg, palette.border);
-            });
-        });
+    if section_header_with_add(ui, catalog.tr("Sources"), "Add Sync Source", palette) {
+        *action = Some(SidebarAction::OpenModal(ActiveModal::AddAccount));
     }
-    nav_row(
-        ui,
-        NavRowSpec {
-            active: &state.nav,
-            target: NavSection::SingleSource,
-            label: catalog.tr("Single-Source Only"),
-            count: Some(single_source_count),
-            alert: false,
-        },
-        palette,
-        action,
-    );
+    for (src, count) in sources {
+        let account = state
+            .accounts
+            .iter()
+            .find(|a| a.id.eq_ignore_ascii_case(src));
+        let display_name = account.map_or(src.as_str(), |a| a.name.as_str());
+        let kind = account.map_or_else(|| provider_kind_from_key(src), |a| a.provider);
+        let selected = state.nav == NavSection::Source(src.clone());
+
+        let width = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+        let bg = if selected {
+            palette.raised
+        } else if resp.hovered() {
+            palette.hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        let stroke = if selected {
+            Stroke::new(1.0, palette.border)
+        } else {
+            Stroke::NONE
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(7),
+            bg,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 16.0, rect.center().y),
+            Vec2::splat(14.0),
+        );
+        paint_provider_icon_in_rect(ui, icon_rect, kind, palette);
+
+        let count_text = count.to_string();
+        let pill_w = (count_text.len() as f32 * 6.5 + 10.0).max(20.0);
+        let pill_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 8.0 - pill_w * 0.5, rect.center().y),
+            Vec2::new(pill_w, 17.0),
+        );
+        if selected {
+            ui.painter()
+                .rect_filled(pill_rect, CornerRadius::same(5), palette.control);
+        }
+        ui.painter().text(
+            pill_rect.center(),
+            Align2::CENTER_CENTER,
+            &count_text,
+            semibold_font(10.0),
+            if selected {
+                palette.text
+            } else {
+                palette.text_muted
+            },
+        );
+
+        let text_rect = egui::Rect::from_min_max(
+            egui::pos2(icon_rect.right() + 7.0, rect.top()),
+            egui::pos2(
+                (pill_rect.left() - 6.0).max(icon_rect.right() + 20.0),
+                rect.bottom(),
+            ),
+        );
+        let mut text_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(text_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        text_ui.shrink_clip_rect(text_rect);
+        let text_color = if selected || resp.hovered() {
+            palette.text
+        } else {
+            palette.text_muted
+        };
+        text_ui.add(
+            egui::Label::new(
+                RichText::new(display_name)
+                    .font(if selected {
+                        semibold_font(12.5)
+                    } else {
+                        FontId::proportional(12.5)
+                    })
+                    .color(text_color),
+            )
+            .truncate()
+            .selectable(false),
+        );
+
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::Role::Button,
+                true,
+                selected,
+                format!("{display_name} ({count})"),
+            )
+        });
+        if resp.clicked() {
+            *action = Some(SidebarAction::Navigate(NavSection::Source(src.clone())));
+        }
+    }
+    if !sources.is_empty() || single_source_count > 0 {
+        nav_row(
+            ui,
+            NavRowSpec {
+                active: &state.nav,
+                target: NavSection::SingleSource,
+                label: catalog.tr("Single-Source Only"),
+                count: Some(single_source_count),
+                alert: false,
+            },
+            palette,
+            action,
+        );
+    }
 }
 
 fn render_filters_section(

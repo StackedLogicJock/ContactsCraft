@@ -158,12 +158,13 @@ mod native {
     use objc2_contacts::{
         CNAuthorizationStatus, CNContact, CNContactBirthdayKey, CNContactEmailAddressesKey,
         CNContactFamilyNameKey, CNContactGivenNameKey, CNContactIdentifierKey,
-        CNContactImageDataAvailableKey, CNContactJobTitleKey, CNContactNicknameKey,
-        CNContactNoteKey, CNContactOrganizationNameKey, CNContactPhoneNumbersKey,
-        CNContactPostalAddressesKey, CNContactStore, CNContactThumbnailImageDataKey, CNContainer,
-        CNEntityType, CNGroup, CNKeyDescriptor, CNLabelHome, CNLabelOther, CNLabelPhoneNumberMain,
-        CNLabelPhoneNumberMobile, CNLabelWork, CNLabeledValue, CNMutableContact,
-        CNMutablePostalAddress, CNPhoneNumber, CNPostalAddress, CNSaveRequest,
+        CNContactImageDataAvailableKey, CNContactImageDataKey, CNContactJobTitleKey,
+        CNContactNicknameKey, CNContactNoteKey, CNContactOrganizationNameKey,
+        CNContactPhoneNumbersKey, CNContactPostalAddressesKey, CNContactStore,
+        CNContactThumbnailImageDataKey, CNContainer, CNEntityType, CNGroup, CNKeyDescriptor,
+        CNLabelHome, CNLabelOther, CNLabelPhoneNumberMain, CNLabelPhoneNumberMobile, CNLabelWork,
+        CNLabeledValue, CNMutableContact, CNMutablePostalAddress, CNPhoneNumber, CNPostalAddress,
+        CNSaveRequest,
     };
     use objc2_foundation::{
         NSArray, NSCalendar, NSCalendarIdentifierGregorian, NSCopying, NSData, NSDateComponents,
@@ -261,6 +262,7 @@ mod native {
                 ProtocolObject::from_ref(CNContactPostalAddressesKey),
                 ProtocolObject::from_ref(CNContactBirthdayKey),
                 ProtocolObject::from_ref(CNContactImageDataAvailableKey),
+                ProtocolObject::from_ref(CNContactImageDataKey),
                 ProtocolObject::from_ref(CNContactThumbnailImageDataKey),
             ];
             if include_notes {
@@ -428,20 +430,29 @@ mod native {
                 })
                 .flatten();
 
-            let (avatar_bytes, avatar_hash) = if c.isKeyAvailable(CNContactImageDataAvailableKey)
-                && c.isKeyAvailable(CNContactThumbnailImageDataKey)
-                && c.imageDataAvailable()
+            let image_available =
+                c.isKeyAvailable(CNContactImageDataAvailableKey) && c.imageDataAvailable();
+            let raw_photo = if image_available || !c.isKeyAvailable(CNContactImageDataAvailableKey)
             {
-                c.thumbnailImageData()
-                    .map(|data| {
-                        let bytes = data.to_vec();
-                        let hash = hex::encode(Sha256::digest(&bytes));
-                        (Some(bytes), Some(hash))
-                    })
-                    .unwrap_or((None, None))
+                let thumb = c
+                    .isKeyAvailable(CNContactThumbnailImageDataKey)
+                    .then(|| c.thumbnailImageData())
+                    .flatten();
+                thumb.or_else(|| {
+                    c.isKeyAvailable(CNContactImageDataKey)
+                        .then(|| c.imageData())
+                        .flatten()
+                })
             } else {
-                (None, None)
+                None
             };
+            let (avatar_bytes, avatar_hash) = raw_photo
+                .map(|data| {
+                    let bytes = data.to_vec();
+                    let hash = hex::encode(Sha256::digest(&bytes));
+                    (Some(bytes), Some(hash))
+                })
+                .unwrap_or((None, None));
 
             let mut metadata = BTreeMap::new();
             metadata.insert("container_id".to_owned(), container.id.clone());
@@ -630,7 +641,7 @@ mod native {
                 contact.company.as_deref().unwrap_or(""),
             ));
             mutable.setJobTitle(&NSString::from_str(contact.title.as_deref().unwrap_or("")));
-            if include_notes {
+            if include_notes && mutable.isKeyAvailable(CNContactNoteKey) {
                 mutable.setNote(&NSString::from_str(contact.notes.as_deref().unwrap_or("")));
             }
 
@@ -688,7 +699,9 @@ mod native {
                 None => mutable.setBirthday(None),
             }
 
-            if let Some(bytes) = contact.avatar_bytes.as_deref() {
+            if let Some(bytes) = contact.avatar_bytes.as_deref()
+                && mutable.isKeyAvailable(CNContactImageDataKey)
+            {
                 let data = NSData::with_bytes(bytes);
                 mutable.setImageData(Some(&data));
             }
