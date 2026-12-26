@@ -317,6 +317,16 @@ pub enum HelpTab {
     About,
 }
 
+/// Category filter inside the Activity Log view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActivityFilter {
+    #[default]
+    All,
+    Merge,
+    Sync,
+    Details,
+}
+
 /// Host-only actions surfaced from `contactscraft-ui` to `apps/contactscraft`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostAction {
@@ -333,6 +343,7 @@ pub enum HostAction {
     },
     PickImportFile,
     PickExportFile(ExportFormat),
+    ExportDiagnostics(String),
     PickContactPhoto(Uuid),
 }
 
@@ -739,6 +750,12 @@ pub struct UiState {
     pub merge_tab: MergeTab,
     pub help_tab: HelpTab,
     pub backup_filter_tab: Option<BackupProvider>,
+    pub backup_retention_count: usize,
+    pub backup_retention_draft: String,
+    pub auto_backup_before_sync: bool,
+    pub backup_dir_display: String,
+    pub activity_filter: ActivityFilter,
+    pub activity_search: String,
     pub diagnostics_copied: bool,
     pub force_sync_checked: bool,
     pub confirm_override_checked: bool,
@@ -796,6 +813,12 @@ impl Default for UiState {
             merge_tab: MergeTab::Duplicates,
             help_tab: HelpTab::HowSyncWorks,
             backup_filter_tab: None,
+            backup_retention_count: 30,
+            backup_retention_draft: "30".to_owned(),
+            auto_backup_before_sync: true,
+            backup_dir_display: String::new(),
+            activity_filter: ActivityFilter::All,
+            activity_search: String::new(),
             diagnostics_copied: false,
             force_sync_checked: false,
             confirm_override_checked: false,

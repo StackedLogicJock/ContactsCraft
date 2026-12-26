@@ -94,6 +94,27 @@ impl DesktopShell {
                         }
                     }
                 }
+                HostAction::ExportDiagnostics(text) => {
+                    let stamp = chrono::Utc::now().format("%Y-%m-%d");
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Text", &["txt"])
+                        .set_file_name(format!("contactscraft-diagnostics-{stamp}.txt"))
+                        .save_file()
+                    {
+                        match std::fs::write(&path, text.as_bytes()) {
+                            Ok(()) => self.app.notify(format!(
+                                "Exported diagnostics to {}",
+                                path.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("diagnostics.txt")
+                            )),
+                            Err(err) => {
+                                self.app
+                                    .notify(format!("Failed to export diagnostics: {err}"));
+                            }
+                        }
+                    }
+                }
                 HostAction::PickContactPhoto(contact_id) => {
                     self.pick_contact_photo(contact_id);
                 }

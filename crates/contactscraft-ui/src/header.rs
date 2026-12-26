@@ -193,14 +193,14 @@ fn render_sync_buttons(
                 force: false,
             });
         }
-        if !compact_header
-            && ui
-                .button(catalog.tr("Dry-Run"))
-                .on_hover_text("Inspect pending outbound changes")
-                .clicked()
-        {
-            out.open_modal = Some(ActiveModal::DryRunPreview);
-        }
+        render_pending_changes_popover(
+            ui,
+            state,
+            catalog,
+            palette,
+            &mut out.host_actions,
+            &mut out.open_modal,
+        );
     } else {
         let label = if state.sync_running {
             "Syncing..."
@@ -226,6 +226,153 @@ fn render_sync_buttons(
             out.open_modal = Some(ActiveModal::DryRunPreview);
         }
     }
+}
+
+/// Interactive V1-style `• N pending ▾` popover showing pending creates/updates/deletes before sync.
+pub fn render_pending_changes_popover(
+    ui: &mut Ui,
+    state: &UiState,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+    host_actions: &mut Vec<HostAction>,
+    open_modal: &mut Option<ActiveModal>,
+) {
+    let pending = state.dry_run.total;
+    if pending == 0 {
+        return;
+    }
+    let btn_text = RichText::new(format!("• {pending} pending"))
+        .font(semibold_font(11.5))
+        .color(palette.warn);
+    ui.menu_button(btn_text, |ui| {
+        ui.set_min_width(340.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Pending Changes")
+                    .font(semibold_font(13.0))
+                    .color(palette.text),
+            );
+            crate::theme::pill_badge(
+                ui,
+                &pending.to_string(),
+                palette.warn,
+                palette.warn_soft,
+                palette.border,
+            );
+        });
+        ui.add_space(4.0);
+
+        // Summary breakdown (+Create / ~Update / -Delete)
+        let creates = state
+            .dry_run
+            .items
+            .iter()
+            .filter(|i| i.reason.label().to_ascii_lowercase().contains("new"))
+            .count();
+        let deletes = state
+            .dry_run
+            .items
+            .iter()
+            .filter(|i| i.reason.label().to_ascii_lowercase().contains("delet"))
+            .count();
+        let updates = state.dry_run.items.len().saturating_sub(creates + deletes);
+        ui.horizontal_wrapped(|ui| {
+            if creates > 0 {
+                crate::theme::pill_badge(
+                    ui,
+                    &format!("+{creates} Create"),
+                    palette.good,
+                    palette.good_soft,
+                    palette.border,
+                );
+            }
+            if updates > 0 {
+                crate::theme::pill_badge(
+                    ui,
+                    &format!("~{updates} Update"),
+                    palette.accent_text,
+                    palette.accent_soft,
+                    palette.border,
+                );
+            }
+            if deletes > 0 {
+                crate::theme::pill_badge(
+                    ui,
+                    &format!("-{deletes} Delete"),
+                    palette.bad,
+                    palette.bad_soft,
+                    palette.border,
+                );
+            }
+        });
+        ui.add_space(4.0);
+        ui.separator();
+
+        egui::ScrollArea::vertical()
+            .max_height(240.0)
+            .show(ui, |ui| {
+                if state.dry_run.items.is_empty() {
+                    ui.label(
+                        RichText::new("No pending changes waiting to push.")
+                            .small()
+                            .color(palette.text_muted),
+                    );
+                } else {
+                    for item in state.dry_run.items.iter().take(40) {
+                        ui.horizontal(|ui| {
+                            let (badge, fg, bg) =
+                                crate::theme::provider_badge_style(&item.provider, palette);
+                            crate::theme::pill_badge(ui, badge, fg, bg, palette.border);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&item.name)
+                                        .font(semibold_font(12.0))
+                                        .color(palette.text),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(item.reason.label())
+                                            .small()
+                                            .color(palette.text_muted),
+                                    );
+                                },
+                            );
+                        });
+                    }
+                    if state.dry_run.items.len() > 40 {
+                        ui.label(
+                            RichText::new(format!(
+                                "...and {} more (open Full Dry-Run to view all)",
+                                state.dry_run.items.len() - 40
+                            ))
+                            .small()
+                            .color(palette.text_muted),
+                        );
+                    }
+                }
+            });
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            if primary_button(ui, catalog.tr("Sync Now"), palette).clicked() {
+                host_actions.push(HostAction::TriggerSync {
+                    provider: None,
+                    force: false,
+                });
+                ui.close();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Full Dry-Run...").clicked() {
+                    *open_modal = Some(ActiveModal::DryRunPreview);
+                    ui.close();
+                }
+            });
+        });
+    });
 }
 
 fn render_data_menus(

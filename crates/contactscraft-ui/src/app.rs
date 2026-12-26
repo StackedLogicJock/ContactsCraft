@@ -94,6 +94,13 @@ impl ContactsCraftApp {
             cols.insert(0, ColumnId::Name);
         }
         self.state.visible_columns = cols;
+        self.state.backup_retention_count = prefs.retention_count.clamp(1, 500);
+        self.state.backup_retention_draft = self.state.backup_retention_count.to_string();
+        self.state.auto_backup_before_sync = prefs.auto_backup_before_sync;
+        let _ = self.engine.dispatch(Command::UpdateBackupSettings {
+            retention_count: self.state.backup_retention_count,
+            auto_backup_before_sync: self.state.auto_backup_before_sync,
+        });
     }
 
     /// Export current UI display preferences into an [`AppPrefs`] snapshot for persistence.
@@ -122,6 +129,8 @@ impl ContactsCraftApp {
                 .iter()
                 .map(|c| c.slug().to_owned())
                 .collect(),
+            retention_count: self.state.backup_retention_count,
+            auto_backup_before_sync: self.state.auto_backup_before_sync,
             ..AppPrefs::default()
         }
     }
@@ -288,6 +297,17 @@ impl ContactsCraftApp {
         }
         if let Ok(CommandOutput::SyncPreview(plan)) = self.engine.dispatch(Command::SyncPreview) {
             self.state.dry_run = *plan;
+        }
+        if let Ok(CommandOutput::BackupSettings {
+            retention_count,
+            auto_backup_before_sync,
+            backup_dir,
+        }) = self.engine.dispatch(Command::GetBackupSettings)
+        {
+            self.state.backup_retention_count = retention_count;
+            self.state.backup_retention_draft = retention_count.to_string();
+            self.state.auto_backup_before_sync = auto_backup_before_sync;
+            self.state.backup_dir_display = backup_dir;
         }
         if let Ok(CommandOutput::Backups { backups }) = self
             .engine
@@ -580,7 +600,12 @@ impl ContactsCraftApp {
                     self.run_command_list(out.commands);
                 }
                 NavSection::Activity => {
-                    let _ = render_activity(ui, &self.state, &self.catalog, &palette);
+                    let out = render_activity(ui, &mut self.state, &self.catalog, &palette);
+                    if let Some(m) = out.open_modal {
+                        self.open_modal(m);
+                    }
+                    self.pending_host_actions.extend(out.host_actions);
+                    self.run_command_list(out.commands);
                 }
                 _ => {
                     let mut table_ctx = TableCtx {

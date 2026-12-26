@@ -7,9 +7,10 @@ use contactscraft_engine::Command;
 use egui::{ComboBox, Margin, RichText, ScrollArea, Ui};
 use uuid::Uuid;
 
+use crate::header::render_pending_changes_popover;
 use crate::i18n::Catalog;
 use crate::icons::{paint_backup_provider_icon, paint_provider_icon, toggle_switch};
-use crate::state::{ActiveModal, ConfirmAction, HostAction, UiState};
+use crate::state::{ActiveModal, ActivityFilter, ConfirmAction, HostAction, UiState};
 use crate::theme::{
     ThemePalette, card_frame, danger_button, pill_badge, primary_button, semibold_font,
     subtle_card_frame,
@@ -39,6 +40,35 @@ fn account_profile_label(profile: AccountProfile) -> &'static str {
     }
 }
 
+fn provider_description(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::MacOs => {
+            "Native Apple Contacts bridge. Syncs iCloud & On My Mac containers while skipping mirrored cloud accounts when direct connectors are active."
+        }
+        ProviderKind::ICloud => {
+            "Direct Apple iCloud CardDAV sync with two-way updates, contact photos, and groups."
+        }
+        ProviderKind::Google => {
+            "Google People API OAuth2 two-way sync with labels, ETags, and high-res photos."
+        }
+        ProviderKind::M365 => {
+            "Microsoft Graph OAuth2 two-way sync for Outlook & Exchange contacts, categories, and photos."
+        }
+        ProviderKind::Local => "Local-only ContactsCraft hub storage.",
+    }
+}
+
+fn auto_sync_label(minutes: u32) -> &'static str {
+    match minutes {
+        0 => "Manual only",
+        5 => "Every 5 min",
+        15 => "Every 15 min",
+        30 => "Every 30 min",
+        60 => "Every 60 min",
+        _ => "Custom",
+    }
+}
+
 /// Render Sync Sources account management view.
 pub fn render_sync_sources(
     ui: &mut Ui,
@@ -53,11 +83,21 @@ pub fn render_sync_sources(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(catalog.tr("Sync Sources"))
-                            .font(semibold_font(20.0))
-                            .color(palette.text),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(catalog.tr("Sync Sources"))
+                                .font(semibold_font(20.0))
+                                .color(palette.text),
+                        );
+                        render_pending_changes_popover(
+                            ui,
+                            state,
+                            catalog,
+                            palette,
+                            &mut out.host_actions,
+                            &mut out.open_modal,
+                        );
+                    });
                     ui.label(
                         RichText::new("Configure Google, Apple iCloud CardDAV, Microsoft 365, and Local macOS Contacts")
                             .small()
@@ -67,6 +107,16 @@ pub fn render_sync_sources(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if primary_button(ui, "+ Add Source", palette).clicked() {
                         out.open_modal = Some(ActiveModal::AddAccount);
+                    }
+                    if !state.accounts.is_empty()
+                        && ui
+                            .add_enabled(!state.sync_running, egui::Button::new("Sync All"))
+                            .clicked()
+                    {
+                        out.host_actions.push(HostAction::TriggerSync {
+                            provider: None,
+                            force: false,
+                        });
                     }
                 });
             });
@@ -90,6 +140,14 @@ pub fn render_sync_sources(
                     let mut changed = false;
                     let is_connected = acc.provider == ProviderKind::MacOs
                         || state.configured_credential_ids.contains(&acc.id);
+                    let contact_count = state
+                        .contacts
+                        .iter()
+                        .filter(|c| {
+                            c.links.contains_key(&acc.id)
+                                || c.source_accounts.contains_key(&acc.id)
+                        })
+                        .count();
                     card_frame(palette).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -121,6 +179,13 @@ pub fn render_sync_sources(
                                     palette.border,
                                 );
                             }
+                            pill_badge(
+                                ui,
+                                &format!("{contact_count} contacts"),
+                                palette.text,
+                                palette.control,
+                                palette.border,
+                            );
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if danger_button(ui, "Remove", palette).clicked() {
@@ -159,8 +224,14 @@ pub fn render_sync_sources(
                                 }
                             });
                         });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(provider_description(acc.provider))
+                                .small()
+                                .color(palette.text_muted),
+                        );
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ComboBox::from_id_salt(format!("dir_{}", acc.id))
                                 .selected_text(sync_direction_label(updated.sync_direction, catalog))
                                 .show_ui(ui, |ui| {
@@ -213,6 +284,22 @@ pub fn render_sync_sources(
                                             "Personal",
                                         )
                                         .changed();
+                                });
+                            ComboBox::from_id_salt(format!("auto_{}", acc.id))
+                                .selected_text(format!(
+                                    "Auto-sync: {}",
+                                    auto_sync_label(updated.auto_sync_minutes)
+                                ))
+                                .show_ui(ui, |ui| {
+                                    for mins in [0u32, 5, 15, 30, 60] {
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut updated.auto_sync_minutes,
+                                                mins,
+                                                auto_sync_label(mins),
+                                            )
+                                            .changed();
+                                    }
                                 });
                         });
                         if let Some(err) = &acc.last_error {
@@ -372,6 +459,72 @@ pub fn render_backups(
             });
 
             ui.add_space(14.0);
+
+            // V1-style Backup Configuration bar (auto-backup toggle + retention limit defaulting to 30).
+            card_frame(palette).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    if toggle_switch(
+                        ui,
+                        &mut state.auto_backup_before_sync,
+                        "Auto-backup before every sync",
+                        palette,
+                    )
+                    .changed()
+                    {
+                        out.commands.push(Command::UpdateBackupSettings {
+                            retention_count: state.backup_retention_count,
+                            auto_backup_before_sync: state.auto_backup_before_sync,
+                        });
+                    }
+                    if !state.backup_dir_display.is_empty() {
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&state.backup_dir_display)
+                                    .small()
+                                    .monospace()
+                                    .color(palette.text_muted),
+                            )
+                            .truncate(),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if primary_button(ui, "Save", palette).clicked() {
+                            let parsed = state
+                                .backup_retention_draft
+                                .trim()
+                                .parse::<usize>()
+                                .unwrap_or(30)
+                                .clamp(1, 500);
+                            state.backup_retention_count = parsed;
+                            state.backup_retention_draft = parsed.to_string();
+                            out.commands.push(Command::UpdateBackupSettings {
+                                retention_count: parsed,
+                                auto_backup_before_sync: state.auto_backup_before_sync,
+                            });
+                            state.live_status =
+                                format!("Backup retention updated to {parsed} days / snapshots");
+                        }
+                        ui.label(
+                            RichText::new("days / snapshots per provider")
+                                .small()
+                                .color(palette.text_muted),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.backup_retention_draft)
+                                .desired_width(48.0),
+                        );
+                        ui.label(
+                            RichText::new("Keep max")
+                                .small()
+                                .color(palette.text_muted),
+                        );
+                    });
+                });
+            });
+
+            ui.add_space(12.0);
 
             // Filter tabs + snapshot table inside an elevated card.
             let tabs: &[(Option<BackupProvider>, &str)] = &[
@@ -619,49 +772,259 @@ fn format_opt_value(val: Option<&str>) -> &str {
     }
 }
 
-/// Render redacted Activity Log view.
+fn infer_activity_filter(category: &str, action: &str) -> ActivityFilter {
+    let cat = category.to_ascii_lowercase();
+    let act = action.to_ascii_lowercase();
+    if cat == "merge" || act.contains("merge") {
+        ActivityFilter::Merge
+    } else if cat == "details"
+        || cat == "contact"
+        || cat == "group"
+        || act.contains("edit")
+        || act.contains("avatar")
+        || act.contains("photo")
+    {
+        ActivityFilter::Details
+    } else {
+        ActivityFilter::Sync
+    }
+}
+
+fn format_diagnostics_text(
+    entries: &[contactscraft_engine::ActivityEvent],
+    filter: ActivityFilter,
+) -> String {
+    let filter_name = match filter {
+        ActivityFilter::All => "ALL",
+        ActivityFilter::Merge => "MERGES",
+        ActivityFilter::Sync => "SYNC",
+        ActivityFilter::Details => "DETAILS",
+    };
+    let mut lines = vec![
+        format!(
+            "ContactsCraft Sync & Audit Diagnostics ({})",
+            chrono::Utc::now().to_rfc3339()
+        ),
+        format!(
+            "Filter: {filter_name} | Entries: {} | Tokens & Secrets Redacted",
+            entries.len()
+        ),
+        "---".to_owned(),
+    ];
+    if entries.is_empty() {
+        lines.push("(no log entries)".to_owned());
+    } else {
+        for e in entries {
+            lines.push(format!(
+                "{} [{}] [{}] ({}) {}",
+                e.timestamp.to_rfc3339(),
+                e.category,
+                e.provider,
+                e.action,
+                e.detail
+            ));
+            for fc in &e.field_changes {
+                lines.push(format!(
+                    "    diff: {} · {}: {} -> {}",
+                    fc.contact_name,
+                    fc.field,
+                    format_opt_value(fc.old_value.as_deref()),
+                    format_opt_value(fc.new_value.as_deref())
+                ));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn date_group_label(ts: chrono::DateTime<chrono::Utc>) -> String {
+    let today = chrono::Utc::now().date_naive();
+    let target = ts.date_naive();
+    let diff = today.signed_duration_since(target).num_days();
+    if diff == 0 {
+        "Today".to_owned()
+    } else if diff == 1 {
+        "Yesterday".to_owned()
+    } else {
+        ts.format("%b %d, %Y").to_string()
+    }
+}
+
+/// Render redacted Activity Log view matching V1's SyncActivityLogPanel with filters, date grouping, copy, and export.
 pub fn render_activity(
     ui: &mut Ui,
-    state: &UiState,
+    state: &mut UiState,
     catalog: &Catalog,
     palette: &ThemePalette,
 ) -> ViewOutput {
+    let mut out = ViewOutput::default();
+    let mut c_merge = 0usize;
+    let mut c_sync = 0usize;
+    let mut c_details = 0usize;
+    for evt in &state.activity {
+        match infer_activity_filter(&evt.category, &evt.action) {
+            ActivityFilter::Merge => c_merge += 1,
+            ActivityFilter::Details => c_details += 1,
+            ActivityFilter::Sync | ActivityFilter::All => c_sync += 1,
+        }
+    }
+    let query = state.activity_search.trim().to_ascii_lowercase();
+    let filtered: Vec<_> = state
+        .activity
+        .iter()
+        .filter(|evt| {
+            let cat_ok = state.activity_filter == ActivityFilter::All
+                || infer_activity_filter(&evt.category, &evt.action) == state.activity_filter;
+            let q_ok = query.is_empty()
+                || evt.detail.to_ascii_lowercase().contains(&query)
+                || evt.provider.to_ascii_lowercase().contains(&query)
+                || evt.action.to_ascii_lowercase().contains(&query)
+                || evt.field_changes.iter().any(|fc| {
+                    fc.contact_name.to_ascii_lowercase().contains(&query)
+                        || fc.field.to_ascii_lowercase().contains(&query)
+                });
+            cat_ok && q_ok
+        })
+        .cloned()
+        .collect();
+
     egui::Frame::NONE
         .fill(palette.panel)
         .inner_margin(Margin::same(20))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(catalog.tr("Activity Log"))
-                    .font(semibold_font(20.0))
-                    .color(palette.text),
-            );
-            ui.label(
-                RichText::new(
-                    "Redacted field-level audit trail across local edits and provider syncs",
-                )
-                .small()
-                .color(palette.text_muted),
-            );
-            ui.add_space(14.0);
-
-            ScrollArea::vertical().show(ui, |ui| {
-                if state.activity.is_empty() {
-                    card_frame(palette).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("No activity recorded yet.").color(palette.text_muted),
+                            RichText::new(catalog.tr("Activity Log"))
+                                .font(semibold_font(20.0))
+                                .color(palette.text),
+                        );
+                        pill_badge(
+                            ui,
+                            "Secrets Redacted",
+                            palette.good,
+                            palette.good_soft,
+                            palette.border,
                         );
                     });
-                }
-                for evt in &state.activity {
+                    ui.label(
+                        RichText::new(
+                            "Redacted field-level audit trail across local edits, merges, backups, and provider syncs",
+                        )
+                        .small()
+                        .color(palette.text_muted),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if primary_button(ui, "Export (.txt)", palette).clicked() {
+                        let text = format_diagnostics_text(&filtered, state.activity_filter);
+                        out.host_actions.push(HostAction::ExportDiagnostics(text));
+                    }
+                    let copy_lbl = if state.diagnostics_copied {
+                        "Copied!"
+                    } else {
+                        "Copy Diagnostics"
+                    };
+                    if ui.button(copy_lbl).clicked() {
+                        let text = format_diagnostics_text(&filtered, state.activity_filter);
+                        ui.ctx().copy_text(text);
+                        state.diagnostics_copied = true;
+                        state.live_status = "Copied sync diagnostics to clipboard".to_owned();
+                    }
+                    if ui.button("Refresh").clicked() {
+                        out.commands
+                            .push(Command::ListActivity { limit: Some(200) });
+                        state.diagnostics_copied = false;
+                    }
+                });
+            });
+            ui.add_space(12.0);
+
+            // Filter pills + search input
+            card_frame(palette).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let pills = [
+                        (ActivityFilter::All, "All", state.activity.len()),
+                        (ActivityFilter::Merge, "Merges", c_merge),
+                        (ActivityFilter::Sync, "Sync", c_sync),
+                        (ActivityFilter::Details, "Details", c_details),
+                    ];
+                    for (tab, label, count) in pills {
+                        let active = state.activity_filter == tab;
+                        let fill = if active {
+                            palette.accent
+                        } else {
+                            palette.control
+                        };
+                        let fg = if active {
+                            palette.on_accent
+                        } else {
+                            palette.text_muted
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("{label} ({count})"))
+                                        .font(semibold_font(11.5))
+                                        .color(fg),
+                                )
+                                .fill(fill)
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(egui::CornerRadius::same(6)),
+                            )
+                            .clicked()
+                        {
+                            state.activity_filter = tab;
+                            state.diagnostics_copied = false;
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.activity_search)
+                                .hint_text("Filter activity...")
+                                .desired_width(200.0),
+                        );
+                    });
+                });
+            });
+            ui.add_space(10.0);
+
+            ScrollArea::vertical().show(ui, |ui| {
+                if filtered.is_empty() {
                     card_frame(palette).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(
-                                    evt.timestamp.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
-                                )
-                                .small()
+                        ui.label(
+                            RichText::new("No matching activity entries.")
                                 .color(palette.text_muted),
+                        );
+                    });
+                    return;
+                }
+                let mut current_day = String::new();
+                for evt in &filtered {
+                    let day = date_group_label(evt.timestamp);
+                    if day != current_day {
+                        if !current_day.is_empty() {
+                            ui.add_space(6.0);
+                        }
+                        ui.label(
+                            RichText::new(&day)
+                                .font(semibold_font(11.0))
+                                .color(palette.text_muted),
+                        );
+                        ui.add_space(4.0);
+                        current_day = day;
+                    }
+                    card_frame(palette).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(evt.timestamp.format("%H:%M:%S UTC").to_string())
+                                    .small()
+                                    .monospace()
+                                    .color(palette.text_muted),
                             );
                             pill_badge(
                                 ui,
@@ -670,27 +1033,70 @@ pub fn render_activity(
                                 palette.accent_soft,
                                 palette.border,
                             );
-                            ui.label(RichText::new(&evt.detail).font(semibold_font(12.5)));
-                        });
-                        for change in &evt.field_changes {
+                            if !evt.provider.is_empty() {
+                                let (p_lbl, p_fg, p_bg) =
+                                    crate::theme::provider_badge_style(&evt.provider, palette);
+                                pill_badge(ui, p_lbl, p_fg, p_bg, palette.border);
+                            }
+                            if !evt.action.is_empty() {
+                                pill_badge(
+                                    ui,
+                                    &evt.action,
+                                    palette.text_muted,
+                                    palette.control,
+                                    palette.border,
+                                );
+                            }
                             ui.label(
-                                RichText::new(format!(
-                                    "  {} · {}: {} → {}",
-                                    change.contact_name,
-                                    change.field,
-                                    format_opt_value(change.old_value.as_deref()),
-                                    format_opt_value(change.new_value.as_deref()),
-                                ))
-                                .small()
-                                .color(palette.text_muted),
+                                RichText::new(&evt.detail)
+                                    .font(semibold_font(12.5))
+                                    .color(palette.text),
                             );
+                        });
+                        if !evt.field_changes.is_empty() {
+                            ui.add_space(6.0);
+                            subtle_card_frame(palette).show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                for change in &evt.field_changes {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(&change.contact_name)
+                                                .small()
+                                                .font(semibold_font(11.5))
+                                                .color(palette.text),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("· {}:", change.field))
+                                                .small()
+                                                .color(palette.text_muted),
+                                        );
+                                        ui.label(
+                                            RichText::new(format_opt_value(
+                                                change.old_value.as_deref(),
+                                            ))
+                                            .small()
+                                            .color(palette.bad),
+                                        );
+                                        ui.label(
+                                            RichText::new("→").small().color(palette.text_muted),
+                                        );
+                                        ui.label(
+                                            RichText::new(format_opt_value(
+                                                change.new_value.as_deref(),
+                                            ))
+                                            .small()
+                                            .color(palette.good),
+                                        );
+                                    });
+                                }
+                            });
                         }
                     });
                     ui.add_space(6.0);
                 }
             });
         });
-    ViewOutput::default()
+    out
 }
 
 fn backup_provider_slug(provider: BackupProvider) -> &'static str {

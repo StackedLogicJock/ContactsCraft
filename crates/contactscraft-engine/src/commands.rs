@@ -225,6 +225,11 @@ pub enum Command {
     },
 
     // Backups & Trash
+    GetBackupSettings,
+    UpdateBackupSettings {
+        retention_count: usize,
+        auto_backup_before_sync: bool,
+    },
     ListBackups {
         #[serde(default)]
         provider: Option<BackupProvider>,
@@ -381,6 +386,11 @@ pub enum CommandOutput {
     SyncResult(Box<SyncCycleReport>),
     Backups {
         backups: Vec<BackupEntry>,
+    },
+    BackupSettings {
+        retention_count: usize,
+        auto_backup_before_sync: bool,
+        backup_dir: String,
     },
     Backup(BackupEntry),
     BackupRestored {

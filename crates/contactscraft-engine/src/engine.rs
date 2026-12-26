@@ -427,6 +427,23 @@ impl Engine {
             Command::SyncRun { .. } => Err(EngineError::Unsupported(
                 "use dispatch_async() to execute SyncRun",
             )),
+            Command::GetBackupSettings => Ok(CommandOutput::BackupSettings {
+                retention_count: self.backup_settings.retention_count,
+                auto_backup_before_sync: self.backup_settings.auto_backup_before_sync,
+                backup_dir: self.backup_settings.backup_dir.display().to_string(),
+            }),
+            Command::UpdateBackupSettings {
+                retention_count,
+                auto_backup_before_sync,
+            } => {
+                self.backup_settings.retention_count = retention_count.clamp(1, 500);
+                self.backup_settings.auto_backup_before_sync = auto_backup_before_sync;
+                Ok(CommandOutput::BackupSettings {
+                    retention_count: self.backup_settings.retention_count,
+                    auto_backup_before_sync: self.backup_settings.auto_backup_before_sync,
+                    backup_dir: self.backup_settings.backup_dir.display().to_string(),
+                })
+            }
             Command::ListBackups { provider } => Ok(CommandOutput::Backups {
                 backups: list_snapshots(provider, &self.backup_settings)?,
             }),
