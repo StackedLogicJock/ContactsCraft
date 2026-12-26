@@ -20,8 +20,8 @@ pub use avatar::{AvatarCache, contact_initials};
 pub use i18n::Catalog;
 pub use state::{
     ALL_COLUMNS, AccountDraft, ActiveModal, BulkEditDraft, ColumnFilterMode, ColumnId,
-    ContactDraft, DEFAULT_VISIBLE_COLUMNS, HostAction, InlineEditState, MergeTab, NavSection,
-    SmartFilterDraft, SortColumn, SortDir, UiState, format_contact_name,
+    ContactDraft, DEFAULT_VISIBLE_COLUMNS, HelpTab, HostAction, InlineEditState, MergeTab,
+    NavSection, SmartFilterDraft, SortColumn, SortDir, UiState, format_contact_name,
 };
-pub use table::filtered_contacts;
+pub use table::{compute_rendered_column_widths, filtered_contacts};
 pub use theme::{NameFormat, RowDensity, ThemeMode, ThemePalette, apply_theme, resolve_palette};

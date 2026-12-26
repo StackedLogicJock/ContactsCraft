@@ -177,6 +177,21 @@ mod native {
         skip_reason_label,
     };
 
+    fn catch_objc<T, F>(op: &str, f: F) -> Result<T, SyncError>
+    where
+        F: FnOnce() -> Result<T, SyncError>,
+    {
+        match objc2::exception::catch(std::panic::AssertUnwindSafe(f)) {
+            Ok(res) => res,
+            Err(Some(exc)) => Err(SyncError::Io(format!(
+                "macOS Contacts exception during {op}: {exc}"
+            ))),
+            Err(None) => Err(SyncError::Io(format!(
+                "macOS Contacts threw an unknown Objective-C exception during {op}"
+            ))),
+        }
+    }
+
     fn request_contacts_access() -> Result<(), SyncError> {
         let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let block = RcBlock::new(move |granted: Bool, err: *mut NSError| {
@@ -208,23 +223,25 @@ mod native {
     }
 
     pub(crate) fn check_authorization() -> Result<(), SyncError> {
-        // SAFETY: Class method on `CNContactStore` is documented thread-safe and takes a plain
-        // `NSInteger` enum value with no borrowed pointers.
-        let status =
-            unsafe { CNContactStore::authorizationStatusForEntityType(CNEntityType::Contacts) };
-        match status {
-            CNAuthorizationStatus::Authorized | CNAuthorizationStatus::Limited => Ok(()),
-            CNAuthorizationStatus::NotDetermined => request_contacts_access(),
-            CNAuthorizationStatus::Denied => Err(SyncError::Auth(
-                "macOS Contacts access denied; enable ContactsCraft in System Settings > Privacy & Security > Contacts".to_owned(),
-            )),
-            CNAuthorizationStatus::Restricted => Err(SyncError::Auth(
-                "macOS Contacts access is restricted by system policy".to_owned(),
-            )),
-            _ => Err(SyncError::Auth(
-                "macOS Contacts permission not yet granted; allow ContactsCraft in System Settings > Privacy & Security > Contacts".to_owned(),
-            )),
-        }
+        catch_objc("authorization check", || {
+            // SAFETY: Class method on `CNContactStore` is documented thread-safe and takes a plain
+            // `NSInteger` enum value with no borrowed pointers.
+            let status =
+                unsafe { CNContactStore::authorizationStatusForEntityType(CNEntityType::Contacts) };
+            match status {
+                CNAuthorizationStatus::Authorized | CNAuthorizationStatus::Limited => Ok(()),
+                CNAuthorizationStatus::NotDetermined => request_contacts_access(),
+                CNAuthorizationStatus::Denied => Err(SyncError::Auth(
+                    "macOS Contacts access denied; enable ContactsCraft in System Settings > Privacy & Security > Contacts".to_owned(),
+                )),
+                CNAuthorizationStatus::Restricted => Err(SyncError::Auth(
+                    "macOS Contacts access is restricted by system policy".to_owned(),
+                )),
+                _ => Err(SyncError::Auth(
+                    "macOS Contacts permission not yet granted; allow ContactsCraft in System Settings > Privacy & Security > Contacts".to_owned(),
+                )),
+            }
+        })
     }
 
     fn fetch_keys(include_notes: bool) -> Retained<NSArray<ProtocolObject<dyn CNKeyDescriptor>>> {
@@ -258,14 +275,18 @@ mod native {
     }
 
     fn list_containers(store: &CNContactStore) -> Result<Vec<BridgedContainer>, SyncError> {
-        // SAFETY: `defaultContainerIdentifier` and `containersMatchingPredicate_error(None)`
-        // are standard read-only methods on `CNContactStore`; returned objects are retained.
-        let (default_id, ns_containers) = unsafe {
-            let def = store.defaultContainerIdentifier().to_string();
-            let list = store
+        let default_id = catch_objc("defaultContainerIdentifier", || {
+            // SAFETY: `defaultContainerIdentifier` is a read-only method returning a retained string.
+            Ok(unsafe { store.defaultContainerIdentifier().to_string() })
+        })
+        .unwrap_or_default();
+
+        // SAFETY: `containersMatchingPredicate_error(None)` is a standard read-only method on
+        // `CNContactStore`; returned objects are retained.
+        let ns_containers = unsafe {
+            store
                 .containersMatchingPredicate_error(None)
-                .map_err(|err| SyncError::Io(format!("failed listing containers: {err}")))?;
-            (def, list)
+                .map_err(|err| SyncError::Io(format!("failed listing containers: {err}")))?
         };
 
         let mut out = Vec::with_capacity(ns_containers.count());
@@ -314,77 +335,103 @@ mod native {
         container: &BridgedContainer,
         include_notes: bool,
     ) -> RemoteContactRecord {
-        // SAFETY: All accessed keys were requested in `fetch_keys(include_notes)` when querying
-        // `CNContactStore`, and each returned Objective-C object is retained by `objc2`.
+        // SAFETY: Every optional/entitled `CNContact` key is guarded by `isKeyAvailable` before
+        // accessing its getter, and each returned Objective-C object is retained by `objc2`.
         unsafe {
             let remote_id = c.identifier().to_string();
             let first_name = c.givenName().to_string();
             let last_name = c.familyName().to_string();
-            let nick_name = opt_non_empty(c.nickname().to_string());
-            let company = opt_non_empty(c.organizationName().to_string());
-            let title = opt_non_empty(c.jobTitle().to_string());
-            let notes = include_notes
+            let nick_name = c
+                .isKeyAvailable(CNContactNicknameKey)
+                .then(|| opt_non_empty(c.nickname().to_string()))
+                .flatten();
+            let company = c
+                .isKeyAvailable(CNContactOrganizationNameKey)
+                .then(|| opt_non_empty(c.organizationName().to_string()))
+                .flatten();
+            let title = c
+                .isKeyAvailable(CNContactJobTitleKey)
+                .then(|| opt_non_empty(c.jobTitle().to_string()))
+                .flatten();
+            let notes = (include_notes && c.isKeyAvailable(CNContactNoteKey))
                 .then(|| opt_non_empty(c.note().to_string()))
                 .flatten();
 
-            let emails: Vec<EmailEntry> = c
-                .emailAddresses()
-                .iter()
-                .filter_map(|item| {
-                    let email = item.value().to_string();
-                    (!email.trim().is_empty()).then(|| EmailEntry {
-                        label: clean_label(item.label(), "Other"),
-                        email: email.trim().to_owned(),
+            let emails: Vec<EmailEntry> = if c.isKeyAvailable(CNContactEmailAddressesKey) {
+                c.emailAddresses()
+                    .iter()
+                    .filter_map(|item| {
+                        let email = item.value().to_string();
+                        (!email.trim().is_empty()).then(|| EmailEntry {
+                            label: clean_label(item.label(), "Other"),
+                            email: email.trim().to_owned(),
+                        })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let phones: Vec<PhoneEntry> = if c.isKeyAvailable(CNContactPhoneNumbersKey) {
+                c.phoneNumbers()
+                    .iter()
+                    .filter_map(|item| {
+                        let number = item.value().stringValue().to_string();
+                        (!number.trim().is_empty()).then(|| PhoneEntry {
+                            label: clean_label(item.label(), "Mobile"),
+                            number: number.trim().to_owned(),
+                            country_code: None,
+                        })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let addresses: Vec<AddressEntry> = if c.isKeyAvailable(CNContactPostalAddressesKey) {
+                c.postalAddresses()
+                    .iter()
+                    .map(|item| {
+                        let addr = item.value();
+                        AddressEntry {
+                            label: clean_label(item.label(), "Home"),
+                            street: opt_non_empty(addr.street().to_string()),
+                            city: opt_non_empty(addr.city().to_string()),
+                            state: opt_non_empty(addr.state().to_string()),
+                            zip: opt_non_empty(addr.postalCode().to_string()),
+                            country: opt_non_empty(addr.country().to_string()),
+                            formatted: None,
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let birthday = c
+                .isKeyAvailable(CNContactBirthdayKey)
+                .then(|| {
+                    c.birthday().and_then(|dc| {
+                        let m = dc.month();
+                        let d = dc.day();
+                        let y = dc.year();
+                        if (1..=12).contains(&m) && (1..=31).contains(&d) {
+                            if (1..=9999).contains(&y) {
+                                Some(format!("{y:04}-{m:02}-{d:02}"))
+                            } else {
+                                Some(format!("--{m:02}-{d:02}"))
+                            }
+                        } else {
+                            None
+                        }
                     })
                 })
-                .collect();
+                .flatten();
 
-            let phones: Vec<PhoneEntry> = c
-                .phoneNumbers()
-                .iter()
-                .filter_map(|item| {
-                    let number = item.value().stringValue().to_string();
-                    (!number.trim().is_empty()).then(|| PhoneEntry {
-                        label: clean_label(item.label(), "Mobile"),
-                        number: number.trim().to_owned(),
-                        country_code: None,
-                    })
-                })
-                .collect();
-
-            let addresses: Vec<AddressEntry> = c
-                .postalAddresses()
-                .iter()
-                .map(|item| {
-                    let addr = item.value();
-                    AddressEntry {
-                        label: clean_label(item.label(), "Home"),
-                        street: opt_non_empty(addr.street().to_string()),
-                        city: opt_non_empty(addr.city().to_string()),
-                        state: opt_non_empty(addr.state().to_string()),
-                        zip: opt_non_empty(addr.postalCode().to_string()),
-                        country: opt_non_empty(addr.country().to_string()),
-                        formatted: None,
-                    }
-                })
-                .collect();
-
-            let birthday = c.birthday().and_then(|dc| {
-                let m = dc.month();
-                let d = dc.day();
-                let y = dc.year();
-                if (1..=12).contains(&m) && (1..=31).contains(&d) {
-                    if (1..=9999).contains(&y) {
-                        Some(format!("{y:04}-{m:02}-{d:02}"))
-                    } else {
-                        Some(format!("--{m:02}-{d:02}"))
-                    }
-                } else {
-                    None
-                }
-            });
-
-            let (avatar_bytes, avatar_hash) = if c.imageDataAvailable() {
+            let (avatar_bytes, avatar_hash) = if c.isKeyAvailable(CNContactImageDataAvailableKey)
+                && c.isKeyAvailable(CNContactThumbnailImageDataKey)
+                && c.imageDataAvailable()
+            {
                 c.thumbnailImageData()
                     .map(|data| {
                         let bytes = data.to_vec();
@@ -441,7 +488,44 @@ mod native {
         }
     }
 
+    fn fetch_container_contacts(
+        store: &CNContactStore,
+        container_id: &str,
+        keys: &NSArray<ProtocolObject<dyn CNKeyDescriptor>>,
+    ) -> Result<Retained<NSArray<CNContact>>, (bool, SyncError)> {
+        let ns_id = NSString::from_str(container_id);
+        match objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: Valid `NSString` container identifier and retained key descriptor array.
+            unsafe {
+                let pred = CNContact::predicateForContactsInContainerWithIdentifier(&ns_id);
+                store.unifiedContactsMatchingPredicate_keysToFetch_error(&pred, keys)
+            }
+        })) {
+            Ok(Ok(list)) => Ok(list),
+            Ok(Err(err)) => {
+                let retry_without_notes = is_notes_entitlement_error(&err);
+                Err((
+                    retry_without_notes,
+                    SyncError::Io(format!("macOS Contacts fetch failed: {err}")),
+                ))
+            }
+            Err(exc) => {
+                let detail = exc.map_or_else(|| "unknown exception".to_owned(), |e| e.to_string());
+                Err((
+                    true,
+                    SyncError::Io(format!("macOS Contacts fetch exception: {detail}")),
+                ))
+            }
+        }
+    }
+
     pub(crate) fn pull_blocking(
+        enabled_cloud_providers: &HashSet<String>,
+    ) -> Result<PullResult, SyncError> {
+        catch_objc("pull", || pull_blocking_inner(enabled_cloud_providers))
+    }
+
+    fn pull_blocking_inner(
         enabled_cloud_providers: &HashSet<String>,
     ) -> Result<PullResult, SyncError> {
         check_authorization()?;
@@ -457,58 +541,48 @@ mod native {
             if should_skip_mirrored_container(container, enabled_cloud_providers) {
                 continue;
             }
-            let ns_id = NSString::from_str(&container.id);
-            // SAFETY: Valid `NSString` container identifier and retained key descriptor array.
-            let fetched = unsafe {
-                let pred = CNContact::predicateForContactsInContainerWithIdentifier(&ns_id);
-                store.unifiedContactsMatchingPredicate_keysToFetch_error(&pred, &keys)
-            };
-            let list = match fetched {
+            let list = match fetch_container_contacts(&store, &container.id, &keys) {
                 Ok(list) => list,
-                Err(err) if include_notes && is_notes_entitlement_error(&err) => {
+                Err((true, _)) if include_notes => {
                     include_notes = false;
                     keys = fetch_keys(false);
-                    // SAFETY: Retrying the same read-only container fetch without `CNContactNoteKey`.
-                    unsafe {
-                        let pred = CNContact::predicateForContactsInContainerWithIdentifier(&ns_id);
-                        store
-                            .unifiedContactsMatchingPredicate_keysToFetch_error(&pred, &keys)
-                            .map_err(|e| {
-                                SyncError::Io(format!("macOS Contacts fetch failed: {e}"))
-                            })?
-                    }
+                    fetch_container_contacts(&store, &container.id, &keys).map_err(|(_, e)| e)?
                 }
-                Err(err) => {
-                    return Err(SyncError::Io(format!("macOS Contacts fetch failed: {err}")));
-                }
+                Err((_, err)) => return Err(err),
             };
             for contact in list.iter() {
-                let rec = cn_contact_to_record(&contact, container, include_notes);
-                if seen_ids.insert(rec.remote_id.clone()) {
+                if let Ok(rec) = catch_objc("convert contact", || {
+                    Ok(cn_contact_to_record(&contact, container, include_notes))
+                }) && seen_ids.insert(rec.remote_id.clone())
+                {
                     records.push(rec);
                 }
             }
         }
 
-        // SAFETY: `groupsMatchingPredicate_error(None)` reads all groups without mutating state.
-        let groups = unsafe {
-            store
-                .groupsMatchingPredicate_error(None)
-                .map(|arr| {
-                    arr.iter()
-                        .map(|g: Retained<CNGroup>| {
-                            let gid = g.identifier();
-                            let member_remote_ids = fetch_group_member_ids(&store, &gid);
-                            contactscraft_sync::RemoteGroupRecord {
-                                remote_id: gid.to_string(),
-                                name: g.name().to_string(),
-                                member_remote_ids,
-                            }
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+        let groups = catch_objc("fetch groups", || {
+            // SAFETY: `groupsMatchingPredicate_error(None)` reads all groups without mutating state.
+            let out = unsafe {
+                store
+                    .groupsMatchingPredicate_error(None)
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|g: Retained<CNGroup>| {
+                                let gid = g.identifier();
+                                let member_remote_ids = fetch_group_member_ids(&store, &gid);
+                                contactscraft_sync::RemoteGroupRecord {
+                                    remote_id: gid.to_string(),
+                                    name: g.name().to_string(),
+                                    member_remote_ids,
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            Ok(out)
+        })
+        .unwrap_or_default();
 
         Ok(PullResult {
             records,
@@ -685,6 +759,16 @@ mod native {
         contact: &CanonicalContact,
         existing_id: Option<&str>,
     ) -> Result<PushResult, SyncError> {
+        catch_objc("push", || {
+            push_blocking_inner(enabled_cloud_providers, contact, existing_id)
+        })
+    }
+
+    fn push_blocking_inner(
+        enabled_cloud_providers: &HashSet<String>,
+        contact: &CanonicalContact,
+        existing_id: Option<&str>,
+    ) -> Result<PushResult, SyncError> {
         check_authorization()?;
         // SAFETY: `CNContactStore::new()` allocates a thread-safe store handle.
         let store = unsafe { CNContactStore::new() };
@@ -819,6 +903,10 @@ mod native {
     }
 
     pub(crate) fn delete_blocking(remote_id: &str) -> Result<bool, SyncError> {
+        catch_objc("delete", || delete_blocking_inner(remote_id))
+    }
+
+    fn delete_blocking_inner(remote_id: &str) -> Result<bool, SyncError> {
         check_authorization()?;
         // SAFETY: `CNContactStore::new()` allocates a thread-safe store handle.
         let store = unsafe { CNContactStore::new() };

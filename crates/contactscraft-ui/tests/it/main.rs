@@ -5,8 +5,8 @@ use contactscraft_core::{
 use contactscraft_engine::{Command, CommandOutput, Engine};
 use contactscraft_ui::{
     ActiveModal, AvatarCache, Catalog, ColumnFilterMode, ColumnId, ContactDraft, ContactsCraftApp,
-    NameFormat, NavSection, RowDensity, ThemeMode, contact_initials, filtered_contacts,
-    resolve_palette,
+    DEFAULT_VISIBLE_COLUMNS, HelpTab, NameFormat, NavSection, RowDensity, ThemeMode,
+    compute_rendered_column_widths, contact_initials, filtered_contacts, resolve_palette,
 };
 use craft_theme::Mode;
 use egui::{Context, RawInput, Rect, pos2, vec2};
@@ -190,6 +190,19 @@ fn headless_egui_renders_all_views_and_modals() -> Result<(), Box<dyn std::error
     }
     app.open_modal(ActiveModal::None);
 
+    // Exercise Help modal across all 4 documentation tabs.
+    app.open_modal(ActiveModal::Help);
+    for tab in [
+        HelpTab::HowSyncWorks,
+        HelpTab::ConnectingAccounts,
+        HelpTab::SafetyAndShortcuts,
+        HelpTab::About,
+    ] {
+        app.ui_state_mut().help_tab = tab;
+        render_once(&ctx, &mut app);
+    }
+    app.open_modal(ActiveModal::None);
+
     assert!(!app.ui_state().duplicates.is_empty());
     assert!(!app.ui_state().trash.is_empty());
     assert!(!app.ui_state().backups.is_empty());
@@ -325,4 +338,26 @@ fn avatar_cache_decodes_valid_png_and_survives_corrupt_bytes() {
         ..CanonicalContact::default()
     };
     assert!(cache.texture_for(&ctx, &corrupt_contact).is_none());
+}
+
+#[test]
+fn compute_rendered_column_widths_flexes_pins_and_clamps() {
+    let cols = DEFAULT_VISIBLE_COLUMNS;
+    let empty = std::collections::BTreeMap::new();
+
+    // Wide viewport distributes surplus to fill container width.
+    let (wide, wide_total) = compute_rendered_column_widths(cols, &empty, 1280.0);
+    assert!((1278.0..=1282.0).contains(&wide_total));
+    assert!(wide[&ColumnId::Name] > ColumnId::Name.default_width());
+
+    // Custom resized column stays pinned.
+    let mut custom = std::collections::BTreeMap::new();
+    custom.insert(ColumnId::Company, 320.0);
+    let (with_custom, _) = compute_rendered_column_widths(cols, &custom, 1280.0);
+    assert_eq!(with_custom[&ColumnId::Company], 320.0);
+
+    // Narrow viewport holds minimum widths for horizontal scrolling.
+    let (narrow, narrow_total) = compute_rendered_column_widths(cols, &empty, 400.0);
+    assert!(narrow_total > 400.0);
+    assert_eq!(narrow[&ColumnId::Name], ColumnId::Name.min_width());
 }

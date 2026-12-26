@@ -1,7 +1,7 @@
-//! Sleek contact table with uppercase headers, per-column filter popovers, inline editing,
-//! provider/group pill badges, right-edge vertical A–Z index rail, and virtualized scrolling.
+//! Sleek contact table with dynamic flexing columns, exact header/row alignment,
+//! per-column filter popovers, inline editing, provider/group pills, and right A–Z rail.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use contactscraft_core::{
     AddressEntry, CanonicalContact, EmailEntry, MatchMode, PhoneEntry, SmartFilterField,
@@ -26,6 +26,11 @@ use crate::theme::{
     semibold_font,
 };
 
+/// Fixed width reserved for the leading row-selection checkbox column.
+pub const CHECKBOX_COL_W: f32 = 40.0;
+const HEADER_HEIGHT: f32 = 32.0;
+const CELL_PAD_X: f32 = 10.0;
+
 /// Output emitted by the contact table view each frame.
 #[derive(Default)]
 pub struct TableOutput {
@@ -33,6 +38,114 @@ pub struct TableOutput {
     pub host_actions: Vec<HostAction>,
     pub open_modal: Option<ActiveModal>,
     pub open_inspector: Option<ContactDraft>,
+}
+
+/// Compute rendered pixel widths for active columns matching V1's dynamic flexing behavior.
+///
+/// - Custom-resized columns retain their saved width clamped to `[min_width, max_width]`.
+/// - When `available_width` exceeds the sum of preferred widths, surplus space is distributed
+///   proportionally across unresized columns (`Sources` weight `0.35`, others `1.0`).
+/// - When narrower than the minimum widths, each column holds at least its minimum so the
+///   table scrolls horizontally cleanly.
+#[must_use]
+pub fn compute_rendered_column_widths(
+    columns: &[ColumnId],
+    custom_widths: &BTreeMap<ColumnId, f32>,
+    available_width: f32,
+) -> (BTreeMap<ColumnId, f32>, f32) {
+    let mut min_by_col: BTreeMap<ColumnId, f32> = BTreeMap::new();
+    let mut pref_by_col: BTreeMap<ColumnId, f32> = BTreeMap::new();
+    let mut total_min = 0.0_f32;
+    let mut total_pref = 0.0_f32;
+
+    for &col in columns {
+        let (min_w, pref_w) = match custom_widths.get(&col).copied() {
+            Some(custom) if custom.is_finite() => {
+                let clamped = custom.clamp(col.min_width(), col.max_width()).round();
+                (clamped, clamped)
+            }
+            _ => (col.min_width(), col.default_width()),
+        };
+        min_by_col.insert(col, min_w);
+        pref_by_col.insert(col, pref_w);
+        total_min += min_w;
+        total_pref += pref_w;
+    }
+
+    let avail = if available_width > 0.0 {
+        (available_width.floor() - CHECKBOX_COL_W).max(0.0)
+    } else {
+        total_pref
+    };
+
+    let mut out = BTreeMap::new();
+    if avail <= total_min {
+        for &col in columns {
+            out.insert(
+                col,
+                min_by_col.get(&col).copied().unwrap_or(col.min_width()),
+            );
+        }
+        return (out, CHECKBOX_COL_W + total_min);
+    }
+
+    if avail < total_pref {
+        let extra = avail - total_min;
+        let flex_span = (total_pref - total_min).max(1.0);
+        let mut assigned = 0.0_f32;
+        for (idx, &col) in columns.iter().enumerate() {
+            let min_w = min_by_col.get(&col).copied().unwrap_or(col.min_width());
+            let pref_w = pref_by_col
+                .get(&col)
+                .copied()
+                .unwrap_or(col.default_width());
+            let w = if idx + 1 == columns.len() {
+                (avail - assigned).max(min_w)
+            } else {
+                let share = (((pref_w - min_w) / flex_span) * extra).round();
+                let v = min_w + share;
+                assigned += v;
+                v
+            };
+            out.insert(col, w);
+        }
+        return (out, CHECKBOX_COL_W + avail);
+    }
+
+    let surplus = avail - total_pref;
+    let has_flex = columns.iter().any(|c| !custom_widths.contains_key(c));
+    let weight_for = |c: ColumnId| if c == ColumnId::Sources { 0.35 } else { 1.0 };
+    let is_weighted = |c: ColumnId| !has_flex || !custom_widths.contains_key(&c);
+    let mut remaining_surplus = surplus;
+    let mut remaining_weight: f32 = columns
+        .iter()
+        .copied()
+        .filter(|&c| is_weighted(c))
+        .map(weight_for)
+        .sum();
+    if remaining_weight <= 0.0 {
+        remaining_weight = 1.0;
+    }
+
+    let mut assigned = 0.0_f32;
+    for &col in columns {
+        let pref_w = pref_by_col
+            .get(&col)
+            .copied()
+            .unwrap_or(col.default_width());
+        let mut add = 0.0_f32;
+        if is_weighted(col) && remaining_weight > 0.0 {
+            let w = weight_for(col);
+            add = ((remaining_surplus * w) / remaining_weight).round();
+            remaining_surplus -= add;
+            remaining_weight -= w;
+        }
+        let val = pref_w + add;
+        out.insert(col, val);
+        assigned += val;
+    }
+
+    (out, CHECKBOX_COL_W + assigned)
 }
 
 fn matches_nav(c: &CanonicalContact, state: &UiState) -> bool {
@@ -163,7 +276,7 @@ pub struct TableCtx<'a> {
     pub palette: &'a ThemePalette,
 }
 
-/// Render the sleek contact table with active filters, bulk selection bar, and right A–Z rail.
+/// Render the sleek contact table with flexing aligned columns and right A–Z rail.
 pub fn render_contacts_view(
     ui: &mut Ui,
     state: &mut UiState,
@@ -187,11 +300,18 @@ pub fn render_contacts_view(
         .iter()
         .map(|g| (g.id, g.name.clone()))
         .collect();
+    let available_width = ui.available_width();
+    let (rendered_widths, table_width) = compute_rendered_column_widths(
+        &state.visible_columns,
+        &state.column_widths,
+        available_width,
+    );
 
     ScrollArea::horizontal()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            render_header_row(ui, state, &rows, &palette);
+            ui.set_min_width(table_width);
+            render_header_row(ui, state, &rows, &rendered_widths, table_width, &palette);
 
             let row_height = state.density.row_height();
             let total_rows = rows.len();
@@ -218,9 +338,16 @@ pub fn render_contacts_view(
             }
 
             let ctx = ui.ctx().clone();
+            let layout_spec = RowLayout {
+                widths: &rendered_widths,
+                table_width,
+                row_height,
+                group_names: &group_names,
+            };
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show_rows(ui, row_height, total_rows, |ui, range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     for idx in range {
                         let contact = &rows[idx];
                         render_data_row(
@@ -228,7 +355,7 @@ pub fn render_contacts_view(
                             &ctx,
                             state,
                             contact,
-                            &group_names,
+                            &layout_spec,
                             table_ctx,
                             &mut out,
                         );
@@ -464,111 +591,165 @@ fn render_header_row(
     ui: &mut Ui,
     state: &mut UiState,
     rows: &[CanonicalContact],
+    rendered_widths: &BTreeMap<ColumnId, f32>,
+    table_width: f32,
     palette: &ThemePalette,
 ) {
     let visible = state.visible_columns.clone();
-    let header_frame = egui::Frame::NONE
-        .fill(palette.panel)
-        .stroke(Stroke::new(1.0, palette.divider))
-        .inner_margin(Margin::symmetric(12, 4));
+    let (row_rect, _) =
+        ui.allocate_exact_size(Vec2::new(table_width, HEADER_HEIGHT), Sense::hover());
+    ui.painter()
+        .rect_filled(row_rect, CornerRadius::ZERO, palette.panel);
+
     let mut select_all =
         !rows.is_empty() && rows.iter().all(|c| state.selected_ids.contains(&c.id));
+    let mut x = row_rect.left();
 
-    header_frame.show(ui, |ui| {
-        ui.horizontal(|ui| {
-            if ui
-                .checkbox(&mut select_all, "")
-                .on_hover_text("Select all visible contacts")
-                .changed()
-            {
-                if select_all {
-                    for c in rows {
-                        state.selected_ids.insert(c.id);
-                    }
-                } else {
-                    for c in rows {
-                        state.selected_ids.remove(&c.id);
-                    }
+    // Leading checkbox slot matching data rows to the pixel.
+    let cb_rect = egui::Rect::from_min_size(
+        egui::pos2(x, row_rect.top()),
+        Vec2::new(CHECKBOX_COL_W, HEADER_HEIGHT),
+    );
+    let mut cb_ui = ui.new_child(egui::UiBuilder::new().max_rect(cb_rect));
+    cb_ui.centered_and_justified(|ui| {
+        if ui
+            .checkbox(&mut select_all, "")
+            .on_hover_text("Select all visible contacts")
+            .changed()
+        {
+            if select_all {
+                for c in rows {
+                    state.selected_ids.insert(c.id);
+                }
+            } else {
+                for c in rows {
+                    state.selected_ids.remove(&c.id);
                 }
             }
-            ui.add_space(4.0);
-
-            for col in visible {
-                let width = state
-                    .column_widths
-                    .get(&col)
-                    .copied()
-                    .unwrap_or_else(|| col.default_width());
-                let sort_target = match col {
-                    ColumnId::Name => Some(SortColumn::Name),
-                    ColumnId::Company => Some(SortColumn::Company),
-                    ColumnId::Updated => Some(SortColumn::Updated),
-                    _ => None,
-                };
-                let arrow = match (sort_target, state.sort_column, state.sort_dir) {
-                    (Some(t), active, SortDir::Asc) if t == active => " ↑",
-                    (Some(t), active, SortDir::Desc) if t == active => " ↓",
-                    _ => "",
-                };
-                let filter_active = state.column_filters.contains_key(&col);
-                let title_width = (width - 24.0).max(46.0);
-
-                ui.allocate_ui(Vec2::new(width, 20.0), |ui| {
-                    ui.horizontal(|ui| {
-                        let text =
-                            RichText::new(format!("{}{arrow}", col.label().to_ascii_uppercase()))
-                                .font(semibold_font(10.0))
-                                .color(palette.text_muted);
-                        let resp =
-                            ui.add_sized([title_width, 18.0], egui::Button::new(text).frame(false));
-                        if resp.clicked()
-                            && let Some(target) = sort_target
-                        {
-                            if state.sort_column == target {
-                                state.sort_dir = match state.sort_dir {
-                                    SortDir::Asc => SortDir::Desc,
-                                    SortDir::Desc => SortDir::Asc,
-                                };
-                            } else {
-                                state.sort_column = target;
-                                state.sort_dir = SortDir::Asc;
-                            }
-                        }
-
-                        let filter_glyph = if filter_active { "●" } else { "⌄" };
-                        let filter_color = if filter_active {
-                            palette.accent_text
-                        } else {
-                            palette.text_muted
-                        };
-                        ui.menu_button(
-                            RichText::new(filter_glyph).size(11.0).color(filter_color),
-                            |ui| {
-                                render_column_filter_menu(ui, state, col);
-                            },
-                        )
-                        .response
-                        .on_hover_text(format!("Filter {}", col.label()));
-                    });
-                });
-
-                let (handle_rect, handle_resp) =
-                    ui.allocate_exact_size(Vec2::new(6.0, 20.0), Sense::drag());
-                if handle_resp.hovered() || handle_resp.dragged() {
-                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-                    ui.painter().vline(
-                        handle_rect.center().x,
-                        handle_rect.y_range(),
-                        Stroke::new(2.0, palette.accent),
-                    );
-                }
-                if handle_resp.dragged() {
-                    let next = (width + handle_resp.drag_delta().x).clamp(70.0, 460.0);
-                    state.column_widths.insert(col, next);
-                }
-            }
-        });
+        }
     });
+    x += CHECKBOX_COL_W;
+
+    for col in visible {
+        let col_w = rendered_widths
+            .get(&col)
+            .copied()
+            .unwrap_or_else(|| col.default_width());
+        let cell_rect = egui::Rect::from_min_size(
+            egui::pos2(x, row_rect.top()),
+            Vec2::new(col_w, HEADER_HEIGHT),
+        );
+        render_header_cell(ui, state, col, cell_rect, palette);
+        x += col_w;
+    }
+
+    ui.painter().hline(
+        row_rect.x_range(),
+        row_rect.bottom(),
+        Stroke::new(1.0, palette.border),
+    );
+}
+
+fn render_header_cell(
+    ui: &mut Ui,
+    state: &mut UiState,
+    col: ColumnId,
+    cell_rect: egui::Rect,
+    palette: &ThemePalette,
+) {
+    let sort_target = match col {
+        ColumnId::Name => Some(SortColumn::Name),
+        ColumnId::Company => Some(SortColumn::Company),
+        ColumnId::Updated => Some(SortColumn::Updated),
+        _ => None,
+    };
+    let arrow = match (sort_target, state.sort_column, state.sort_dir) {
+        (Some(t), active, SortDir::Asc) if t == active => " ↑",
+        (Some(t), active, SortDir::Desc) if t == active => " ↓",
+        _ => "",
+    };
+    let filter_active = state.column_filters.contains_key(&col);
+    let inner_rect = cell_rect.shrink2(Vec2::new(CELL_PAD_X, 0.0));
+
+    let mut cell_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    cell_ui.set_clip_rect(inner_rect);
+    cell_ui.spacing_mut().item_spacing.x = 4.0;
+
+    let label_text = RichText::new(format!("{}{arrow}", col.label().to_ascii_uppercase()))
+        .font(semibold_font(10.0))
+        .color(if sort_target == Some(state.sort_column) {
+            palette.text
+        } else {
+            palette.text_muted
+        });
+    let title_resp = cell_ui.add(
+        egui::Button::new(label_text)
+            .frame(false)
+            .min_size(Vec2::new(0.0, 22.0)),
+    );
+    if title_resp.clicked()
+        && let Some(target) = sort_target
+    {
+        if state.sort_column == target {
+            state.sort_dir = match state.sort_dir {
+                SortDir::Asc => SortDir::Desc,
+                SortDir::Desc => SortDir::Asc,
+            };
+        } else {
+            state.sort_column = target;
+            state.sort_dir = SortDir::Asc;
+        }
+    }
+
+    cell_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let glyph = if filter_active { "●" } else { "⌄" };
+        let color = if filter_active {
+            palette.accent_text
+        } else {
+            palette.text_muted
+        };
+        let btn_resp = ui
+            .menu_button(RichText::new(glyph).size(11.0).color(color), |ui| {
+                render_column_filter_menu(ui, state, col);
+            })
+            .response;
+        btn_resp.on_hover_text(format!("Filter {}", col.label()));
+    });
+
+    // Overlaid 6px resize handle on the right edge (does not alter column slot width).
+    let handle_rect = egui::Rect::from_min_max(
+        egui::pos2(cell_rect.right() - 4.0, cell_rect.top()),
+        egui::pos2(cell_rect.right() + 2.0, cell_rect.bottom()),
+    );
+    let handle_id = ui.scope_id().with(("cc_col_resize", col));
+    let handle_resp = ui.interact(handle_rect, handle_id, Sense::click_and_drag());
+    let stroke_color = if handle_resp.hovered() || handle_resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        palette.accent
+    } else {
+        palette.divider
+    };
+    let stroke_w = if handle_resp.hovered() || handle_resp.dragged() {
+        2.0
+    } else {
+        1.0
+    };
+    ui.painter().vline(
+        cell_rect.right(),
+        cell_rect.y_range().shrink(4.0),
+        Stroke::new(stroke_w, stroke_color),
+    );
+    if handle_resp.double_clicked() {
+        state.column_widths.remove(&col);
+    } else if handle_resp.dragged() {
+        let next = (cell_rect.width() + handle_resp.drag_delta().x)
+            .clamp(col.min_width(), col.max_width());
+        state.column_widths.insert(col, next);
+    }
 }
 
 fn render_column_filter_menu(ui: &mut Ui, state: &mut UiState, col: ColumnId) {
@@ -758,16 +939,22 @@ fn cell_text(
     }
 }
 
+struct RowLayout<'a> {
+    widths: &'a BTreeMap<ColumnId, f32>,
+    table_width: f32,
+    row_height: f32,
+    group_names: &'a HashMap<Uuid, String>,
+}
+
 fn render_data_row(
     ui: &mut Ui,
     ctx: &egui::Context,
     state: &mut UiState,
     contact: &CanonicalContact,
-    group_names: &HashMap<Uuid, String>,
+    layout: &RowLayout<'_>,
     table_ctx: &mut TableCtx<'_>,
     out: &mut TableOutput,
 ) {
-    let row_h = state.density.row_height();
     let palette = table_ctx.palette;
     let is_selected_inspector = state
         .inspector
@@ -778,62 +965,78 @@ fn render_data_row(
     let visible_cols = state.visible_columns.clone();
     let display_name = format_contact_name(contact, state.name_format);
 
+    let (row_rect, _) = ui.allocate_exact_size(
+        Vec2::new(layout.table_width, layout.row_height),
+        Sense::hover(),
+    );
+    let row_hovered = ui.rect_contains_pointer(row_rect);
+
     let row_bg = if is_focused {
         palette.accent_soft
-    } else if checked {
+    } else if checked || row_hovered {
         palette.panel
     } else {
         palette.bg
     };
-
-    let inner_resp = egui::Frame::NONE
-        .fill(row_bg)
-        .inner_margin(Margin::symmetric(12, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let cb_resp = ui
-                    .checkbox(&mut checked, "")
-                    .on_hover_text(format!("Select {display_name}"));
-                if cb_resp.changed() {
-                    if checked {
-                        state.selected_ids.insert(contact.id);
-                    } else {
-                        state.selected_ids.remove(&contact.id);
-                    }
-                }
-                ui.add_space(4.0);
-
-                for col in visible_cols {
-                    let width = state
-                        .column_widths
-                        .get(&col)
-                        .copied()
-                        .unwrap_or_else(|| col.default_width());
-                    let val = cell_text(contact, col, state.name_format, group_names);
-                    let cell = CellSpec {
-                        ctx,
-                        contact,
-                        col,
-                        val: &val,
-                        width,
-                        row_h: row_h - 8.0,
-                        group_names,
-                    };
-                    render_cell(ui, state, &cell, table_ctx, out);
-                }
-            });
-        })
-        .response;
-
-    let rect = inner_resp.rect;
+    ui.painter()
+        .rect_filled(row_rect, CornerRadius::ZERO, row_bg);
     if is_focused {
-        let bar = egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + 2.5, rect.max.y));
+        let bar = egui::Rect::from_min_max(
+            row_rect.min,
+            egui::pos2(row_rect.min.x + 2.5, row_rect.max.y),
+        );
         ui.painter()
             .rect_filled(bar, CornerRadius::ZERO, palette.accent);
     }
+
+    let mut x = row_rect.left();
+    let cb_rect = egui::Rect::from_min_size(
+        egui::pos2(x, row_rect.top()),
+        Vec2::new(CHECKBOX_COL_W, layout.row_height),
+    );
+    let mut cb_ui = ui.new_child(egui::UiBuilder::new().max_rect(cb_rect));
+    cb_ui.centered_and_justified(|ui| {
+        if ui
+            .checkbox(&mut checked, "")
+            .on_hover_text(format!("Select {display_name}"))
+            .changed()
+        {
+            if checked {
+                state.selected_ids.insert(contact.id);
+            } else {
+                state.selected_ids.remove(&contact.id);
+            }
+        }
+    });
+    x += CHECKBOX_COL_W;
+
+    for col in visible_cols {
+        let col_w = layout
+            .widths
+            .get(&col)
+            .copied()
+            .unwrap_or_else(|| col.default_width());
+        let val = cell_text(contact, col, state.name_format, layout.group_names);
+        let cell_rect = egui::Rect::from_min_size(
+            egui::pos2(x, row_rect.top()),
+            Vec2::new(col_w, layout.row_height),
+        );
+        let cell = CellSpec {
+            ctx,
+            contact,
+            col,
+            val: &val,
+            rect: cell_rect,
+            row_hovered,
+            group_names: layout.group_names,
+        };
+        render_cell(ui, state, &cell, table_ctx, out);
+        x += col_w;
+    }
+
     ui.painter().hline(
-        rect.x_range(),
-        rect.max.y,
+        row_rect.x_range(),
+        row_rect.bottom(),
         Stroke::new(1.0, palette.divider),
     );
 }
@@ -843,8 +1046,8 @@ struct CellSpec<'a> {
     contact: &'a CanonicalContact,
     col: ColumnId,
     val: &'a str,
-    width: f32,
-    row_h: f32,
+    rect: egui::Rect,
+    row_hovered: bool,
     group_names: &'a HashMap<Uuid, String>,
 }
 
@@ -859,9 +1062,8 @@ fn render_cell(
     let contact = cell.contact;
     let col = cell.col;
     let val = cell.val;
-    let width = cell.width;
-    let row_h = cell.row_h;
     let palette = table_ctx.palette;
+    let inner_rect = cell.rect.shrink2(Vec2::new(CELL_PAD_X, 2.0));
 
     let editing_this = state
         .inline_edit
@@ -869,10 +1071,16 @@ fn render_cell(
         .is_some_and(|e| e.contact_id == contact.id && e.column == col);
 
     if editing_this {
+        let mut edit_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
         if let Some(ref mut edit) = state.inline_edit {
-            let te = ui.add_sized(
-                [width, 24.0],
-                TextEdit::singleline(&mut edit.value).id(egui::Id::unique("cc_inline_edit")),
+            let te = edit_ui.add(
+                TextEdit::singleline(&mut edit.value)
+                    .id(egui::Id::unique("cc_inline_edit"))
+                    .desired_width(inner_rect.width()),
             );
             if edit.focus_requested {
                 te.request_focus();
@@ -893,32 +1101,38 @@ fn render_cell(
         return;
     }
 
-    let resp = ui
-        .allocate_ui(Vec2::new(width + 6.0, row_h), |ui| match col {
-            ColumnId::Name => render_name_cell(ui, state, cell, table_ctx, out),
-            ColumnId::Sources => render_sources_cell(ui, contact, palette),
-            ColumnId::Groups => render_groups_cell(ui, contact, cell.group_names, palette),
-            _ => {
-                ui.centered_and_justified(|ui| {
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let color = if val.is_empty() {
-                            palette.text_muted
-                        } else {
-                            palette.text
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(if val.is_empty() { "—" } else { val }).color(color),
-                            )
-                            .truncate(),
-                        );
-                    });
-                });
-            }
-        })
-        .response;
+    let mut cell_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    cell_ui.set_clip_rect(inner_rect);
+    match col {
+        ColumnId::Name => render_name_cell(
+            &mut cell_ui,
+            state,
+            cell,
+            inner_rect.width(),
+            table_ctx,
+            out,
+        ),
+        ColumnId::Sources => render_sources_cell(&mut cell_ui, contact, palette),
+        ColumnId::Groups => render_groups_cell(&mut cell_ui, contact, cell.group_names, palette),
+        _ => {
+            let is_empty = val.is_empty();
+            let color = if is_empty || matches!(col, ColumnId::Updated) {
+                palette.text_muted
+            } else {
+                palette.text
+            };
+            let display = if is_empty { "—" } else { val };
+            cell_ui
+                .add(egui::Label::new(RichText::new(display).size(12.5).color(color)).truncate());
+        }
+    }
 
-    let interact = resp.interact(Sense::click());
+    let interact_id = ui.scope_id().with(("cc_cell", contact.id, col));
+    let interact = ui.interact(cell.rect, interact_id, Sense::click());
     if interact.double_clicked() && is_inline_editable(col) {
         state.inline_edit = Some(InlineEditState {
             contact_id: contact.id,
@@ -936,6 +1150,7 @@ fn render_name_cell(
     ui: &mut Ui,
     state: &UiState,
     cell: &CellSpec<'_>,
+    inner_width: f32,
     table_ctx: &mut TableCtx<'_>,
     out: &mut TableOutput,
 ) {
@@ -946,46 +1161,49 @@ fn render_name_cell(
     } else {
         22.0
     };
-    let text_width = (cell.width - avatar_size - 34.0).max(60.0);
-    ui.horizontal(|ui| {
-        paint_avatar(
-            ui,
-            cell.ctx,
-            table_ctx.avatar_cache,
-            contact,
-            avatar_size,
-            palette,
-        );
-        ui.allocate_ui(Vec2::new(text_width, cell.row_h), |ui| {
-            ui.vertical(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(cell.val)
-                            .font(semibold_font(13.0))
-                            .color(palette.text),
-                    )
-                    .truncate(),
-                );
-                if state.density == RowDensity::Comfy {
-                    let subtitle = [
-                        contact.title.as_deref().unwrap_or(""),
-                        contact.company.as_deref().unwrap_or(""),
-                    ]
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                    if !subtitle.is_empty() {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(subtitle).small().color(palette.text_muted),
-                            )
-                            .truncate(),
-                        );
-                    }
+    let show_star = contact.pinned || cell.row_hovered;
+    let text_width = (inner_width - avatar_size - if show_star { 32.0 } else { 10.0 }).max(48.0);
+
+    paint_avatar(
+        ui,
+        cell.ctx,
+        table_ctx.avatar_cache,
+        contact,
+        avatar_size,
+        palette,
+    );
+    ui.allocate_ui(Vec2::new(text_width, cell.rect.height() - 4.0), |ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.add(
+                egui::Label::new(
+                    RichText::new(cell.val)
+                        .font(semibold_font(12.5))
+                        .color(palette.text),
+                )
+                .truncate(),
+            );
+            if state.density == RowDensity::Comfy {
+                let subtitle = [
+                    contact.title.as_deref().unwrap_or(""),
+                    contact.company.as_deref().unwrap_or(""),
+                ]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+                if !subtitle.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(subtitle).size(11.0).color(palette.text_muted),
+                        )
+                        .truncate(),
+                    );
                 }
-            });
+            }
         });
+    });
+    if show_star {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let star = if contact.pinned { "★" } else { "☆" };
             let star_color = if contact.pinned {
@@ -1005,7 +1223,7 @@ fn render_name_cell(
                 });
             }
         });
-    });
+    }
 }
 
 fn render_sources_cell(ui: &mut Ui, contact: &CanonicalContact, palette: &ThemePalette) {
@@ -1014,12 +1232,11 @@ fn render_sources_cell(ui: &mut Ui, contact: &CanonicalContact, palette: &ThemeP
         ui.label(RichText::new("Local").small().color(palette.text_muted));
         return;
     }
-    ui.horizontal(|ui| {
-        for key in keys.into_iter().take(3) {
-            let (label, fg, bg) = provider_badge_style(&key, palette);
-            pill_badge(ui, label, fg, bg, palette.border);
-        }
-    });
+    ui.spacing_mut().item_spacing.x = 4.0;
+    for key in keys.into_iter().take(3) {
+        let (label, fg, bg) = provider_badge_style(&key, palette);
+        pill_badge(ui, label, fg, bg, palette.border);
+    }
 }
 
 fn render_groups_cell(
@@ -1032,11 +1249,10 @@ fn render_groups_cell(
         ui.label(RichText::new("—").small().color(palette.text_muted));
         return;
     }
-    ui.horizontal(|ui| {
-        for gid in contact.groups.iter().take(2) {
-            if let Some(name) = group_names.get(gid) {
-                pill_badge(ui, name, palette.text, palette.control, palette.border);
-            }
+    ui.spacing_mut().item_spacing.x = 4.0;
+    for gid in contact.groups.iter().take(2) {
+        if let Some(name) = group_names.get(gid) {
+            pill_badge(ui, name, palette.text, palette.control, palette.border);
         }
-    });
+    }
 }

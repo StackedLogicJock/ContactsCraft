@@ -74,24 +74,66 @@ impl ColumnId {
         }
     }
 
-    /// Default column width in logical points.
+    /// Default column width in logical points (matching V1 specs).
     #[must_use]
     pub const fn default_width(self) -> f32 {
         match self {
-            Self::Name => 200.0,
-            Self::Company => 150.0,
-            Self::Email => 190.0,
-            Self::Phone => 135.0,
+            Self::Name => 230.0,
+            Self::Company => 175.0,
+            Self::Email => 220.0,
+            Self::Phone => 165.0,
+            Self::Groups => 185.0,
+            Self::City => 140.0,
+            Self::Region => 140.0,
+            Self::Country => 140.0,
+            Self::Address => 220.0,
+            Self::Title => 185.0,
+            Self::Birthday => 125.0,
+            Self::Notes => 230.0,
+            Self::Updated => 125.0,
+            Self::Sources => 185.0,
+        }
+    }
+
+    /// Minimum column width in logical points (matching V1 specs).
+    #[must_use]
+    pub const fn min_width(self) -> f32 {
+        match self {
+            Self::Name => 180.0,
+            Self::Company => 130.0,
+            Self::Email => 170.0,
+            Self::Phone => 145.0,
             Self::Groups => 140.0,
             Self::City => 110.0,
-            Self::Region => 110.0,
-            Self::Country => 100.0,
-            Self::Address => 180.0,
-            Self::Title => 150.0,
-            Self::Birthday => 100.0,
-            Self::Notes => 180.0,
-            Self::Updated => 110.0,
-            Self::Sources => 110.0,
+            Self::Region => 115.0,
+            Self::Country => 110.0,
+            Self::Address => 165.0,
+            Self::Title => 140.0,
+            Self::Birthday => 105.0,
+            Self::Notes => 165.0,
+            Self::Updated => 105.0,
+            Self::Sources => 155.0,
+        }
+    }
+
+    /// Maximum column width in logical points (matching V1 specs).
+    #[must_use]
+    pub const fn max_width(self) -> f32 {
+        match self {
+            Self::Name => 440.0,
+            Self::Company => 380.0,
+            Self::Email => 420.0,
+            Self::Phone => 280.0,
+            Self::Groups => 380.0,
+            Self::City => 280.0,
+            Self::Region => 280.0,
+            Self::Country => 280.0,
+            Self::Address => 440.0,
+            Self::Title => 380.0,
+            Self::Birthday => 220.0,
+            Self::Notes => 480.0,
+            Self::Updated => 220.0,
+            Self::Sources => 260.0,
         }
     }
 
@@ -222,6 +264,16 @@ pub enum MergeTab {
     #[default]
     Duplicates,
     Hygiene,
+}
+
+/// Tab inside the 4-tab Help & Documentation modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HelpTab {
+    #[default]
+    HowSyncWorks,
+    ConnectingAccounts,
+    SafetyAndShortcuts,
+    About,
 }
 
 /// Host-only actions surfaced from `contactscraft-ui` to `apps/contactscraft`.
@@ -527,6 +579,8 @@ pub struct UiState {
     pub inspector: Option<ContactDraft>,
     pub active_modal: ActiveModal,
     pub merge_tab: MergeTab,
+    pub help_tab: HelpTab,
+    pub diagnostics_copied: bool,
     pub force_sync_checked: bool,
     pub smart_fill_input: String,
     pub smart_fill_result: Option<SignatureReport>,
@@ -559,10 +613,6 @@ pub struct UiState {
 
 impl Default for UiState {
     fn default() -> Self {
-        let mut column_widths = BTreeMap::new();
-        for &col in ALL_COLUMNS {
-            column_widths.insert(col, col.default_width());
-        }
         Self {
             nav: NavSection::AllContacts,
             search_query: String::new(),
@@ -571,7 +621,7 @@ impl Default for UiState {
             inline_edit: None,
             focused_contact_id: None,
             visible_columns: DEFAULT_VISIBLE_COLUMNS.to_vec(),
-            column_widths,
+            column_widths: BTreeMap::new(),
             sort_column: SortColumn::Name,
             sort_dir: SortDir::Asc,
             density: RowDensity::Comfy,
@@ -582,6 +632,8 @@ impl Default for UiState {
             inspector: None,
             active_modal: ActiveModal::None,
             merge_tab: MergeTab::Duplicates,
+            help_tab: HelpTab::HowSyncWorks,
+            diagnostics_copied: false,
             force_sync_checked: false,
             smart_fill_input: String::new(),
             smart_fill_result: None,

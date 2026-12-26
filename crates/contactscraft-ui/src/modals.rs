@@ -11,8 +11,10 @@ use egui::{ComboBox, Context, RichText, ScrollArea, TextEdit, Ui, Window};
 use uuid::Uuid;
 
 use crate::i18n::Catalog;
-use crate::state::{ActiveModal, ContactDraft, HostAction, MergeTab, NavSection, UiState};
-use crate::theme::{ThemePalette, primary_button};
+use crate::state::{ActiveModal, ContactDraft, HelpTab, HostAction, MergeTab, NavSection, UiState};
+use crate::theme::{
+    ThemePalette, card_frame, pill_badge, primary_button, semibold_font, subtle_card_frame,
+};
 
 /// Actions emitted from active modals.
 #[derive(Default)]
@@ -44,8 +46,8 @@ pub fn render_modals(
             render_smart_filter_modal(ctx, state, catalog, &mut out);
         }
         ActiveModal::CommandPalette => render_command_palette(ctx, state, catalog, &mut out),
-        ActiveModal::AddAccount => render_add_account_modal(ctx, state, catalog, &mut out),
-        ActiveModal::Help => render_help_modal(ctx, catalog, palette, &mut out),
+        ActiveModal::AddAccount => render_add_account_modal(ctx, state, catalog, palette, &mut out),
+        ActiveModal::Help => render_help_modal(ctx, state, catalog, palette, &mut out),
     }
     out
 }
@@ -627,16 +629,6 @@ fn render_command_palette(
         });
 }
 
-fn provider_label(provider: ProviderKind, catalog: &Catalog) -> &str {
-    match provider {
-        ProviderKind::Google => catalog.tr("Google Contacts"),
-        ProviderKind::ICloud => catalog.tr("Apple iCloud CardDAV"),
-        ProviderKind::M365 => catalog.tr("Microsoft 365"),
-        ProviderKind::MacOs => catalog.tr("Local macOS Contacts"),
-        ProviderKind::Local => "Local",
-    }
-}
-
 fn render_icloud_auth_fields(ui: &mut Ui, draft: &mut crate::state::AccountDraft) {
     ui.label("Apple ID");
     ui.text_edit_singleline(&mut draft.apple_id);
@@ -725,124 +717,200 @@ fn push_manual_credentials(
     }
 }
 
+fn render_provider_cards(
+    ui: &mut Ui,
+    state: &mut UiState,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+) {
+    ui.label(
+        RichText::new("CHOOSE PROVIDER")
+            .font(semibold_font(10.0))
+            .color(palette.text_muted),
+    );
+    ui.add_space(4.0);
+    let choices = [
+        (
+            0usize,
+            ProviderKind::Google,
+            catalog.tr("Google Contacts"),
+            "OAuth2 · Full two-way sync",
+        ),
+        (
+            1usize,
+            ProviderKind::M365,
+            catalog.tr("Microsoft 365"),
+            "OAuth2 · Outlook & Exchange",
+        ),
+        (
+            0usize,
+            ProviderKind::ICloud,
+            catalog.tr("Apple iCloud CardDAV"),
+            "App-specific password",
+        ),
+        (
+            1usize,
+            ProviderKind::MacOs,
+            catalog.tr("Local macOS Contacts"),
+            "Optional Mac fallback",
+        ),
+    ];
+    ui.columns(2, |cols| {
+        for (col_idx, kind, title, hint) in choices {
+            let selected = state.account_draft.provider == kind;
+            let fill = if selected {
+                palette.accent_soft
+            } else {
+                palette.panel
+            };
+            let stroke = if selected {
+                egui::Stroke::new(1.5, palette.accent)
+            } else {
+                egui::Stroke::new(1.0, palette.border)
+            };
+            let resp = egui::Frame::NONE
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(10))
+                .show(&mut cols[col_idx], |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new(title)
+                            .font(semibold_font(12.5))
+                            .color(palette.text),
+                    );
+                    ui.label(RichText::new(hint).small().color(palette.text_muted));
+                })
+                .response;
+            if resp.interact(egui::Sense::click()).clicked() {
+                state.account_draft.provider = kind;
+            }
+            cols[col_idx].add_space(6.0);
+        }
+    });
+}
+
 fn render_add_account_modal(
     ctx: &Context,
     state: &mut UiState,
     catalog: &Catalog,
+    palette: &ThemePalette,
     out: &mut ModalOutput,
 ) {
     Window::new("Add Sync Source")
         .collapsible(false)
-        .default_width(420.0)
+        .default_width(500.0)
         .show(ctx, |ui| {
-            ComboBox::from_id_salt("add_acc_provider")
-                .selected_text(provider_label(state.account_draft.provider, catalog))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut state.account_draft.provider,
-                        ProviderKind::Google,
-                        catalog.tr("Google Contacts"),
-                    );
-                    ui.selectable_value(
-                        &mut state.account_draft.provider,
-                        ProviderKind::ICloud,
-                        catalog.tr("Apple iCloud CardDAV"),
-                    );
-                    ui.selectable_value(
-                        &mut state.account_draft.provider,
-                        ProviderKind::M365,
-                        catalog.tr("Microsoft 365"),
-                    );
-                    ui.selectable_value(
-                        &mut state.account_draft.provider,
-                        ProviderKind::MacOs,
-                        catalog.tr("Local macOS Contacts"),
-                    );
-                });
-            ui.label("Account Name");
-            ui.text_edit_singleline(&mut state.account_draft.name);
-            ComboBox::from_id_salt("add_acc_dir")
-                .selected_text(format!(
-                    "Direction: {}",
-                    sync_direction_label(state.account_draft.sync_direction, catalog)
-                ))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut state.account_draft.sync_direction,
-                        SyncDirection::TwoWay,
-                        catalog.tr("Two-Way Sync"),
-                    );
-                    ui.selectable_value(
-                        &mut state.account_draft.sync_direction,
-                        SyncDirection::PullOnly,
-                        catalog.tr("Download Only"),
-                    );
-                    ui.selectable_value(
-                        &mut state.account_draft.sync_direction,
-                        SyncDirection::PushOnly,
-                        catalog.tr("Upload Only"),
-                    );
-                });
-            ComboBox::from_id_salt("add_acc_prof")
-                .selected_text(format!(
-                    "Profile: {}",
-                    account_profile_label(state.account_draft.account_profile)
-                ))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut state.account_draft.account_profile,
-                        AccountProfile::All,
-                        "All",
-                    );
-                    ui.selectable_value(
-                        &mut state.account_draft.account_profile,
-                        AccountProfile::Work,
-                        "Work",
-                    );
-                    ui.selectable_value(
-                        &mut state.account_draft.account_profile,
-                        AccountProfile::Personal,
-                        "Personal",
-                    );
+            render_provider_cards(ui, state, catalog, palette);
+            ui.add_space(6.0);
+            subtle_card_frame(palette).show(ui, |ui| {
+                ui.label(
+                    RichText::new("Account Name")
+                        .small()
+                        .color(palette.text_muted),
+                );
+                ui.add(
+                    TextEdit::singleline(&mut state.account_draft.name)
+                        .hint_text("e.g., Personal Google or Work iCloud")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ComboBox::from_id_salt("add_acc_dir")
+                        .selected_text(format!(
+                            "Direction: {}",
+                            sync_direction_label(state.account_draft.sync_direction, catalog)
+                        ))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut state.account_draft.sync_direction,
+                                SyncDirection::TwoWay,
+                                catalog.tr("Two-Way Sync"),
+                            );
+                            ui.selectable_value(
+                                &mut state.account_draft.sync_direction,
+                                SyncDirection::PullOnly,
+                                catalog.tr("Download Only"),
+                            );
+                            ui.selectable_value(
+                                &mut state.account_draft.sync_direction,
+                                SyncDirection::PushOnly,
+                                catalog.tr("Upload Only"),
+                            );
+                        });
+                    ComboBox::from_id_salt("add_acc_prof")
+                        .selected_text(format!(
+                            "Profile: {}",
+                            account_profile_label(state.account_draft.account_profile)
+                        ))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut state.account_draft.account_profile,
+                                AccountProfile::All,
+                                "All",
+                            );
+                            ui.selectable_value(
+                                &mut state.account_draft.account_profile,
+                                AccountProfile::Work,
+                                "Work",
+                            );
+                            ui.selectable_value(
+                                &mut state.account_draft.account_profile,
+                                AccountProfile::Personal,
+                                "Personal",
+                            );
+                        });
                 });
 
-            ui.separator();
-            match state.account_draft.provider {
-                ProviderKind::ICloud => render_icloud_auth_fields(ui, &mut state.account_draft),
-                ProviderKind::Google => {
-                    render_oauth_auth_fields(ui, &mut state.account_draft, false);
+                ui.add_space(6.0);
+                match state.account_draft.provider {
+                    ProviderKind::ICloud => render_icloud_auth_fields(ui, &mut state.account_draft),
+                    ProviderKind::Google => {
+                        render_oauth_auth_fields(ui, &mut state.account_draft, false);
+                    }
+                    ProviderKind::M365 => {
+                        render_oauth_auth_fields(ui, &mut state.account_draft, true);
+                    }
+                    ProviderKind::MacOs => {
+                        ui.label(
+                            RichText::new(
+                                "Uses native macOS Contacts permissions and automatically skips \
+                                 mirrored Google, Exchange, or iCloud containers when direct \
+                                 cloud connectors are enabled.",
+                            )
+                            .small()
+                            .color(palette.text_muted),
+                        );
+                    }
+                    ProviderKind::Local => {}
                 }
-                ProviderKind::M365 => {
-                    render_oauth_auth_fields(ui, &mut state.account_draft, true);
-                }
-                ProviderKind::MacOs => {
-                    ui.label(
-                        "Uses native macOS Contacts permissions and automatically skips \
-                         mirrored Google, Exchange, or iCloud containers when direct connectors \
-                         are enabled.",
-                    );
-                }
-                ProviderKind::Local => {}
-            }
+            });
 
-            ui.separator();
-            let has_name = !state.account_draft.name.trim().is_empty();
-            let is_oauth = matches!(
-                state.account_draft.provider,
-                ProviderKind::Google | ProviderKind::M365
-            );
-            let can_browser_oauth =
-                has_name && is_oauth && !state.account_draft.oauth_client_id.trim().is_empty();
+            ui.add_space(10.0);
+            render_add_account_footer(ui, state, catalog, palette, out);
+        });
+}
 
-            ui.horizontal(|ui| {
-                if is_oauth
-                    && ui
-                        .add_enabled(
-                            can_browser_oauth,
-                            egui::Button::new(catalog.tr("Add & Sign in with Browser")),
-                        )
-                        .clicked()
-                {
+fn render_add_account_footer(
+    ui: &mut Ui,
+    state: &mut UiState,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+    out: &mut ModalOutput,
+) {
+    let has_name = !state.account_draft.name.trim().is_empty();
+    let is_oauth = matches!(
+        state.account_draft.provider,
+        ProviderKind::Google | ProviderKind::M365
+    );
+    let can_browser_oauth =
+        has_name && is_oauth && !state.account_draft.oauth_client_id.trim().is_empty();
+
+    ui.horizontal(|ui| {
+        if is_oauth {
+            ui.add_enabled_ui(can_browser_oauth, |ui| {
+                if primary_button(ui, catalog.tr("Add & Sign in with Browser"), palette).clicked() {
                     let id = format!(
                         "{}-{}",
                         state.account_draft.provider.as_key(),
@@ -869,39 +937,377 @@ fn render_add_account_modal(
                     state.account_draft.clear_secrets();
                     out.close = true;
                 }
-
-                let add_label = if is_oauth { "Add Account" } else { "Add" };
-                if ui
-                    .add_enabled(has_name, egui::Button::new(add_label))
-                    .clicked()
-                {
-                    let id = format!(
-                        "{}-{}",
-                        state.account_draft.provider.as_key(),
-                        &Uuid::new_v4().to_string()[..8]
-                    );
-                    let account = make_account_config(id.clone(), &state.account_draft);
-                    out.commands.push(Command::AddAccount { account });
-                    push_manual_credentials(&id, &state.account_draft, out);
-                    state.account_draft.name.clear();
-                    state.account_draft.clear_secrets();
-                    out.close = true;
-                }
-
-                if ui.button("Cancel").clicked() {
-                    state.account_draft.clear_secrets();
-                    out.close = true;
-                }
             });
+        }
+
+        let add_label = if is_oauth {
+            "Add Manually"
+        } else {
+            "Add Source"
+        };
+        ui.add_enabled_ui(has_name, |ui| {
+            let clicked = if is_oauth {
+                ui.button(add_label).clicked()
+            } else {
+                primary_button(ui, add_label, palette).clicked()
+            };
+            if clicked {
+                let id = format!(
+                    "{}-{}",
+                    state.account_draft.provider.as_key(),
+                    &Uuid::new_v4().to_string()[..8]
+                );
+                let account = make_account_config(id.clone(), &state.account_draft);
+                out.commands.push(Command::AddAccount { account });
+                push_manual_credentials(&id, &state.account_draft, out);
+                state.account_draft.name.clear();
+                state.account_draft.clear_secrets();
+                out.close = true;
+            }
         });
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Cancel").clicked() {
+                state.account_draft.clear_secrets();
+                out.close = true;
+            }
+        });
+    });
 }
 
 fn render_help_modal(
     ctx: &Context,
+    state: &mut UiState,
     catalog: &Catalog,
     palette: &ThemePalette,
     out: &mut ModalOutput,
 ) {
+    Window::new(catalog.tr("Help & Documentation"))
+        .collapsible(false)
+        .default_width(680.0)
+        .default_height(520.0)
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new("Sync modes, local hub architecture, cloud setup checklists, safety & shortcuts")
+                    .small()
+                    .color(palette.text_muted),
+            );
+            ui.add_space(6.0);
+
+            ui.horizontal_wrapped(|ui| {
+                let tabs = [
+                    (HelpTab::HowSyncWorks, catalog.tr("How Sync Works")),
+                    (HelpTab::ConnectingAccounts, catalog.tr("Connecting Accounts")),
+                    (
+                        HelpTab::SafetyAndShortcuts,
+                        catalog.tr("Backups, Safety & Shortcuts"),
+                    ),
+                    (HelpTab::About, catalog.tr("About")),
+                ];
+                for (tab, label) in tabs {
+                    let selected = state.help_tab == tab;
+                    let fill = if selected {
+                        palette.accent_soft
+                    } else {
+                        palette.panel
+                    };
+                    let fg = if selected {
+                        palette.accent_text
+                    } else {
+                        palette.text_muted
+                    };
+                    let stroke = if selected {
+                        egui::Stroke::new(1.0, palette.accent)
+                    } else {
+                        egui::Stroke::new(1.0, palette.border)
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(label).font(semibold_font(12.0)).color(fg))
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(egui::CornerRadius::same(7)),
+                        )
+                        .clicked()
+                    {
+                        state.help_tab = tab;
+                    }
+                }
+            });
+            ui.separator();
+
+            ScrollArea::vertical()
+                .max_height(390.0)
+                .show(ui, |ui| match state.help_tab {
+                    HelpTab::HowSyncWorks => render_help_sync_tab(ui, palette),
+                    HelpTab::ConnectingAccounts => render_help_cloud_tab(ui, catalog, palette, out),
+                    HelpTab::SafetyAndShortcuts => render_help_safety_tab(ui, palette),
+                    HelpTab::About => render_help_about_tab(ui, ctx, state, catalog, palette),
+                });
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("ContactsCraft v{}", env!("CARGO_PKG_VERSION")))
+                        .small()
+                        .color(palette.text_muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        out.close = true;
+                    }
+                });
+            });
+        });
+}
+
+fn help_section_card(ui: &mut Ui, title: &str, body: &str, palette: &ThemePalette) {
+    subtle_card_frame(palette).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(
+            RichText::new(title)
+                .font(semibold_font(12.5))
+                .color(palette.text),
+        );
+        ui.add_space(2.0);
+        ui.label(RichText::new(body).small().color(palette.text_muted));
+    });
+    ui.add_space(6.0);
+}
+
+fn render_help_sync_tab(ui: &mut Ui, palette: &ThemePalette) {
+    help_section_card(
+        ui,
+        "Local-First SQLite Hub Architecture",
+        "Your contacts live locally in a WAL-mode SQLite database on this device. Cloud accounts \
+         connect through this hub using 3-way baseline content hashes so offline edits stay safe \
+         and no provider can silently overwrite unrelated local fields.",
+        palette,
+    );
+
+    ui.columns(3, |cols| {
+        subtle_card_frame(palette).show(&mut cols[0], |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                RichText::new("Two-Way Sync")
+                    .font(semibold_font(12.0))
+                    .color(palette.text),
+            );
+            ui.label(
+                RichText::new(
+                    "Mirrors edits between this hub and the provider with conflict checks.",
+                )
+                .small()
+                .color(palette.text_muted),
+            );
+        });
+        subtle_card_frame(palette).show(&mut cols[1], |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                RichText::new("Download Only")
+                    .font(semibold_font(12.0))
+                    .color(palette.text),
+            );
+            ui.label(
+                RichText::new(
+                    "Imports from the provider without changing or deleting remote cards.",
+                )
+                .small()
+                .color(palette.text_muted),
+            );
+        });
+        subtle_card_frame(palette).show(&mut cols[2], |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                RichText::new("Upload Only")
+                    .font(semibold_font(12.0))
+                    .color(palette.text),
+            );
+            ui.label(
+                RichText::new("Pushes clean hub edits outward without pulling changes back.")
+                    .small()
+                    .color(palette.text_muted),
+            );
+        });
+    });
+    ui.add_space(6.0);
+
+    help_section_card(
+        ui,
+        "Smart Duplicate & Loop Protection",
+        "ContactsCraft tracks each remote record's ETag and normalized content hash after every \
+         sync. Unchanged records are never overwritten, and photo hashes prevent re-upload loops.",
+        palette,
+    );
+
+    card_frame(palette).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Direct Cloud Connectors vs. Local macOS Contacts")
+                    .font(semibold_font(12.5))
+                    .color(palette.text),
+            );
+            pill_badge(
+                ui,
+                "macOS",
+                palette.accent_text,
+                palette.accent_soft,
+                palette.border,
+            );
+        });
+        ui.add_space(6.0);
+        egui::Grid::new("cc_help_compare_grid")
+            .num_columns(3)
+            .spacing([14.0, 6.0])
+            .striped(true)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Capability")
+                        .font(semibold_font(11.0))
+                        .color(palette.text_muted),
+                );
+                ui.label(
+                    RichText::new("Direct Cloud (Recommended)")
+                        .font(semibold_font(11.0))
+                        .color(palette.text_muted),
+                );
+                ui.label(
+                    RichText::new("Local macOS Contacts")
+                        .font(semibold_font(11.0))
+                        .color(palette.text_muted),
+                );
+                ui.end_row();
+                let rows = [
+                    (
+                        "Best Used For",
+                        "Full two-way sync across Google, M365, and iCloud CardDAV.",
+                        "Zero-setup iCloud / On My Mac cards or IT-restricted accounts.",
+                    ),
+                    (
+                        "Google & Exchange",
+                        "Full two-way sync, ETags, and delta tokens.",
+                        "Read-only fallback; skipped when direct cloud sync is enabled.",
+                    ),
+                    (
+                        "Groups & Labels",
+                        "Native Google Labels, M365 Categories, iCloud groups.",
+                        "Native iCloud & On My Mac groups only.",
+                    ),
+                    (
+                        "Photos & Limits",
+                        "High-res sync (iCloud <= 135 KB, M365 <= 512×512 JPEG).",
+                        "Native Contacts.framework thumbnail & image limits.",
+                    ),
+                ];
+                for (cap, cloud, mac) in rows {
+                    ui.label(RichText::new(cap).font(semibold_font(11.5)));
+                    ui.label(RichText::new(cloud).small().color(palette.text_muted));
+                    ui.label(RichText::new(mac).small().color(palette.text_muted));
+                    ui.end_row();
+                }
+            });
+    });
+}
+
+fn render_help_cloud_tab(
+    ui: &mut Ui,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+    out: &mut ModalOutput,
+) {
+    help_section_card(
+        ui,
+        "1. Apple iCloud CardDAV",
+        "Sign in at account.apple.com with Two-Factor Authentication enabled, create an \
+         App-Specific Password under Sign-In and Security, then enter your Apple ID and that \
+         16-character password in Sync Sources → Add Source.",
+        palette,
+    );
+    help_section_card(
+        ui,
+        "2. Google Contacts",
+        "Select Google Contacts, enter your OAuth Client ID (and optional Client Secret for \
+         desktop clients), then click Add & Sign in with Browser. Up to 5 Google accounts are supported.",
+        palette,
+    );
+    help_section_card(
+        ui,
+        "3. Microsoft 365 / Outlook.com",
+        "Select Microsoft 365, enter your Entra Application (Client) ID and Tenant ID (default: \
+         common), then click Add & Sign in with Browser.",
+        palette,
+    );
+    help_section_card(
+        ui,
+        "4. Local macOS Contacts",
+        "Select Local macOS Contacts and allow Contacts access in System Settings → Privacy & \
+         Security → Contacts. Mirrored Google, Exchange, and iCloud containers are automatically \
+         skipped whenever direct cloud connectors are enabled.",
+        palette,
+    );
+    if primary_button(ui, catalog.tr("Open Sync Sources"), palette).clicked() {
+        out.navigate = Some(NavSection::SyncSources);
+        out.close = true;
+    }
+}
+
+fn render_help_safety_tab(ui: &mut Ui, palette: &ThemePalette) {
+    ui.columns(2, |cols| {
+        subtle_card_frame(palette).show(&mut cols[0], |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("90-Day Trash Retention").font(semibold_font(12.0)).color(palette.text));
+            ui.label(
+                RichText::new("Deleted contacts remain recoverable for 90 days before purge.")
+                    .small()
+                    .color(palette.text_muted),
+            );
+        });
+        subtle_card_frame(palette).show(&mut cols[1], |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Mass-Deletion Guard (> 25)").font(semibold_font(12.0)).color(palette.text));
+            ui.label(
+                RichText::new("Bulk deletes and sync deletions exceeding 25 contacts are blocked unless forced.")
+                    .small()
+                    .color(palette.text_muted),
+            );
+        });
+    });
+    ui.add_space(6.0);
+    ui.columns(2, |cols| {
+        subtle_card_frame(palette).show(&mut cols[0], |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                RichText::new("Pre-Action .vcf Snapshots")
+                    .font(semibold_font(12.0))
+                    .color(palette.text),
+            );
+            ui.label(
+                RichText::new(
+                    "Automatic snapshots are created before sync, merge, bulk delete, and import.",
+                )
+                .small()
+                .color(palette.text_muted),
+            );
+        });
+        subtle_card_frame(palette).show(&mut cols[1], |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                RichText::new("Profile Isolation")
+                    .font(semibold_font(12.0))
+                    .color(palette.text),
+            );
+            ui.label(
+                RichText::new(
+                    "Tag contacts as Shared, Work, or Personal to isolate accounts cleanly.",
+                )
+                .small()
+                .color(palette.text_muted),
+            );
+        });
+    });
+    ui.add_space(10.0);
+
     const SHORTCUTS: &[(&str, &str)] = &[
         ("Cmd/Ctrl + K", "Open Command Palette"),
         ("/", "Focus search box"),
@@ -914,34 +1320,112 @@ fn render_help_modal(
             "Double-Click",
             "Inline edit Name, Company, Title, Email, Phone, or City",
         ),
-        ("?", "Toggle Keyboard Shortcuts"),
+        ("?", "Toggle Help & Documentation"),
         ("Esc", "Cancel inline edit, close modal, or close Inspector"),
     ];
-    Window::new(catalog.tr("Keyboard Shortcuts"))
-        .collapsible(false)
-        .default_width(460.0)
-        .show(ctx, |ui| {
-            egui::Grid::new("cc_shortcuts_grid")
-                .num_columns(2)
-                .spacing([18.0, 6.0])
-                .show(ui, |ui| {
-                    for &(key, desc) in SHORTCUTS {
-                        ui.label(RichText::new(key).strong().color(palette.accent_text));
-                        ui.label(desc);
-                        ui.end_row();
-                    }
-                });
-            ui.separator();
+    card_frame(palette).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(
+            RichText::new("Keyboard Shortcuts")
+                .font(semibold_font(13.0))
+                .color(palette.text),
+        );
+        ui.add_space(6.0);
+        egui::Grid::new("cc_shortcuts_grid")
+            .num_columns(2)
+            .spacing([20.0, 6.0])
+            .show(ui, |ui| {
+                for &(key, desc) in SHORTCUTS {
+                    pill_badge(
+                        ui,
+                        key,
+                        palette.accent_text,
+                        palette.accent_soft,
+                        palette.border,
+                    );
+                    ui.label(RichText::new(desc).small().color(palette.text));
+                    ui.end_row();
+                }
+            });
+    });
+}
+
+fn render_help_about_tab(
+    ui: &mut Ui,
+    ctx: &Context,
+    state: &mut UiState,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+) {
+    ui.columns(2, |cols| {
+        subtle_card_frame(palette).show(&mut cols[0], |ui| {
+            ui.set_min_width(ui.available_width());
             ui.label(
-                RichText::new(
-                    "Safety: 90-day Trash retention · Mass-deletion guard (> 25) · Pre-action .vcf snapshots",
-                )
-                .small()
-                .color(palette.text_muted),
+                RichText::new("VERSION")
+                    .font(semibold_font(10.0))
+                    .color(palette.text_muted),
             );
-            ui.add_space(6.0);
-            if ui.button("Close").clicked() {
-                out.close = true;
-            }
+            ui.label(
+                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).font(semibold_font(14.0)),
+            );
         });
+        subtle_card_frame(palette).show(&mut cols[1], |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                RichText::new("PLATFORM")
+                    .font(semibold_font(10.0))
+                    .color(palette.text_muted),
+            );
+            ui.label(RichText::new(std::env::consts::OS).font(semibold_font(14.0)));
+        });
+    });
+    ui.add_space(6.0);
+    ui.columns(2, |cols| {
+        subtle_card_frame(palette).show(&mut cols[0], |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                RichText::new("LICENSE")
+                    .font(semibold_font(10.0))
+                    .color(palette.text_muted),
+            );
+            ui.label(RichText::new("MIT OR Apache-2.0").font(semibold_font(14.0)));
+        });
+        subtle_card_frame(palette).show(&mut cols[1], |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                RichText::new("PRIVACY")
+                    .font(semibold_font(10.0))
+                    .color(palette.text_muted),
+            );
+            ui.label(RichText::new("Local-only · No telemetry").font(semibold_font(14.0)));
+        });
+    });
+    ui.add_space(8.0);
+    help_section_card(
+        ui,
+        "Diagnostics Summary",
+        &format!(
+            "Storage: Local SQLite Hub · Connected Sources: {} · Contacts in Hub: {} · Backups: {}",
+            state.accounts.len(),
+            state.contacts.len(),
+            state.backups.len()
+        ),
+        palette,
+    );
+    let label = if state.diagnostics_copied {
+        "Copied Diagnostics!"
+    } else {
+        catalog.tr("Copy Diagnostics")
+    };
+    if ui.button(label).clicked() {
+        let diag = format!(
+            "ContactsCraft v{}\nPlatform: {}\nStorage Mode: Local SQLite Hub\nConnected Sources: {}\nContacts in Hub: {}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            state.accounts.len(),
+            state.contacts.len()
+        );
+        ctx.copy_text(diag);
+        state.diagnostics_copied = true;
+    }
 }
