@@ -29,8 +29,9 @@ pub use model::{
     SyncDirection, TRASH_RETENTION_DAYS, contact_display_name,
 };
 pub use normalize::{
-    compute_contact_content_hash, compute_contact_hash, jaro_winkler_similarity,
-    normalize_contact_notes, normalize_email, normalize_phone_e164, phone_match_keys,
+    compute_avatar_hash, compute_contact_content_hash, compute_contact_hash,
+    jaro_winkler_similarity, normalize_contact_notes, normalize_email, normalize_phone_e164,
+    phone_match_keys,
 };
 pub use planner::{
     DryRunPlan, PendingChangeItem, PendingChangeReason, check_mass_deletion_guard,

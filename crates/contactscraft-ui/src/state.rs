@@ -15,10 +15,16 @@ use crate::theme::{NameFormat, RowDensity, ThemeMode};
 /// Left sidebar navigation sections.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum NavSection {
+    Dashboard,
     #[default]
     AllContacts,
     Pinned,
     Duplicates,
+    MissingPhone,
+    MissingEmail,
+    NoCompany,
+    Source(String),
+    SingleSource,
     SmartFilter(String),
     Group(Uuid),
     SyncSources,
@@ -88,6 +94,49 @@ impl ColumnId {
             Self::Sources => 110.0,
         }
     }
+
+    /// Stable persistence slug used in `AppPrefs::visible_columns`.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Company => "company",
+            Self::Email => "email",
+            Self::Phone => "phone",
+            Self::Groups => "groups",
+            Self::City => "city",
+            Self::Region => "region",
+            Self::Country => "country",
+            Self::Address => "address",
+            Self::Title => "title",
+            Self::Birthday => "birthday",
+            Self::Notes => "notes",
+            Self::Updated => "updated",
+            Self::Sources => "sources",
+        }
+    }
+
+    /// Parse a persisted column slug back into a [`ColumnId`].
+    #[must_use]
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug.trim().to_ascii_lowercase().as_str() {
+            "name" => Some(Self::Name),
+            "company" => Some(Self::Company),
+            "email" => Some(Self::Email),
+            "phone" => Some(Self::Phone),
+            "groups" => Some(Self::Groups),
+            "city" => Some(Self::City),
+            "region" => Some(Self::Region),
+            "country" => Some(Self::Country),
+            "address" => Some(Self::Address),
+            "title" => Some(Self::Title),
+            "birthday" => Some(Self::Birthday),
+            "notes" => Some(Self::Notes),
+            "updated" => Some(Self::Updated),
+            "sources" => Some(Self::Sources),
+            _ => None,
+        }
+    }
 }
 
 /// Canonical ordered list of all 14 columns.
@@ -134,6 +183,23 @@ pub enum SortDir {
     Desc,
 }
 
+/// Per-column filter mode applied by column header popovers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnFilterMode {
+    Present,
+    Missing,
+    Contains(String),
+}
+
+/// Active inline cell editor state inside the contact table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineEditState {
+    pub contact_id: Uuid,
+    pub column: ColumnId,
+    pub value: String,
+    pub focus_requested: bool,
+}
+
 /// Active modal dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ActiveModal {
@@ -147,6 +213,7 @@ pub enum ActiveModal {
     SmartFilterEditor,
     CommandPalette,
     AddAccount,
+    Help,
 }
 
 /// Tab inside the Merge & Fix modal.
@@ -173,6 +240,7 @@ pub enum HostAction {
     },
     PickImportFile,
     PickExportFile(ExportFormat),
+    PickContactPhoto(Uuid),
 }
 
 /// Editable draft backing the right-hand Inspector panel.
@@ -444,6 +512,9 @@ pub struct UiState {
     pub nav: NavSection,
     pub search_query: String,
     pub letter_filter: Option<char>,
+    pub column_filters: BTreeMap<ColumnId, ColumnFilterMode>,
+    pub inline_edit: Option<InlineEditState>,
+    pub focused_contact_id: Option<Uuid>,
     pub visible_columns: Vec<ColumnId>,
     pub column_widths: BTreeMap<ColumnId, f32>,
     pub sort_column: SortColumn,
@@ -496,6 +567,9 @@ impl Default for UiState {
             nav: NavSection::AllContacts,
             search_query: String::new(),
             letter_filter: None,
+            column_filters: BTreeMap::new(),
+            inline_edit: None,
+            focused_contact_id: None,
             visible_columns: DEFAULT_VISIBLE_COLUMNS.to_vec(),
             column_widths,
             sort_column: SortColumn::Name,

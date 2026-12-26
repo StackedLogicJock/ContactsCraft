@@ -1,5 +1,6 @@
 //! Shared user preferences stored via `storytold/craft-libs`'s `craft-settings`.
 
+pub use craft_settings::{Location as SettingsLocation, SettingsStore};
 use serde::{Deserialize, Serialize};
 
 /// Persisted display and backup preferences for ContactsCraft.
@@ -38,4 +39,10 @@ impl Default for AppPrefs {
 impl craft_settings::Settings for AppPrefs {
     const APP_ID: &'static str = "contactscraft";
     const SCHEMA_VERSION: u32 = 1;
+}
+
+/// Open the `craft-settings` store for [`AppPrefs`] at `location`.
+#[must_use]
+pub fn open_prefs_store(location: SettingsLocation) -> SettingsStore<AppPrefs> {
+    SettingsStore::<AppPrefs>::open(location).0
 }

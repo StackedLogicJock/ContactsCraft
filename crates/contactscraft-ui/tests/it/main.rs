@@ -4,7 +4,9 @@ use contactscraft_core::{
 };
 use contactscraft_engine::{Command, CommandOutput, Engine};
 use contactscraft_ui::{
-    ActiveModal, Catalog, ContactDraft, ContactsCraftApp, NavSection, RowDensity, resolve_palette,
+    ActiveModal, AvatarCache, Catalog, ColumnFilterMode, ColumnId, ContactDraft, ContactsCraftApp,
+    NameFormat, NavSection, RowDensity, ThemeMode, contact_initials, filtered_contacts,
+    resolve_palette,
 };
 use craft_theme::Mode;
 use egui::{Context, RawInput, Rect, pos2, vec2};
@@ -141,7 +143,13 @@ fn headless_egui_renders_all_views_and_modals() -> Result<(), Box<dyn std::error
 
     // All primary views
     for nav in [
+        NavSection::Dashboard,
         NavSection::Pinned,
+        NavSection::MissingPhone,
+        NavSection::MissingEmail,
+        NavSection::NoCompany,
+        NavSection::Source("google-main".to_owned()),
+        NavSection::SingleSource,
         NavSection::SyncSources,
         NavSection::Backups,
         NavSection::Trash,
@@ -162,6 +170,7 @@ fn headless_egui_renders_all_views_and_modals() -> Result<(), Box<dyn std::error
         ActiveModal::SmartFilterEditor,
         ActiveModal::CommandPalette,
         ActiveModal::AddAccount,
+        ActiveModal::Help,
         ActiveModal::None,
     ] {
         app.open_modal(modal);
@@ -229,4 +238,91 @@ fn contact_draft_preserves_secondary_addresses_label_and_country_code() {
     assert_eq!(updated.addresses[0].label, "Home");
     assert_eq!(updated.addresses[0].city.as_deref(), Some("Dallas"));
     assert_eq!(updated.addresses[1].label, "Vacation");
+}
+
+#[test]
+fn column_filters_and_hygiene_nav_filter_contacts() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = seeded_app()?;
+    app.ui_state_mut()
+        .column_filters
+        .insert(ColumnId::Company, ColumnFilterMode::Missing);
+    assert_eq!(filtered_contacts(app.ui_state()).len(), 1);
+
+    app.ui_state_mut().column_filters.clear();
+    app.ui_state_mut()
+        .column_filters
+        .insert(ColumnId::Company, ColumnFilterMode::Present);
+    assert_eq!(filtered_contacts(app.ui_state()).len(), 1);
+
+    app.ui_state_mut().column_filters.clear();
+    app.ui_state_mut().column_filters.insert(
+        ColumnId::Email,
+        ColumnFilterMode::Contains("example.org".to_owned()),
+    );
+    assert_eq!(filtered_contacts(app.ui_state()).len(), 2);
+
+    app.ui_state_mut().column_filters.clear();
+    app.set_nav(NavSection::MissingPhone);
+    assert_eq!(filtered_contacts(app.ui_state()).len(), 1);
+
+    app.set_nav(NavSection::NoCompany);
+    assert_eq!(filtered_contacts(app.ui_state()).len(), 1);
+    Ok(())
+}
+
+#[test]
+fn apply_and_export_prefs_round_trips_display_settings() {
+    let mut app = ContactsCraftApp::new(Engine::new());
+    app.ui_state_mut().theme_mode = ThemeMode::Dark;
+    app.ui_state_mut().density = RowDensity::Compact;
+    app.ui_state_mut().name_format = NameFormat::LastFirst;
+    app.ui_state_mut().visible_columns = vec![ColumnId::Name, ColumnId::Email, ColumnId::City];
+
+    let prefs = app.export_prefs();
+    let mut restored = ContactsCraftApp::new(Engine::new());
+    restored.apply_prefs(&prefs);
+    assert_eq!(restored.ui_state().theme_mode, ThemeMode::Dark);
+    assert_eq!(restored.ui_state().density, RowDensity::Compact);
+    assert_eq!(restored.ui_state().name_format, NameFormat::LastFirst);
+    assert_eq!(
+        restored.ui_state().visible_columns,
+        vec![ColumnId::Name, ColumnId::Email, ColumnId::City]
+    );
+}
+
+#[test]
+fn avatar_cache_decodes_valid_png_and_survives_corrupt_bytes() {
+    let ctx = Context::default();
+    let mut cache = AvatarCache::default();
+
+    let mut png_bytes = Vec::new();
+    let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([20, 120, 220, 255]));
+    assert!(
+        img.write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png
+        )
+        .is_ok()
+    );
+
+    let valid_contact = CanonicalContact {
+        id: Uuid::new_v4(),
+        first_name: "Ada".to_owned(),
+        last_name: "Lovelace".to_owned(),
+        avatar_hash: Some("valid-hash".to_owned()),
+        avatar_bytes: Some(png_bytes),
+        ..CanonicalContact::default()
+    };
+    assert_eq!(contact_initials(&valid_contact), "AL");
+    assert!(cache.texture_for(&ctx, &valid_contact).is_some());
+
+    let corrupt_contact = CanonicalContact {
+        id: Uuid::new_v4(),
+        first_name: "Grace".to_owned(),
+        last_name: "Hopper".to_owned(),
+        avatar_hash: Some("corrupt-hash".to_owned()),
+        avatar_bytes: Some(b"not-a-valid-image".to_vec()),
+        ..CanonicalContact::default()
+    };
+    assert!(cache.texture_for(&ctx, &corrupt_contact).is_none());
 }

@@ -3,6 +3,8 @@
 //! All state mutations dispatch strictly through `contactscraft_engine::Engine::dispatch`.
 
 pub mod app;
+pub mod avatar;
+pub mod dashboard;
 pub mod i18n;
 pub mod inspector;
 pub mod modals;
@@ -13,10 +15,12 @@ pub mod theme;
 pub mod views;
 
 pub use app::ContactsCraftApp;
+pub use avatar::{AvatarCache, contact_initials};
 pub use i18n::Catalog;
 pub use state::{
-    ALL_COLUMNS, AccountDraft, ActiveModal, BulkEditDraft, ColumnId, ContactDraft,
-    DEFAULT_VISIBLE_COLUMNS, HostAction, MergeTab, NavSection, SmartFilterDraft, SortColumn,
-    SortDir, UiState, format_contact_name,
+    ALL_COLUMNS, AccountDraft, ActiveModal, BulkEditDraft, ColumnFilterMode, ColumnId,
+    ContactDraft, DEFAULT_VISIBLE_COLUMNS, HostAction, InlineEditState, MergeTab, NavSection,
+    SmartFilterDraft, SortColumn, SortDir, UiState, format_contact_name,
 };
+pub use table::filtered_contacts;
 pub use theme::{NameFormat, RowDensity, ThemeMode, ThemePalette, apply_theme, resolve_palette};

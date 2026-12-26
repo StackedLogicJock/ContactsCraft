@@ -260,6 +260,12 @@ impl Engine {
             Command::CreateContact { contact } => self.create_contact(*contact),
             Command::UpdateContact { contact } => self.update_contact(*contact),
             Command::DeleteContact { id } => self.delete_contact(id),
+            Command::BulkDeleteContacts { contact_ids, force } => {
+                self.bulk_delete_contacts(contact_ids, force)
+            }
+            Command::SetContactAvatar { contact_id, bytes } => {
+                self.set_contact_avatar(contact_id, bytes)
+            }
             Command::BulkUpdateContacts {
                 contact_ids,
                 company,
@@ -778,6 +784,119 @@ impl Engine {
             Vec::new(),
         );
         Ok(CommandOutput::Deleted { id: id.to_string() })
+    }
+
+    fn set_contact_avatar(
+        &mut self,
+        contact_id: Uuid,
+        bytes: Option<Vec<u8>>,
+    ) -> Result<CommandOutput, EngineError> {
+        let idx = self
+            .workspace
+            .hub
+            .contacts
+            .iter()
+            .position(|c| c.id == contact_id)
+            .ok_or_else(|| EngineError::NotFound(format!("contact {contact_id}")))?;
+        let action = {
+            let contact = &mut self.workspace.hub.contacts[idx];
+            let next = bytes.filter(|b| !b.is_empty());
+            let act = if let Some(raw) = next {
+                contact.avatar_hash = Some(contactscraft_core::compute_avatar_hash(&raw));
+                contact.avatar_bytes = Some(raw);
+                contact.avatar_source = Some("local".to_owned());
+                contact.avatar_width = None;
+                contact.avatar_height = None;
+                "avatar_updated"
+            } else {
+                contact.avatar_bytes = None;
+                contact.avatar_hash = None;
+                contact.avatar_source = None;
+                contact.avatar_width = None;
+                contact.avatar_height = None;
+                "avatar_removed"
+            };
+            contact.raw_vcard = None;
+            contact.updated_at = Some(Utc::now());
+            act
+        };
+        let updated = self.workspace.hub.contacts[idx].clone();
+        let display = contact_display_name(&updated);
+        self.persist()?;
+        self.record_activity(
+            "contact",
+            action,
+            &format!("Updated photo for {display}"),
+            "local",
+            Vec::new(),
+        );
+        Ok(CommandOutput::Contact(Box::new(updated)))
+    }
+
+    fn bulk_delete_contacts(
+        &mut self,
+        contact_ids: Vec<Uuid>,
+        force: bool,
+    ) -> Result<CommandOutput, EngineError> {
+        let id_set: HashSet<Uuid> = contact_ids.into_iter().collect();
+        let matching_count = self
+            .workspace
+            .hub
+            .contacts
+            .iter()
+            .filter(|c| id_set.contains(&c.id))
+            .count();
+        if matching_count == 0 {
+            return Ok(CommandOutput::BulkDeleted {
+                deleted_count: 0,
+                backup_filename: None,
+            });
+        }
+        if matching_count > MASS_DELETE_THRESHOLD && !force {
+            return Err(EngineError::Core(
+                contactscraft_core::CoreError::MassDeletionBlocked {
+                    planned: matching_count,
+                    threshold: MASS_DELETE_THRESHOLD,
+                },
+            ));
+        }
+        let backup_filename = create_snapshot(
+            BackupProvider::Unified,
+            BackupReason::Manual,
+            &self.workspace.hub.contacts,
+            &self.backup_settings,
+            Utc::now(),
+        )
+        .ok()
+        .map(|entry| entry.filename);
+
+        let now = Utc::now();
+        let mut kept = Vec::with_capacity(self.workspace.hub.contacts.len() - matching_count);
+        let mut deleted_count = 0usize;
+        for contact in self.workspace.hub.contacts.drain(..) {
+            if id_set.contains(&contact.id) {
+                self.workspace
+                    .hub
+                    .deleted_contacts
+                    .push(create_tombstone(&contact, now));
+                deleted_count += 1;
+            } else {
+                kept.push(contact);
+            }
+        }
+        self.workspace.hub.contacts = kept;
+        self.persist()?;
+        self.record_activity(
+            "contact",
+            "bulk_deleted",
+            &format!("Moved {deleted_count} contact(s) to 90-day Trash"),
+            "local",
+            Vec::new(),
+        );
+        Ok(CommandOutput::BulkDeleted {
+            deleted_count,
+            backup_filename,
+        })
     }
 
     fn bulk_update(&mut self, args: BulkUpdateArgs) -> Result<CommandOutput, EngineError> {

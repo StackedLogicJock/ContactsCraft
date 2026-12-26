@@ -23,4 +23,5 @@ craft-i18n.workspace = true
 craft-theme.workspace = true
 craft-ui.workspace = true
 egui.workspace = true
+image.workspace = true
 uuid.workspace = true

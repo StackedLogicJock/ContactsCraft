@@ -519,3 +519,127 @@ fn engine_rejects_duplicate_account_syncs_groups_and_bumps_hygiene_timestamp()
     assert!(groups[0].members.is_empty());
     Ok(())
 }
+
+#[test]
+fn set_contact_avatar_hashes_clears_raw_vcard_and_removes_cleanly()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut engine = Engine::new();
+    let CommandOutput::Contact(created) = engine.dispatch(Command::CreateContact {
+        contact: Box::new(CanonicalContact {
+            id: Uuid::new_v4(),
+            first_name: "Ada".to_owned(),
+            last_name: "Photo".to_owned(),
+            raw_vcard: Some("BEGIN:VCARD\r\nFN:Ada Photo\r\nEND:VCARD\r\n".to_owned()),
+            ..CanonicalContact::default()
+        }),
+    })?
+    else {
+        return Err("expected contact".into());
+    };
+    let raw = b"fake-synthetic-png-bytes".to_vec();
+    let CommandOutput::Contact(updated) = engine.dispatch(Command::SetContactAvatar {
+        contact_id: created.id,
+        bytes: Some(raw.clone()),
+    })?
+    else {
+        return Err("expected updated contact".into());
+    };
+    assert_eq!(updated.avatar_bytes.as_deref(), Some(raw.as_slice()));
+    assert_eq!(
+        updated.avatar_hash.as_deref(),
+        Some(contactscraft_core::compute_avatar_hash(&raw).as_str())
+    );
+    assert!(updated.raw_vcard.is_none());
+
+    let CommandOutput::Contact(cleared) = engine.dispatch(Command::SetContactAvatar {
+        contact_id: created.id,
+        bytes: None,
+    })?
+    else {
+        return Err("expected cleared contact".into());
+    };
+    assert!(cleared.avatar_bytes.is_none());
+    assert!(cleared.avatar_hash.is_none());
+    Ok(())
+}
+
+#[test]
+fn bulk_delete_enforces_mass_deletion_guard_unless_forced() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut engine = Engine::new();
+    let mut ids = Vec::new();
+    for i in 0..26 {
+        let CommandOutput::Contact(c) = engine.dispatch(Command::CreateContact {
+            contact: Box::new(CanonicalContact {
+                id: Uuid::new_v4(),
+                first_name: format!("Bulk{i}"),
+                last_name: "User".to_owned(),
+                ..CanonicalContact::default()
+            }),
+        })?
+        else {
+            return Err("expected contact".into());
+        };
+        ids.push(c.id);
+    }
+
+    // > 25 without force must be blocked.
+    let blocked = engine.dispatch(Command::BulkDeleteContacts {
+        contact_ids: ids.clone(),
+        force: false,
+    });
+    assert!(matches!(
+        blocked,
+        Err(EngineError::Core(
+            contactscraft_core::CoreError::MassDeletionBlocked {
+                planned: 26,
+                threshold: 25
+            }
+        ))
+    ));
+
+    // With force = true, all 26 move to Trash.
+    let CommandOutput::BulkDeleted { deleted_count, .. } =
+        engine.dispatch(Command::BulkDeleteContacts {
+            contact_ids: ids,
+            force: true,
+        })?
+    else {
+        return Err("expected bulk deleted".into());
+    };
+    assert_eq!(deleted_count, 26);
+
+    let CommandOutput::Trash { items } = engine.dispatch(Command::ListTrash)? else {
+        return Err("expected trash".into());
+    };
+    assert_eq!(items.len(), 26);
+    Ok(())
+}
+
+#[test]
+fn app_prefs_store_round_trips_via_craft_settings() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = make_temp_dir("app_prefs")?;
+    {
+        let mut store = contactscraft_engine::open_prefs_store(
+            contactscraft_engine::SettingsLocation::Dir(dir.clone()),
+        );
+        store.update(|p| {
+            p.theme = "dark".to_owned();
+            p.density = "compact".to_owned();
+            p.name_format = "last_first".to_owned();
+            p.visible_columns = vec!["name".to_owned(), "email".to_owned()];
+        });
+        store.flush()?;
+    }
+
+    let reloaded = contactscraft_engine::open_prefs_store(
+        contactscraft_engine::SettingsLocation::Dir(dir.clone()),
+    );
+    assert_eq!(reloaded.get().theme, "dark");
+    assert_eq!(reloaded.get().density, "compact");
+    assert_eq!(reloaded.get().name_format, "last_first");
+    assert_eq!(reloaded.get().visible_columns, vec!["name", "email"]);
+
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}

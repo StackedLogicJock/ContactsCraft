@@ -16,6 +16,7 @@ path = "tests/it/main.rs"
 workspace = true
 
 [dependencies]
+base64.workspace = true
 clap.workspace = true
 contactscraft-core.workspace = true
 contactscraft-engine.workspace = true

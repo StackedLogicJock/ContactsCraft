@@ -1,4 +1,4 @@
-//! Desktop GUI entrypoint for ContactsCraft with background sync and optional system tray.
+//! Desktop GUI entrypoint for ContactsCraft with background sync, persistent prefs, and optional system tray.
 
 mod background;
 mod tray;
@@ -7,12 +7,17 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use contactscraft_engine::{Command, Engine, ExportFormat, FileCredentialStore};
+use contactscraft_engine::{
+    AppPrefs, Command, Engine, ExportFormat, FileCredentialStore, SettingsLocation, SettingsStore,
+    open_prefs_store,
+};
 use contactscraft_ui::{ContactsCraftApp, HostAction};
 use eframe::egui::ViewportCommand;
 
 use crate::background::{BackgroundSyncEvent, BackgroundSyncHandle, OAuthStartParams};
 use crate::tray::{DesktopTray, TrayAction};
+
+const MAX_PHOTO_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(name = "contactscraft", version, about = "ContactsCraft desktop app")]
@@ -27,8 +32,15 @@ struct Cli {
 
 struct DesktopShell {
     app: ContactsCraftApp,
+    prefs_store: SettingsStore<AppPrefs>,
     bg_sync: BackgroundSyncHandle,
     tray: Option<DesktopTray>,
+}
+
+impl Drop for DesktopShell {
+    fn drop(&mut self) {
+        let _ = self.prefs_store.flush();
+    }
 }
 
 impl DesktopShell {
@@ -82,7 +94,45 @@ impl DesktopShell {
                         }
                     }
                 }
+                HostAction::PickContactPhoto(contact_id) => {
+                    self.pick_contact_photo(contact_id);
+                }
             }
+        }
+    }
+
+    fn pick_contact_photo(&mut self, contact_id: uuid::Uuid) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Images", &["png", "jpg", "jpeg"])
+            .pick_file()
+        else {
+            return;
+        };
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(err) => {
+                self.app.notify(format!("Failed to read photo: {err}"));
+                return;
+            }
+        };
+        if meta.len() > MAX_PHOTO_BYTES {
+            self.app
+                .notify("Photo exceeds 10 MB limit; please choose a smaller image.");
+            return;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(err) => {
+                self.app.notify(format!("Failed to read photo: {err}"));
+                return;
+            }
+        };
+        match self.app.dispatch(Command::SetContactAvatar {
+            contact_id,
+            bytes: Some(bytes),
+        }) {
+            Ok(_) => self.app.notify("Updated contact photo"),
+            Err(err) => self.app.notify(err.to_string()),
         }
     }
 
@@ -138,6 +188,13 @@ impl DesktopShell {
             }
         }
     }
+
+    fn persist_prefs_if_changed(&mut self) {
+        let next = self.app.export_prefs();
+        if self.prefs_store.set(next) {
+            let _ = self.prefs_store.flush();
+        }
+    }
 }
 
 impl eframe::App for DesktopShell {
@@ -147,6 +204,7 @@ impl eframe::App for DesktopShell {
         self.poll_background_events(&ctx);
         self.app.render(ui);
         self.handle_host_actions();
+        self.persist_prefs_if_changed();
     }
 }
 
@@ -191,11 +249,15 @@ fn main() -> ExitCode {
         "ContactsCraft",
         options,
         Box::new(move |cc| {
+            let prefs_store = open_prefs_store(SettingsLocation::Auto);
+            let mut app = ContactsCraftApp::new(engine);
+            app.apply_prefs(prefs_store.get());
             let bg_sync =
                 BackgroundSyncHandle::spawn(db_path, backup_dir, creds_path, cc.egui_ctx.clone());
             let tray = DesktopTray::try_new();
             Ok(Box::new(DesktopShell {
-                app: ContactsCraftApp::new(engine),
+                app,
+                prefs_store,
                 bg_sync,
                 tray,
             }))

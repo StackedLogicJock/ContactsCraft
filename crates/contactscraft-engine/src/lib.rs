@@ -16,5 +16,5 @@ pub use contactscraft_sync::ProviderCredentials;
 pub use credentials::{CredentialStore, FileCredentialStore, InMemoryCredentialStore};
 pub use engine::Engine;
 pub use sandbox::AutomationRoots;
-pub use settings::AppPrefs;
+pub use settings::{AppPrefs, SettingsLocation, SettingsStore, open_prefs_store};
 pub use store::{HubStore, LegacyImportSummary, LoadedWorkspace};

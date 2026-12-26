@@ -45,6 +45,7 @@ pub fn render_modals(
         }
         ActiveModal::CommandPalette => render_command_palette(ctx, state, catalog, &mut out),
         ActiveModal::AddAccount => render_add_account_modal(ctx, state, catalog, &mut out),
+        ActiveModal::Help => render_help_modal(ctx, catalog, palette, &mut out),
     }
     out
 }
@@ -583,6 +584,7 @@ fn render_command_palette(
             }
             let q = state.palette_query.trim().to_ascii_lowercase();
             let items: &[(&str, &str)] = &[
+                ("dashboard", "Open Dashboard"),
                 ("new", "New Contact"),
                 ("sync", "Sync Now"),
                 ("dry_run", "Open Sync Dry-Run Preview"),
@@ -591,6 +593,7 @@ fn render_command_palette(
                 ("trash", "Open 90-Day Trash"),
                 ("backups", "Open Backups"),
                 ("sources", "Open Sync Sources"),
+                ("help", "Keyboard Shortcuts"),
             ];
             for (id, label) in items {
                 if !q.is_empty() && !label.to_ascii_lowercase().contains(&q) {
@@ -598,6 +601,7 @@ fn render_command_palette(
                 }
                 if ui.button(*label).clicked() {
                     match *id {
+                        "dashboard" => out.navigate = Some(NavSection::Dashboard),
                         "new" => out.open_inspector = Some(ContactDraft::new_empty()),
                         "sync" => out.host_actions.push(HostAction::TriggerSync {
                             provider: None,
@@ -609,9 +613,10 @@ fn render_command_palette(
                         "trash" => out.navigate = Some(NavSection::Trash),
                         "backups" => out.navigate = Some(NavSection::Backups),
                         "sources" => out.navigate = Some(NavSection::SyncSources),
+                        "help" => out.open_modal = Some(ActiveModal::Help),
                         _ => {}
                     }
-                    if !matches!(*id, "dry_run" | "merge" | "smart_fill") {
+                    if !matches!(*id, "dry_run" | "merge" | "smart_fill" | "help") {
                         out.close = true;
                     }
                 }
@@ -888,5 +893,55 @@ fn render_add_account_modal(
                     out.close = true;
                 }
             });
+        });
+}
+
+fn render_help_modal(
+    ctx: &Context,
+    catalog: &Catalog,
+    palette: &ThemePalette,
+    out: &mut ModalOutput,
+) {
+    const SHORTCUTS: &[(&str, &str)] = &[
+        ("Cmd/Ctrl + K", "Open Command Palette"),
+        ("/", "Focus search box"),
+        ("N", "Create new contact"),
+        ("S", "Trigger sync"),
+        ("J / ↓", "Move focus to next contact"),
+        ("K / ↑", "Move focus to previous contact"),
+        ("Enter", "Open focused contact in Inspector"),
+        (
+            "Double-Click",
+            "Inline edit Name, Company, Title, Email, Phone, or City",
+        ),
+        ("?", "Toggle Keyboard Shortcuts"),
+        ("Esc", "Cancel inline edit, close modal, or close Inspector"),
+    ];
+    Window::new(catalog.tr("Keyboard Shortcuts"))
+        .collapsible(false)
+        .default_width(460.0)
+        .show(ctx, |ui| {
+            egui::Grid::new("cc_shortcuts_grid")
+                .num_columns(2)
+                .spacing([18.0, 6.0])
+                .show(ui, |ui| {
+                    for &(key, desc) in SHORTCUTS {
+                        ui.label(RichText::new(key).strong().color(palette.accent_text));
+                        ui.label(desc);
+                        ui.end_row();
+                    }
+                });
+            ui.separator();
+            ui.label(
+                RichText::new(
+                    "Safety: 90-day Trash retention · Mass-deletion guard (> 25) · Pre-action .vcf snapshots",
+                )
+                .small()
+                .color(palette.text_muted),
+            );
+            ui.add_space(6.0);
+            if ui.button("Close").clicked() {
+                out.close = true;
+            }
         });
 }

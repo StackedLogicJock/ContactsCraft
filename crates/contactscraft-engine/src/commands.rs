@@ -117,6 +117,16 @@ pub enum Command {
     DeleteContact {
         id: Uuid,
     },
+    BulkDeleteContacts {
+        contact_ids: Vec<Uuid>,
+        #[serde(default)]
+        force: bool,
+    },
+    SetContactAvatar {
+        contact_id: Uuid,
+        #[serde(default)]
+        bytes: Option<Vec<u8>>,
+    },
     BulkUpdateContacts {
         contact_ids: Vec<Uuid>,
         #[serde(default)]
@@ -326,6 +336,10 @@ pub enum CommandOutput {
     Contact(Box<CanonicalContact>),
     Deleted {
         id: String,
+    },
+    BulkDeleted {
+        deleted_count: usize,
+        backup_filename: Option<String>,
     },
     BulkUpdated {
         updated_count: usize,

@@ -5,6 +5,8 @@
 
 use std::path::PathBuf;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use contactscraft_core::{
     BackupProvider, BackupReason, CanonicalContact, ContactProfile, EmailEntry, GroupProviderKind,
     HygieneIssueType, MergeFieldOverrides, PhoneEntry, SmartFilter,
@@ -25,6 +27,8 @@ fn tool_definitions() -> Value {
         { "name": "update_contact", "description": "Replace an existing canonical contact JSON payload.", "inputSchema": { "type": "object", "required": ["contact"], "properties": { "contact": { "type": "object" } } } },
         { "name": "bulk_update_contacts", "description": "Bulk update fields on multiple contact UUIDs.", "inputSchema": { "type": "object", "required": ["contact_ids"], "properties": { "contact_ids": { "type": "array", "items": { "type": "string" } }, "company": { "type": "string" }, "title": { "type": "string" }, "profile": { "type": "string" }, "pinned": { "type": "boolean" }, "clear_notes": { "type": "boolean" } } } },
         { "name": "delete_contact", "description": "Move a contact into 90-day Trash.", "inputSchema": { "type": "object", "required": ["id"], "properties": { "id": { "type": "string" } } } },
+        { "name": "bulk_delete_contacts", "description": "Move multiple contacts into 90-day Trash (enforces mass-deletion guard unless force=true).", "inputSchema": { "type": "object", "required": ["contact_ids"], "properties": { "contact_ids": { "type": "array", "items": { "type": "string" } }, "force": { "type": "boolean" } } } },
+        { "name": "set_contact_avatar", "description": "Set or clear a contact photo (base64-encoded image bytes, or null to remove).", "inputSchema": { "type": "object", "required": ["contact_id"], "properties": { "contact_id": { "type": "string" }, "base64_bytes": { "type": ["string", "null"] } } } },
         { "name": "parse_signature", "description": "Extract contact fields from raw signature text.", "inputSchema": { "type": "object", "required": ["text"], "properties": { "text": { "type": "string" } } } },
         { "name": "list_groups", "description": "List unified contact groups.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "create_group", "description": "Create a contact group.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": { "type": "string" }, "member_ids": { "type": "array", "items": { "type": "string" } } } } },
@@ -175,6 +179,26 @@ fn map_contact_tool(name: &str, args: &Value) -> Result<Option<Command>, String>
         "delete_contact" => Command::DeleteContact {
             id: req_uuid(args, "id")?,
         },
+        "bulk_delete_contacts" => Command::BulkDeleteContacts {
+            contact_ids: parse_uuid_vec(args, "contact_ids")?,
+            force: args.get("force").and_then(Value::as_bool).unwrap_or(false),
+        },
+        "set_contact_avatar" => {
+            let contact_id = req_uuid(args, "contact_id")?;
+            let bytes = match args.get("base64_bytes") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if s.trim().is_empty() => None,
+                Some(Value::String(s)) => Some(
+                    BASE64_STANDARD
+                        .decode(s.trim())
+                        .map_err(|e| format!("invalid base64_bytes: {e}"))?,
+                ),
+                Some(_) => {
+                    return Err("'base64_bytes' must be a base64 string or null".to_owned());
+                }
+            };
+            Command::SetContactAvatar { contact_id, bytes }
+        }
         "parse_signature" => Command::ParseSignature {
             text: req_str(args, "text")?.to_owned(),
         },

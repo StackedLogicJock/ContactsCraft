@@ -335,6 +335,12 @@ pub fn compute_contact_content_hash(contact: &CanonicalContact) -> String {
     compute_hash_inner(contact, false)
 }
 
+/// Compute SHA-256 hex digest of raw contact avatar bytes.
+#[must_use]
+pub fn compute_avatar_hash(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
 /// Compute Jaro-Winkler string similarity (`0.0..=1.0`, prefix weight `0.1`, max prefix `4`).
 #[must_use]
 pub fn jaro_winkler_similarity(s1: &str, s2: &str) -> f64 {

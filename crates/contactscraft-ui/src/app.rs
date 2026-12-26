@@ -1,16 +1,21 @@
 //! Root `ContactsCraftApp` orchestrating keyboard shortcuts, theme tokens, localization,
-//! panels, modals, and command-first `Engine` dispatch.
+//! panels, modals, avatar decoding, preferences mapping, and command-first `Engine` dispatch.
 
-use contactscraft_engine::{Command, CommandOutput, Engine, EngineError};
-use egui::{CentralPanel, Context, Key, Panel, RichText, Ui};
+use contactscraft_engine::{AppPrefs, Command, CommandOutput, Engine, EngineError};
+use egui::{CentralPanel, Context, Event, Key, Panel, RichText, Ui};
 
+use crate::avatar::AvatarCache;
+use crate::dashboard::render_dashboard;
 use crate::i18n::Catalog;
 use crate::inspector::{InspectorAction, render_inspector};
 use crate::modals::render_modals;
 use crate::sidebar::{SidebarAction, render_sidebar};
-use crate::state::{ActiveModal, ContactDraft, HostAction, MergeTab, NavSection, UiState};
-use crate::table::render_contacts_view;
-use crate::theme::apply_theme;
+use crate::state::{
+    ActiveModal, ColumnId, ContactDraft, DEFAULT_VISIBLE_COLUMNS, HostAction, MergeTab, NavSection,
+    UiState,
+};
+use crate::table::{TableCtx, filtered_contacts, render_contacts_view};
+use crate::theme::{NameFormat, RowDensity, ThemeMode, apply_theme};
 use crate::views::{render_activity, render_backups, render_sync_sources, render_trash};
 
 /// Main desktop UI state holding the command-first `Engine`.
@@ -18,6 +23,7 @@ pub struct ContactsCraftApp {
     engine: Engine,
     catalog: Catalog,
     state: UiState,
+    avatar_cache: AvatarCache,
     pending_host_actions: Vec<HostAction>,
 }
 
@@ -51,10 +57,70 @@ impl ContactsCraftApp {
             engine,
             catalog,
             state,
+            avatar_cache: AvatarCache::default(),
             pending_host_actions: Vec::new(),
         };
         app.refresh();
         app
+    }
+
+    /// Apply persisted [`AppPrefs`] onto the active UI state.
+    pub fn apply_prefs(&mut self, prefs: &AppPrefs) {
+        self.state.theme_mode = match prefs.theme.trim().to_ascii_lowercase().as_str() {
+            "light" => ThemeMode::Light,
+            "dark" => ThemeMode::Dark,
+            _ => ThemeMode::Auto,
+        };
+        self.state.density = match prefs.density.trim().to_ascii_lowercase().as_str() {
+            "compact" => RowDensity::Compact,
+            _ => RowDensity::Comfy,
+        };
+        self.state.name_format = match prefs.name_format.trim().to_ascii_lowercase().as_str() {
+            "last_first" => NameFormat::LastFirst,
+            _ => NameFormat::FirstLast,
+        };
+        let mut cols: Vec<ColumnId> = prefs
+            .visible_columns
+            .iter()
+            .filter_map(|slug| ColumnId::from_slug(slug))
+            .collect();
+        if cols.is_empty() {
+            cols = DEFAULT_VISIBLE_COLUMNS.to_vec();
+        }
+        if !cols.contains(&ColumnId::Name) {
+            cols.insert(0, ColumnId::Name);
+        }
+        self.state.visible_columns = cols;
+    }
+
+    /// Export current UI display preferences into an [`AppPrefs`] snapshot for persistence.
+    #[must_use]
+    pub fn export_prefs(&self) -> AppPrefs {
+        let theme = match self.state.theme_mode {
+            ThemeMode::Auto => "auto",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        };
+        let density = match self.state.density {
+            RowDensity::Comfy => "comfy",
+            RowDensity::Compact => "compact",
+        };
+        let name_format = match self.state.name_format {
+            NameFormat::FirstLast => "first_last",
+            NameFormat::LastFirst => "last_first",
+        };
+        AppPrefs {
+            theme: theme.to_owned(),
+            density: density.to_owned(),
+            name_format: name_format.to_owned(),
+            visible_columns: self
+                .state
+                .visible_columns
+                .iter()
+                .map(|c| c.slug().to_owned())
+                .collect(),
+            ..AppPrefs::default()
+        }
     }
 
     /// Access the live announcement / status line text.
@@ -210,30 +276,88 @@ impl ContactsCraftApp {
         }
     }
 
+    fn move_row_focus(&mut self, forward: bool) {
+        let rows = filtered_contacts(&self.state);
+        if rows.is_empty() {
+            self.state.focused_contact_id = None;
+            return;
+        }
+        let next_idx = match self
+            .state
+            .focused_contact_id
+            .and_then(|id| rows.iter().position(|c| c.id == id))
+        {
+            Some(idx) if forward => (idx + 1).min(rows.len() - 1),
+            Some(idx) => idx.saturating_sub(1),
+            None if forward => 0,
+            None => rows.len() - 1,
+        };
+        self.state.focused_contact_id = Some(rows[next_idx].id);
+    }
+
     fn handle_shortcuts(&mut self, ctx: &Context) {
         let wants_kb = ctx.egui_wants_keyboard_input();
+        let mut cmd_k = false;
+        let mut esc = false;
+        let mut slash = false;
+        let mut key_n = false;
+        let mut key_s = false;
+        let mut help = false;
+        let mut move_down = false;
+        let mut move_up = false;
+        let mut enter = false;
+
         ctx.input(|i| {
-            if i.modifiers.command && i.key_pressed(Key::K) {
-                self.state.active_modal = ActiveModal::CommandPalette;
-                self.state.palette_query.clear();
-                self.state.focus_palette = true;
-            } else if i.key_pressed(Key::Escape) {
-                if self.state.active_modal != ActiveModal::None {
-                    self.state.active_modal = ActiveModal::None;
-                } else if self.state.inspector.is_some() {
-                    self.state.inspector = None;
-                }
-            } else if !wants_kb && i.key_pressed(Key::Slash) {
+            cmd_k = i.modifiers.command && i.key_pressed(Key::K);
+            esc = i.key_pressed(Key::Escape);
+            slash = i.key_pressed(Key::Slash);
+            key_n = i.key_pressed(Key::N);
+            key_s = i.key_pressed(Key::S);
+            help = i.key_pressed(Key::Questionmark)
+                || i.events
+                    .iter()
+                    .any(|ev| matches!(ev, Event::Text(t) if t == "?"));
+            move_down = i.key_pressed(Key::J) || i.key_pressed(Key::ArrowDown);
+            move_up = i.key_pressed(Key::K) || i.key_pressed(Key::ArrowUp);
+            enter = i.key_pressed(Key::Enter);
+        });
+
+        if cmd_k {
+            self.open_modal(ActiveModal::CommandPalette);
+        } else if esc {
+            if self.state.inline_edit.is_some() {
+                self.state.inline_edit = None;
+            } else if self.state.active_modal != ActiveModal::None {
+                self.state.active_modal = ActiveModal::None;
+            } else if self.state.inspector.is_some() {
+                self.state.inspector = None;
+            }
+        } else if !wants_kb
+            && self.state.inline_edit.is_none()
+            && self.state.active_modal == ActiveModal::None
+        {
+            if slash {
                 self.state.focus_search = true;
-            } else if !wants_kb && i.key_pressed(Key::N) {
+            } else if key_n {
                 self.state.inspector = Some(ContactDraft::new_empty());
-            } else if !wants_kb && i.key_pressed(Key::S) {
+            } else if key_s {
                 self.pending_host_actions.push(HostAction::TriggerSync {
                     provider: None,
                     force: false,
                 });
+            } else if help {
+                self.open_modal(ActiveModal::Help);
+            } else if move_down {
+                self.move_row_focus(true);
+            } else if move_up {
+                self.move_row_focus(false);
+            } else if enter
+                && let Some(id) = self.state.focused_contact_id
+                && let Some(contact) = self.state.contacts.iter().find(|c| c.id == id)
+            {
+                self.state.inspector = Some(ContactDraft::from_contact(contact));
             }
-        });
+        }
     }
 
     fn run_command_list(&mut self, commands: Vec<Command>) {
@@ -260,11 +384,18 @@ impl ContactsCraftApp {
                 };
                 ui.label(RichText::new(sync_badge).small().color(palette.accent_text));
                 ui.separator();
-                ui.label(
+                let status_resp = ui.label(
                     RichText::new(&self.state.live_status)
                         .small()
                         .color(palette.text),
                 );
+                status_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Label,
+                        true,
+                        format!("Status: {}", self.state.live_status),
+                    )
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!(
@@ -305,9 +436,13 @@ impl ContactsCraftApp {
         }
 
         // Right Inspector drawer.
-        if let Some(inspector_action) =
-            render_inspector(ui, &mut self.state, &self.catalog, &palette)
-        {
+        if let Some(inspector_action) = render_inspector(
+            ui,
+            &mut self.state,
+            &mut self.avatar_cache,
+            &self.catalog,
+            &palette,
+        ) {
             match inspector_action {
                 InspectorAction::Save(cmd) => match self.dispatch(cmd) {
                     Ok(CommandOutput::Contact(saved)) => {
@@ -326,6 +461,20 @@ impl ContactsCraftApp {
                         self.state.inspector = None;
                     }
                 }
+                InspectorAction::PickPhoto(id) => {
+                    self.pending_host_actions
+                        .push(HostAction::PickContactPhoto(id));
+                }
+                InspectorAction::RemovePhoto(id) => {
+                    if let Err(err) = self.dispatch(Command::SetContactAvatar {
+                        contact_id: id,
+                        bytes: None,
+                    }) {
+                        self.state.live_status = err.to_string();
+                    } else {
+                        self.state.live_status = "Removed contact photo".to_owned();
+                    }
+                }
                 InspectorAction::OpenSmartFill => self.open_modal(ActiveModal::SmartFill),
                 InspectorAction::Close => self.state.inspector = None,
             }
@@ -333,6 +482,23 @@ impl ContactsCraftApp {
 
         // Main central content area.
         CentralPanel::default().show(ui, |ui| match self.state.nav {
+            NavSection::Dashboard => {
+                let out = render_dashboard(ui, &self.state, &self.catalog, &palette);
+                if let Some(nav) = out.navigate {
+                    self.set_nav(nav);
+                }
+                if let Some((modal, tab)) = out.open_modal {
+                    if let Some(t) = tab {
+                        self.state.merge_tab = t;
+                    }
+                    self.open_modal(modal);
+                }
+                if let Some(draft) = out.open_inspector {
+                    self.state.inspector = Some(draft);
+                }
+                self.pending_host_actions.extend(out.host_actions);
+                self.run_command_list(out.commands);
+            }
             NavSection::SyncSources => {
                 let out = render_sync_sources(ui, &self.state, &self.catalog, &palette);
                 if let Some(m) = out.open_modal {
@@ -353,7 +519,12 @@ impl ContactsCraftApp {
                 let _ = render_activity(ui, &self.state, &self.catalog, &palette);
             }
             _ => {
-                let out = render_contacts_view(ui, &mut self.state, &self.catalog, &palette);
+                let mut table_ctx = TableCtx {
+                    avatar_cache: &mut self.avatar_cache,
+                    catalog: &self.catalog,
+                    palette: &palette,
+                };
+                let out = render_contacts_view(ui, &mut self.state, &mut table_ctx);
                 if let Some(draft) = out.open_inspector {
                     self.state.inspector = Some(draft);
                 }
