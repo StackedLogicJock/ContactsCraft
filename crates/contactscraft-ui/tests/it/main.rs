@@ -662,3 +662,90 @@ fn inspector_width_remains_fixed_across_pointer_moves() -> Result<(), Box<dyn st
     }
     Ok(())
 }
+
+#[test]
+fn sources_column_filter_by_account_and_edit_credentials_prefills_m365_client_id()
+-> Result<(), Box<dyn std::error::Error>> {
+    use contactscraft_core::{
+        AccountConfig, AccountProfile, ProviderKind, ProviderLink, SyncDirection,
+    };
+    use std::collections::BTreeMap;
+
+    let mut app = seeded_app()?;
+    app.dispatch(Command::AddAccount {
+        account: AccountConfig {
+            id: "google-a".to_owned(),
+            name: "Google A".to_owned(),
+            provider: ProviderKind::Google,
+            enabled: true,
+            sync_direction: SyncDirection::TwoWay,
+            auto_sync_minutes: 15,
+            account_profile: AccountProfile::All,
+            scoped_groups: Vec::new(),
+            account_email: Some("a@example.org".to_owned()),
+            last_error: None,
+        },
+    })?;
+    app.dispatch(Command::AddAccount {
+        account: AccountConfig {
+            id: "m365-b".to_owned(),
+            name: "Microsoft 365".to_owned(),
+            provider: ProviderKind::M365,
+            enabled: true,
+            sync_direction: SyncDirection::TwoWay,
+            auto_sync_minutes: 15,
+            account_profile: AccountProfile::All,
+            scoped_groups: Vec::new(),
+            account_email: None,
+            last_error: None,
+        },
+    })?;
+
+    let mut c_a = app.ui_state().contacts[0].clone();
+    let mut links_a = BTreeMap::new();
+    links_a.insert(
+        "google-a".to_owned(),
+        ProviderLink {
+            provider: ProviderKind::Google,
+            remote_id: "people/a".to_owned(),
+            etag: None,
+            last_synced_hash: None,
+            last_synced_avatar_hash: None,
+            last_pushed_photo_hash: None,
+            last_pushed_at: None,
+            raw_vcard: None,
+            read_only: false,
+            read_only_reason: None,
+            metadata: BTreeMap::new(),
+        },
+    );
+    c_a.links = links_a;
+    app.dispatch(Command::UpdateContact {
+        contact: Box::new(c_a.clone()),
+    })?;
+
+    app.ui_state_mut().column_filters.insert(
+        ColumnId::Sources,
+        ColumnFilterMode::EqualsAccount("google-a".to_owned()),
+    );
+    let matched_len = {
+        let matched = filtered_contacts(app.ui_state());
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, c_a.id);
+        matched.len()
+    };
+
+    app.ui_state_mut()
+        .column_filters
+        .insert(ColumnId::Sources, ColumnFilterMode::SingleSourceOnly);
+    let single = filtered_contacts(app.ui_state());
+    assert!(single.len() >= matched_len);
+
+    // Opening EditCredentials for M365 must prefill DEFAULT_MICROSOFT_CLIENT_ID.
+    app.open_modal(ActiveModal::EditCredentials("m365-b".to_owned()));
+    assert_eq!(
+        app.ui_state().account_draft.oauth_client_id,
+        contactscraft_ui::AccountDraft::DEFAULT_MICROSOFT_CLIENT_ID
+    );
+    Ok(())
+}

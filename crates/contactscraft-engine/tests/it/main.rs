@@ -999,3 +999,151 @@ fn merge_overrides_tombstone_bulk_update_and_empty_stub_trash()
     fs::remove_dir_all(&base)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn initial_sync_from_empty_hub_creates_automatic_backup_and_friendly_cred_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    use contactscraft_sync::{
+        BoxFuture, ProviderClient, ProviderCredentials, PullResult, PushResult,
+        RemoteContactRecord, SyncError,
+    };
+    use std::sync::Arc;
+
+    struct OnePullConnector;
+    impl ProviderClient for OnePullConnector {
+        fn provider(&self) -> ProviderKind {
+            ProviderKind::Google
+        }
+        fn pull<'a>(
+            &'a self,
+            _creds: &'a ProviderCredentials,
+            _sync_token: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<PullResult, SyncError>> {
+            Box::pin(async {
+                Ok(PullResult {
+                    records: vec![RemoteContactRecord {
+                        provider: Some(ProviderKind::Google),
+                        remote_id: "people/init-1".to_owned(),
+                        etag: Some("e1".to_owned()),
+                        first_name: "Initial".to_owned(),
+                        last_name: "Pull".to_owned(),
+                        ..RemoteContactRecord::default()
+                    }],
+                    ..PullResult::default()
+                })
+            })
+        }
+        fn push<'a>(
+            &'a self,
+            _creds: &'a ProviderCredentials,
+            _contact: &'a CanonicalContact,
+            _existing_link: Option<&'a contactscraft_core::ProviderLink>,
+            _existing_remote: &'a [RemoteContactRecord],
+            _group_names: &'a [String],
+        ) -> BoxFuture<'a, Result<PushResult, SyncError>> {
+            Box::pin(async {
+                Ok(PushResult {
+                    remote_id: "people/init-1".to_owned(),
+                    etag: Some("e2".to_owned()),
+                    raw_vcard: None,
+                    conflict: false,
+                    synced_avatar_hash: None,
+                    skipped: false,
+                    skip_reason: None,
+                    metadata: std::collections::BTreeMap::new(),
+                })
+            })
+        }
+        fn delete_contact<'a>(
+            &'a self,
+            _creds: &'a ProviderCredentials,
+            _remote_id: &'a str,
+        ) -> BoxFuture<'a, Result<bool, SyncError>> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    let base = make_temp_dir("initial_backup")?;
+    let mut engine = Engine::open(
+        &base.join("hub.db"),
+        base.join("backups"),
+        None,
+        Box::new(InMemoryCredentialStore::default()),
+    )?;
+    engine.dispatch(Command::AddAccount {
+        account: AccountConfig {
+            id: "google-init".to_owned(),
+            name: "Google Init".to_owned(),
+            provider: ProviderKind::Google,
+            enabled: true,
+            sync_direction: contactscraft_core::SyncDirection::PullOnly,
+            auto_sync_minutes: 15,
+            account_profile: contactscraft_core::AccountProfile::All,
+            scoped_groups: Vec::new(),
+            account_email: None,
+            last_error: None,
+        },
+    })?;
+    engine.dispatch(Command::AddAccount {
+        account: AccountConfig {
+            id: "m365-missing".to_owned(),
+            name: "Microsoft 365".to_owned(),
+            provider: ProviderKind::M365,
+            enabled: true,
+            sync_direction: contactscraft_core::SyncDirection::PullOnly,
+            auto_sync_minutes: 15,
+            account_profile: contactscraft_core::AccountProfile::All,
+            scoped_groups: Vec::new(),
+            account_email: None,
+            last_error: None,
+        },
+    })?;
+    engine.dispatch(Command::SaveAccountCredentials {
+        account_id: "google-init".to_owned(),
+        credentials: ProviderCredentials::OAuth2 {
+            client_id: "fake-client".to_owned(),
+            client_secret: None,
+            tenant_id: None,
+            access_token: "fake-token".to_owned(),
+            refresh_token: None,
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            email: Some("init@example.org".to_owned()),
+        },
+    })?;
+    engine.register_connector("google-init".to_owned(), Arc::new(OnePullConnector));
+
+    engine
+        .dispatch_async(Command::SyncRun {
+            provider_filter: None,
+            force: false,
+        })
+        .await?;
+
+    let CommandOutput::Backups { backups } =
+        engine.dispatch(Command::ListBackups { provider: None })?
+    else {
+        return Err("expected backups list".into());
+    };
+    assert!(
+        !backups.is_empty(),
+        "expected automatic backup after initial pull from empty hub"
+    );
+
+    let CommandOutput::Accounts { accounts } = engine.dispatch(Command::ListAccounts)? else {
+        return Err("expected accounts list".into());
+    };
+    let m365 = accounts
+        .iter()
+        .find(|a| a.id == "m365-missing")
+        .ok_or("missing m365 account")?;
+    assert!(
+        m365.last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Not signed in")),
+        "expected friendly sign-in error, got: {:?}",
+        m365.last_error
+    );
+
+    fs::remove_dir_all(&base)?;
+    Ok(())
+}

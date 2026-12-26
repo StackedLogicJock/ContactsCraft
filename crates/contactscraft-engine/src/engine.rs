@@ -690,14 +690,24 @@ impl Engine {
     ) -> Result<CommandOutput, EngineError> {
         self.reload()?;
         let pre_sync_version = self.store.data_version()?;
+        let pre_sync_was_empty = self.workspace.hub.contacts.is_empty();
 
-        if self.backup_settings.auto_backup_before_sync && !self.workspace.hub.contacts.is_empty() {
-            let _ = create_snapshot(
+        if self.backup_settings.auto_backup_before_sync
+            && !pre_sync_was_empty
+            && let Err(err) = create_snapshot(
                 BackupProvider::Unified,
                 BackupReason::PreSync,
                 &self.workspace.hub.contacts,
                 &self.backup_settings,
                 Utc::now(),
+            )
+        {
+            self.record_activity(
+                "backup",
+                "backup_failed",
+                &format!("Pre-sync backup failed: {err}"),
+                "hub",
+                Vec::new(),
             );
         }
 
@@ -737,8 +747,33 @@ impl Engine {
             if let Some(err) = refresh_errors.get(&acc.id) {
                 acc.last_error = Some(err.clone());
             } else if let Some(acc_report) = report.accounts.get(&acc.id) {
-                acc.last_error = acc_report.error.clone();
+                acc.last_error = acc_report.error.as_deref().map(|err| {
+                    if err == "missing credentials" {
+                        "Not signed in — open Sync Sources and click Sign in".to_owned()
+                    } else {
+                        err.to_owned()
+                    }
+                });
             }
+        }
+        if self.backup_settings.auto_backup_before_sync
+            && pre_sync_was_empty
+            && !self.workspace.hub.contacts.is_empty()
+            && let Err(err) = create_snapshot(
+                BackupProvider::Unified,
+                BackupReason::PreSync,
+                &self.workspace.hub.contacts,
+                &self.backup_settings,
+                Utc::now(),
+            )
+        {
+            self.record_activity(
+                "backup",
+                "backup_failed",
+                &format!("Initial backup failed: {err}"),
+                "hub",
+                Vec::new(),
+            );
         }
         let per_account_logs: Vec<(String, &'static str, String)> = self
             .workspace

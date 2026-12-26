@@ -2380,3 +2380,41 @@ async fn provider_filter_preserves_other_dirty_flags_and_pulled_contact_pushes_t
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn oauth_localhost_redirect_uri_and_error_description()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = LoopbackOAuthListener::bind_localhost().await?;
+    let redirect = listener.redirect_uri().to_owned();
+    assert!(
+        redirect.starts_with("http://localhost:") && redirect.ends_with("/callback"),
+        "unexpected redirect_uri: {redirect}"
+    );
+    let port = url::Url::parse(&redirect)?
+        .port()
+        .ok_or("missing localhost loopback port")?;
+
+    let sender = tokio::spawn(async move {
+        let client = reqwest::Client::new();
+        let _ = client
+            .get(format!(
+                "http://127.0.0.1:{port}/callback?error=invalid_request&error_description=redirect+uri+mismatch"
+            ))
+            .send()
+            .await;
+    });
+
+    let Err(err) = listener
+        .wait_for_code("csrf-state", Duration::from_secs(5))
+        .await
+    else {
+        return Err("expected OAuth error".into());
+    };
+    sender.await?;
+    let msg = err.to_string();
+    assert!(
+        msg.contains("invalid_request") && msg.contains("redirect uri mismatch"),
+        "expected error_description in message, got: {msg}"
+    );
+    Ok(())
+}

@@ -141,7 +141,7 @@ pub struct LoopbackOAuthListener {
 }
 
 impl LoopbackOAuthListener {
-    /// Bind an ephemeral `127.0.0.1:0` callback socket.
+    /// Bind an ephemeral `127.0.0.1:0` callback socket using `http://127.0.0.1:{port}/callback`.
     pub async fn bind() -> Result<Self, SyncError> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -153,6 +153,22 @@ impl LoopbackOAuthListener {
         Ok(Self {
             listener,
             redirect_uri: format!("http://127.0.0.1:{port}/callback"),
+        })
+    }
+
+    /// Bind an ephemeral `127.0.0.1:0` callback socket advertising `http://localhost:{port}/callback`
+    /// (matching V1 OAuth app registrations for Microsoft Entra and Google).
+    pub async fn bind_localhost() -> Result<Self, SyncError> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| SyncError::Auth(format!("failed binding loopback socket: {e}")))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| SyncError::Auth(e.to_string()))?
+            .port();
+        Ok(Self {
+            listener,
+            redirect_uri: format!("http://localhost:{port}/callback"),
         })
     }
 
@@ -231,8 +247,14 @@ async fn handle_oauth_callback(
 ) -> Result<String, SyncError> {
     let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
     if let Some(err) = params.get("error") {
+        let detail = params
+            .get("error_description")
+            .map(String::as_str)
+            .filter(|d| !d.trim().is_empty())
+            .map(|d| format!("{err}: {d}"))
+            .unwrap_or_else(|| err.clone());
         write_html_response(socket, 400, "Sign-in failed").await;
-        return Err(SyncError::Auth(format!("OAuth error: {err}")));
+        return Err(SyncError::Auth(format!("OAuth error: {detail}")));
     }
     let got_state = params.get("state").map(String::as_str).unwrap_or("");
     if got_state != expected_state {

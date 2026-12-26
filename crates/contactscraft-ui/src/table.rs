@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use contactscraft_core::{
-    AddressEntry, CanonicalContact, EmailEntry, MatchMode, PhoneEntry, SmartFilterField,
-    SmartFilterOperator, SmartFilterRule,
+    AddressEntry, CanonicalContact, EmailEntry, MatchMode, PhoneEntry, ProviderKind,
+    SmartFilterField, SmartFilterOperator, SmartFilterRule,
 };
 use contactscraft_engine::Command;
 use egui::{
@@ -17,16 +17,17 @@ use uuid::Uuid;
 use crate::avatar::{AvatarCache, paint_avatar};
 use crate::i18n::Catalog;
 use crate::icons::{
-    paint_filter_chevron, paint_provider_icon, paint_star_button, provider_kind_from_key,
+    paint_app_logo, paint_filter_chevron, paint_provider_icon, paint_provider_icon_in_rect,
+    paint_star_button, provider_kind_from_key,
 };
 use crate::sidebar::contact_source_keys;
 use crate::state::{
-    ActiveModal, ColumnFilterMode, ColumnId, ConfirmAction, ContactDraft, HostAction,
+    ActiveModal, ColumnFilterMode, ColumnId, ConfirmAction, ContactDraft, HelpTab, HostAction,
     InlineEditState, NavSection, SortColumn, SortDir, UiState, format_contact_name,
 };
 use crate::theme::{
-    NameFormat, RowDensity, ThemePalette, pill_badge, primary_button, provider_badge_style,
-    semibold_font,
+    NameFormat, RowDensity, ThemePalette, card_frame, pill_badge, primary_button,
+    provider_badge_style, semibold_font,
 };
 
 /// Fixed width reserved for the leading row-selection checkbox column.
@@ -42,6 +43,8 @@ pub struct TableOutput {
     pub commands: Vec<Command>,
     pub host_actions: Vec<HostAction>,
     pub open_modal: Option<ActiveModal>,
+    pub open_add_account: Option<ProviderKind>,
+    pub open_help_tab: Option<HelpTab>,
     pub open_inspector: Option<ContactDraft>,
     pub close_inspector: bool,
 }
@@ -231,20 +234,56 @@ fn matches_letter(c: &CanonicalContact, letter: Option<char>, name_format: NameF
     }
 }
 
+fn account_display_name(acc: &contactscraft_core::AccountConfig) -> &str {
+    let is_generic = matches!(
+        acc.name.trim(),
+        "Google Contacts" | "Microsoft 365" | "Apple iCloud"
+    );
+    match acc.account_email.as_deref().map(str::trim) {
+        Some(email) if !email.is_empty() && is_generic => email,
+        _ => acc.name.as_str(),
+    }
+}
+
+fn contact_matches_account_id(c: &CanonicalContact, state: &UiState, acc_id: &str) -> bool {
+    let keys = contact_source_keys(c);
+    if keys.contains(acc_id) {
+        return true;
+    }
+    if let Some(acc) = state.accounts.iter().find(|a| a.id == acc_id) {
+        let single_of_kind = state
+            .accounts
+            .iter()
+            .filter(|other| other.provider == acc.provider)
+            .count()
+            == 1;
+        if single_of_kind && keys.contains(acc.provider.as_key()) {
+            return true;
+        }
+    }
+    false
+}
+
 fn matches_column_filters(
     c: &CanonicalContact,
     state: &UiState,
     group_names: &HashMap<Uuid, String>,
 ) -> bool {
     for (&col, mode) in &state.column_filters {
-        let val = cell_text(c, col, state.name_format, group_names);
         let ok = match mode {
-            ColumnFilterMode::Present => !val.trim().is_empty(),
-            ColumnFilterMode::Missing => val.trim().is_empty(),
+            ColumnFilterMode::Present => !cell_text(c, col, state.name_format, group_names)
+                .trim()
+                .is_empty(),
+            ColumnFilterMode::Missing => cell_text(c, col, state.name_format, group_names)
+                .trim()
+                .is_empty(),
             ColumnFilterMode::Contains(needle) => {
                 let n = needle.trim().to_ascii_lowercase();
+                let val = cell_text(c, col, state.name_format, group_names);
                 n.is_empty() || val.to_ascii_lowercase().contains(&n)
             }
+            ColumnFilterMode::EqualsAccount(acc_id) => contact_matches_account_id(c, state, acc_id),
+            ColumnFilterMode::SingleSourceOnly => contact_source_keys(c).len() <= 1,
         };
         if !ok {
             return false;
@@ -359,6 +398,11 @@ pub fn render_contacts_view(
         render_selection_bar(ui, state, table_ctx.catalog, &palette, &mut out);
     }
 
+    if state.contacts.is_empty() && !has_active_filters(state) {
+        render_welcome_onboarding(ui, &palette, &mut out);
+        return out;
+    }
+
     render_az_rail(ui, state, &palette);
 
     let rows: Vec<CanonicalContact> = filtered_contacts(state).into_iter().cloned().collect();
@@ -385,61 +429,22 @@ pub fn render_contacts_view(
             if total_rows == 0 {
                 ui.add_space(48.0);
                 ui.vertical_centered(|ui| {
-                    if state.contacts.is_empty() {
-                        ui.label(
-                            RichText::new("Welcome to ContactsCraft")
-                                .font(semibold_font(16.0))
-                                .color(palette.text),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(
-                                "Connect a sync source (Google, iCloud, Microsoft 365, or Local macOS Contacts), \
-                                 import a .vcf / .csv file, or create your first contact.",
-                            )
+                    ui.label(
+                        RichText::new("No contacts match this view")
+                            .font(semibold_font(15.0))
+                            .color(palette.text),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Try clearing your search or column filters.")
                             .small()
                             .color(palette.text_muted),
-                        );
-                        ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            if primary_button(ui, "Connect Sync Source", &palette).clicked() {
-                                out.open_modal = Some(ActiveModal::AddAccount);
-                            }
-                            if ui.button("Import .vcf / .csv...").clicked() {
-                                out.host_actions.push(HostAction::PickImportFile);
-                            }
-                            if ui.button(table_ctx.catalog.tr("+ New")).clicked() {
-                                out.open_inspector = Some(ContactDraft::new_empty());
-                            }
-                        });
-                    } else {
-                        ui.label(
-                            RichText::new("No contacts match the current view.")
-                                .font(semibold_font(14.0))
-                                .color(palette.text),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(
-                                "Clear active filters, adjust search, or add a new contact.",
-                            )
-                            .small()
-                            .color(palette.text_muted),
-                        );
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            if has_active_filters(state)
-                                && ui.button(table_ctx.catalog.tr("Clear All")).clicked()
-                            {
-                                state.search_query.clear();
-                                state.letter_filter = None;
-                                state.column_filters.clear();
-                            }
-                            if primary_button(ui, table_ctx.catalog.tr("+ New"), &palette).clicked()
-                            {
-                                out.open_inspector = Some(ContactDraft::new_empty());
-                            }
-                        });
+                    );
+                    ui.add_space(10.0);
+                    if ui.button("Clear Filters").clicked() {
+                        state.search_query.clear();
+                        state.letter_filter = None;
+                        state.column_filters.clear();
                     }
                 });
                 return;
@@ -462,20 +467,12 @@ pub fn render_contacts_view(
                 state.scroll_to_focused = false;
             }
             vscroll.show_rows(ui, row_height, total_rows, |ui, range| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    for idx in range {
-                        let contact = &rows[idx];
-                        render_data_row(
-                            ui,
-                            &ctx,
-                            state,
-                            contact,
-                            &layout_spec,
-                            table_ctx,
-                            &mut out,
-                        );
-                    }
-                });
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for idx in range {
+                    let contact = &rows[idx];
+                    render_data_row(ui, &ctx, state, contact, &layout_spec, table_ctx, &mut out);
+                }
+            });
         });
 
     out
@@ -541,6 +538,12 @@ fn render_active_filters_bar(
                     ColumnFilterMode::Present => "Present".to_owned(),
                     ColumnFilterMode::Missing => "Missing".to_owned(),
                     ColumnFilterMode::Contains(s) => format!("~\"{s}\""),
+                    ColumnFilterMode::EqualsAccount(id) => state
+                        .accounts
+                        .iter()
+                        .find(|a| &a.id == id)
+                        .map_or_else(|| id.clone(), |a| account_display_name(a).to_owned()),
+                    ColumnFilterMode::SingleSourceOnly => "Single-Source Only".to_owned(),
                 };
                 if ui
                     .small_button(format!("{}: {desc} ×", col.label()))
@@ -557,7 +560,15 @@ fn render_active_filters_bar(
                 state.letter_filter = None;
                 state.column_filters.clear();
             }
-            if !state.column_filters.is_empty()
+            let can_save_smart = state.column_filters.values().any(|m| {
+                matches!(
+                    m,
+                    ColumnFilterMode::Present
+                        | ColumnFilterMode::Missing
+                        | ColumnFilterMode::Contains(_)
+                )
+            });
+            if can_save_smart
                 && ui
                     .small_button(catalog.tr("Save as Smart Filter"))
                     .clicked()
@@ -565,7 +576,7 @@ fn render_active_filters_bar(
                 let rules = state
                     .column_filters
                     .iter()
-                    .map(|(&col, mode)| {
+                    .filter_map(|(&col, mode)| {
                         let (operator, value) = match mode {
                             ColumnFilterMode::Present => {
                                 (SmartFilterOperator::IsNotEmpty, String::new())
@@ -576,12 +587,14 @@ fn render_active_filters_bar(
                             ColumnFilterMode::Contains(s) => {
                                 (SmartFilterOperator::Contains, s.clone())
                             }
+                            ColumnFilterMode::EqualsAccount(_)
+                            | ColumnFilterMode::SingleSourceOnly => return None,
                         };
-                        SmartFilterRule {
+                        Some(SmartFilterRule {
                             field: column_to_smart_field(col),
                             operator,
                             value,
-                        }
+                        })
                     })
                     .collect();
                 state.smart_filter_draft = crate::state::SmartFilterDraft {
@@ -890,7 +903,7 @@ fn render_header_cell(
         };
         let btn_resp = ui
             .menu_button(RichText::new("  ").size(11.0), |ui| {
-                render_column_filter_menu(ui, state, col);
+                render_column_filter_menu(ui, state, col, palette);
             })
             .response;
         paint_filter_chevron(ui, btn_resp.rect, filter_active, color);
@@ -929,10 +942,238 @@ fn render_header_cell(
     }
 }
 
-fn render_column_filter_menu(ui: &mut Ui, state: &mut UiState, col: ColumnId) {
+fn render_welcome_onboarding(ui: &mut Ui, palette: &ThemePalette, out: &mut TableOutput) {
+    ScrollArea::vertical().show(ui, |ui| {
+        ui.add_space(36.0);
+        let max_w = ui.available_width().clamp(320.0, 680.0);
+        let pad_x = ((ui.available_width() - max_w) * 0.5).max(16.0);
+        ui.horizontal(|ui| {
+            ui.add_space(pad_x);
+            ui.vertical(|ui| {
+                ui.set_width(max_w);
+                ui.vertical_centered(|ui| {
+                    paint_app_logo(ui, 44.0);
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Welcome to ContactsCraft")
+                            .font(semibold_font(22.0))
+                            .color(palette.text),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Local-first contact hub with encrypted credentials, 3-way sync, deduplication, and .vcf backups.",
+                        )
+                        .color(palette.text_muted),
+                    );
+                });
+                ui.add_space(22.0);
+                ui.label(
+                    RichText::new("CONNECT A SYNC SOURCE")
+                        .font(semibold_font(10.0))
+                        .color(palette.text_muted),
+                );
+                ui.add_space(6.0);
+
+                let providers = [
+                    (
+                        ProviderKind::Google,
+                        "Google Contacts",
+                        "Browser OAuth2 · Labels, ETags & photos",
+                        "Connect Google",
+                    ),
+                    (
+                        ProviderKind::M365,
+                        "Microsoft 365",
+                        "1-click browser sign-in · Outlook & Exchange",
+                        "Connect Microsoft",
+                    ),
+                    (
+                        ProviderKind::ICloud,
+                        "Apple iCloud CardDAV",
+                        "App-specific password · Direct two-way sync",
+                        "Connect iCloud",
+                    ),
+                    (
+                        ProviderKind::MacOs,
+                        "Local macOS Contacts",
+                        "Zero-setup native Contacts.framework bridge",
+                        "Connect macOS",
+                    ),
+                ];
+
+                for row in providers.chunks(2) {
+                    ui.columns(2, |cols| {
+                        for (idx, (kind, title, desc, cta)) in row.iter().enumerate() {
+                            card_frame(palette).show(&mut cols[idx], |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    paint_provider_icon(ui, *kind, 26.0, palette);
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(*title)
+                                                .font(semibold_font(13.5))
+                                                .color(palette.text),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(*desc)
+                                                    .small()
+                                                    .color(palette.text_muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                });
+                                ui.add_space(10.0);
+                                if primary_button(ui, cta, palette).clicked() {
+                                    out.open_add_account = Some(*kind);
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("OR START WITH")
+                            .font(semibold_font(10.0))
+                            .color(palette.text_muted),
+                    );
+                    if ui.button("Import .vcf / .csv...").clicked() {
+                        out.host_actions.push(HostAction::PickImportFile);
+                    }
+                    if ui.button("Import LinkedIn...").clicked() {
+                        out.open_modal = Some(ActiveModal::LinkedInImport);
+                    }
+                    if ui.button("+ Create Contact").clicked() {
+                        out.open_inspector = Some(ContactDraft::new_empty());
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Setup Guide →")
+                                    .small()
+                                    .color(palette.accent_text),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        out.open_help_tab = Some(HelpTab::ConnectingAccounts);
+                    }
+                });
+            });
+        });
+    });
+}
+
+fn render_column_filter_menu(
+    ui: &mut Ui,
+    state: &mut UiState,
+    col: ColumnId,
+    palette: &ThemePalette,
+) {
     if ui.button("Any (clear)").clicked() {
         state.column_filters.remove(&col);
         ui.close();
+    }
+    if col == ColumnId::Sources {
+        if !state.accounts.is_empty() {
+            ui.separator();
+            ui.label(
+                RichText::new("ACCOUNTS")
+                    .font(semibold_font(10.0))
+                    .color(palette.text_muted),
+            );
+            let accounts: Vec<_> = state.accounts.clone();
+            for acc in &accounts {
+                let selected = state.column_filters.get(&col)
+                    == Some(&ColumnFilterMode::EqualsAccount(acc.id.clone()));
+                let display = account_display_name(acc);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(220.0, 24.0), Sense::click());
+                if selected {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(4), palette.accent_soft);
+                } else if resp.hovered() {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(4), palette.hover);
+                }
+                let icon_rect = egui::Rect::from_center_size(
+                    egui::pos2(rect.left() + 14.0, rect.center().y),
+                    Vec2::splat(14.0),
+                );
+                paint_provider_icon_in_rect(ui, icon_rect, acc.provider, palette);
+                let label_rect = egui::Rect::from_min_max(
+                    egui::pos2(icon_rect.right() + 7.0, rect.top()),
+                    egui::pos2(rect.right() - 18.0, rect.bottom()),
+                );
+                let mut text_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(label_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                text_ui.shrink_clip_rect(label_rect);
+                text_ui.add(
+                    egui::Label::new(
+                        RichText::new(display)
+                            .font(if selected {
+                                semibold_font(12.0)
+                            } else {
+                                egui::FontId::proportional(12.0)
+                            })
+                            .color(if selected {
+                                palette.accent_text
+                            } else {
+                                palette.text
+                            }),
+                    )
+                    .truncate()
+                    .selectable(false),
+                );
+                if selected {
+                    ui.painter().text(
+                        egui::pos2(rect.right() - 8.0, rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        "✓",
+                        semibold_font(11.0),
+                        palette.accent_text,
+                    );
+                }
+                if resp.clicked() {
+                    state
+                        .column_filters
+                        .insert(col, ColumnFilterMode::EqualsAccount(acc.id.clone()));
+                    ui.close();
+                }
+            }
+        }
+        ui.separator();
+        let single_active =
+            state.column_filters.get(&col) == Some(&ColumnFilterMode::SingleSourceOnly);
+        if ui
+            .selectable_label(single_active, "Single-Source Only")
+            .clicked()
+        {
+            state
+                .column_filters
+                .insert(col, ColumnFilterMode::SingleSourceOnly);
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Is Present").clicked() {
+            state.column_filters.insert(col, ColumnFilterMode::Present);
+            ui.close();
+        }
+        if ui.button("Is Missing").clicked() {
+            state.column_filters.insert(col, ColumnFilterMode::Missing);
+            ui.close();
+        }
+        return;
     }
     if ui.button("Is Present").clicked() {
         state.column_filters.insert(col, ColumnFilterMode::Present);
@@ -1317,7 +1558,7 @@ fn render_cell(
                 out,
             );
         }
-        ColumnId::Sources => render_sources_cell(&mut cell_ui, contact, palette),
+        ColumnId::Sources => render_sources_cell(&mut cell_ui, state, contact, palette),
         ColumnId::Groups => render_groups_cell(&mut cell_ui, contact, cell.group_names, palette),
         _ => {
             let is_empty = val.is_empty();
@@ -1445,7 +1686,12 @@ fn render_name_cell(
     star_clicked
 }
 
-fn render_sources_cell(ui: &mut Ui, contact: &CanonicalContact, palette: &ThemePalette) {
+fn render_sources_cell(
+    ui: &mut Ui,
+    state: &UiState,
+    contact: &CanonicalContact,
+    palette: &ThemePalette,
+) {
     let keys = contact_source_keys(contact);
     if keys.is_empty() {
         ui.label(RichText::new("Local").small().color(palette.text_muted));
@@ -1454,19 +1700,63 @@ fn render_sources_cell(ui: &mut Ui, contact: &CanonicalContact, palette: &ThemeP
     ui.spacing_mut().item_spacing.x = 4.0;
     for key in keys.into_iter().take(3) {
         let kind = provider_kind_from_key(&key);
-        let (label, fg, bg) = provider_badge_style(&key, palette);
-        egui::Frame::NONE
+        let (base_label, fg, bg) = provider_badge_style(&key, palette);
+        let matched_acc = state.accounts.iter().find(|a| a.id == key).or_else(|| {
+            let matching: Vec<_> = state
+                .accounts
+                .iter()
+                .filter(|a| a.provider.as_key() == key)
+                .collect();
+            (matching.len() == 1).then(|| matching[0])
+        });
+        let tooltip = matched_acc.map_or_else(
+            || base_label.to_owned(),
+            |acc| {
+                let disp = account_display_name(acc);
+                if disp.eq_ignore_ascii_case(&acc.name) {
+                    acc.name.clone()
+                } else {
+                    format!("{} ({disp})", acc.name)
+                }
+            },
+        );
+        let multi_of_kind = state.accounts.iter().filter(|a| a.provider == kind).count() > 1;
+        let badge_label = match (multi_of_kind, matched_acc) {
+            (true, Some(acc)) => {
+                let short = account_display_name(acc);
+                let hint: String = short
+                    .split('@')
+                    .next()
+                    .unwrap_or(short)
+                    .chars()
+                    .take(6)
+                    .collect();
+                if hint.is_empty() {
+                    base_label.to_owned()
+                } else {
+                    format!("{base_label}·{hint}")
+                }
+            }
+            _ => base_label.to_owned(),
+        };
+        let resp = egui::Frame::NONE
             .fill(bg)
             .stroke(Stroke::new(1.0, palette.border))
-            .corner_radius(CornerRadius::same(5))
+            .corner_radius(CornerRadius::same(4))
             .inner_margin(Margin::symmetric(5, 2))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     paint_provider_icon(ui, kind, 12.0, palette);
-                    ui.label(RichText::new(label).font(semibold_font(10.5)).color(fg));
+                    ui.label(
+                        RichText::new(badge_label)
+                            .font(semibold_font(10.5))
+                            .color(fg),
+                    );
                 });
-            });
+            })
+            .response;
+        resp.on_hover_text(tooltip);
     }
 }
 

@@ -340,10 +340,17 @@ impl ContactsCraftApp {
                 self.state.account_draft.clear_secrets();
                 self.state.account_draft.apple_id.clear();
                 self.state.account_draft.oauth_client_id.clear();
-                self.state.account_draft.oauth_tenant_id = "common".to_owned();
-                if let Some(acc) = self.state.accounts.iter().find(|a| a.id == *acc_id) {
-                    self.state.account_draft.provider = acc.provider;
-                    self.state.account_draft.name = acc.name.clone();
+                self.state.account_draft.oauth_tenant_id =
+                    crate::state::AccountDraft::env_oauth_tenant_id();
+                if let Some(acc) = self
+                    .state
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == *acc_id)
+                    .cloned()
+                {
+                    self.state.account_draft.set_provider(acc.provider);
+                    self.state.account_draft.name = acc.name;
                 }
             }
             _ => {}
@@ -809,6 +816,14 @@ impl ContactsCraftApp {
                     }
                     if let Some(modal) = out.open_modal {
                         self.open_modal(modal);
+                    }
+                    if let Some(provider) = out.open_add_account {
+                        self.open_modal(ActiveModal::AddAccount);
+                        self.state.account_draft.set_provider(provider);
+                    }
+                    if let Some(tab) = out.open_help_tab {
+                        self.state.help_tab = tab;
+                        self.open_modal(ActiveModal::Help);
                     }
                     self.pending_host_actions.extend(out.host_actions);
                     self.run_command_list(out.commands);

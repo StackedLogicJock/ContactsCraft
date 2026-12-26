@@ -234,6 +234,8 @@ pub enum ColumnFilterMode {
     Present,
     Missing,
     Contains(String),
+    EqualsAccount(String),
+    SingleSourceOnly,
 }
 
 /// Active inline cell editor state inside the contact table.

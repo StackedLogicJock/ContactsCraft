@@ -263,7 +263,7 @@ async fn execute_oauth_flow(
     evt_tx: &Sender<BackgroundSyncEvent>,
     egui_ctx: &eframe::egui::Context,
 ) -> Result<String, String> {
-    let listener = LoopbackOAuthListener::bind()
+    let listener = LoopbackOAuthListener::bind_localhost()
         .await
         .map_err(|e| e.to_string())?;
     let pkce = PkcePair::generate();
