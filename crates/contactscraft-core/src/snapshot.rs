@@ -134,16 +134,8 @@ pub fn create_snapshot(
     let scoped = filter_contacts_for_provider(contacts, provider);
     let mut payload = String::new();
     for contact in &scoped {
-        if let Some(raw) = contact.raw_vcard.as_deref()
-            && raw.to_ascii_uppercase().contains("BEGIN:VCARD")
-            && raw.to_ascii_uppercase().contains("END:VCARD")
-        {
-            payload.push_str(raw.trim());
-            payload.push('\n');
-        } else {
-            let parsed = contact.to_parsed();
-            payload.push_str(&serialize_contact_vcard(&parsed, VcardVersion::V3_0));
-        }
+        let parsed = contact.to_parsed();
+        payload.push_str(&serialize_contact_vcard(&parsed, VcardVersion::V3_0));
     }
 
     let dir = settings.backup_dir.join(provider.as_dir_name());

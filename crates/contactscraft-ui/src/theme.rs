@@ -181,13 +181,10 @@ pub fn apply_theme(
     let resolved_mode = match theme_mode {
         ThemeMode::Light => Mode::Light,
         ThemeMode::Dark => Mode::Dark,
-        ThemeMode::Auto => {
-            if ctx.global_style().visuals.dark_mode {
-                Mode::Dark
-            } else {
-                Mode::Light
-            }
-        }
+        ThemeMode::Auto => match ctx.system_theme() {
+            Some(egui::Theme::Dark) => Mode::Dark,
+            Some(egui::Theme::Light) | None => Mode::Light,
+        },
     };
     let palette = resolve_palette(resolved_mode, density);
     let mut visuals = match resolved_mode {

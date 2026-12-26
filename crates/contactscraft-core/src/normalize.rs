@@ -158,11 +158,6 @@ fn is_synthetic_account_note_line(line: &str) -> bool {
     val.contains('@') && !val.contains(' ')
 }
 
-fn is_company_or_title_note_line(line: &str) -> bool {
-    let low = line.trim().to_ascii_lowercase();
-    low.starts_with("company:") || low.starts_with("title:")
-}
-
 /// Strip legacy synthetic `Account:` / duplicate `Company:` / `Title:` lines from notes.
 #[must_use]
 pub fn normalize_contact_notes(
@@ -197,16 +192,10 @@ pub fn normalize_contact_notes(
         kept.push(line);
     }
 
-    while kept
-        .first()
-        .is_some_and(|l| l.trim().is_empty() || is_company_or_title_note_line(l))
-    {
+    while kept.first().is_some_and(|l| l.trim().is_empty()) {
         kept.remove(0);
     }
-    while kept
-        .last()
-        .is_some_and(|l| l.trim().is_empty() || is_company_or_title_note_line(l))
-    {
+    while kept.last().is_some_and(|l| l.trim().is_empty()) {
         kept.pop();
     }
 

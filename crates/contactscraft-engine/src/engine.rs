@@ -164,9 +164,32 @@ impl Engine {
         self.credentials.as_mut()
     }
 
-    /// Persist current workspace state to SQLite.
+    fn sync_group_memberships(&mut self) {
+        let valid_group_ids: HashSet<Uuid> =
+            self.workspace.hub.groups.iter().map(|g| g.id).collect();
+        for c in &mut self.workspace.hub.contacts {
+            c.groups.retain(|gid| valid_group_ids.contains(gid));
+        }
+        for g in &mut self.workspace.hub.groups {
+            g.members = self
+                .workspace
+                .hub
+                .contacts
+                .iter()
+                .filter(|c| c.groups.contains(&g.id))
+                .map(|c| c.id)
+                .collect();
+        }
+    }
+
+    /// Persist current workspace state to SQLite, reloading from disk on write failure so
+    /// in-memory state does not silently diverge from the database.
     fn persist(&mut self) -> Result<(), EngineError> {
-        self.store.save_workspace(&self.workspace)?;
+        self.sync_group_memberships();
+        if let Err(err) = self.store.save_workspace(&self.workspace) {
+            let _ = self.reload();
+            return Err(err);
+        }
         self.last_data_version = self.store.data_version().unwrap_or(self.last_data_version);
         Ok(())
     }
@@ -717,6 +740,7 @@ impl Engine {
             .ok_or_else(|| EngineError::NotFound(format!("contact {}", updated.id)))?;
         let before = self.workspace.hub.contacts[idx].clone();
         updated.updated_at = Some(Utc::now());
+        updated.raw_vcard = None;
         let diffs = compute_contact_field_changes(&before, &updated);
         let display = contact_display_name(&updated);
         self.workspace.hub.contacts[idx] = updated.clone();
@@ -817,6 +841,7 @@ impl Engine {
             }
             if changed {
                 contact.updated_at = Some(now);
+                contact.raw_vcard = None;
                 updated_count += 1;
             }
         }
@@ -1004,7 +1029,9 @@ impl Engine {
             .iter_mut()
             .find(|c| c.id == outcome.merged.id)
         {
-            *slot = outcome.merged.clone();
+            let mut merged = outcome.merged.clone();
+            merged.raw_vcard = None;
+            *slot = merged;
         }
         self.workspace
             .hub
@@ -1088,7 +1115,9 @@ impl Engine {
                 changed: false,
                 deleted_to_trash: false,
             }),
-            HygieneFixOutcome::Updated(updated) => {
+            HygieneFixOutcome::Updated(mut updated) => {
+                updated.updated_at = Some(Utc::now());
+                updated.raw_vcard = None;
                 self.workspace.hub.contacts[idx] = *updated;
                 self.persist()?;
                 Ok(CommandOutput::HygieneApplied {
@@ -1115,6 +1144,18 @@ impl Engine {
         &mut self,
         account: contactscraft_core::AccountConfig,
     ) -> Result<CommandOutput, EngineError> {
+        if self
+            .workspace
+            .hub
+            .accounts
+            .iter()
+            .any(|a| a.id == account.id)
+        {
+            return Err(EngineError::Validation(format!(
+                "account {} already exists",
+                account.id
+            )));
+        }
         if matches!(
             account.provider,
             ProviderKind::Google | ProviderKind::ICloud | ProviderKind::M365

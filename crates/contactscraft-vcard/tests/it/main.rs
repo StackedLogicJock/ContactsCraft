@@ -2,10 +2,11 @@ use std::fs;
 use std::path::PathBuf;
 
 use contactscraft_vcard::{
-    ParsedVcardEntry, VcardVersion, embed_vcard_photo, extract_addressbook_home_href,
-    extract_principal_href, extract_vcard_photo, is_group_vcard, normalize_icloud_uid,
-    parse_carddav_multistatus, parse_csv, parse_signature, parse_vcard_entries, parse_vcards,
-    serialize_contact_vcard, serialize_group_vcard, stable_group_uuid, write_contacts_csv,
+    ParsedContact, ParsedEmail, ParsedPhone, ParsedVcardEntry, VcardVersion, embed_vcard_photo,
+    extract_addressbook_home_href, extract_principal_href, extract_vcard_photo, is_group_vcard,
+    normalize_icloud_uid, parse_carddav_multistatus, parse_csv, parse_signature,
+    parse_vcard_entries, parse_vcards, serialize_contact_vcard, serialize_group_vcard,
+    stable_group_uuid, write_contacts_csv,
 };
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -222,5 +223,48 @@ jordan.mercer@example.com
     assert_eq!(parsed.emails.len(), 1);
     assert_eq!(parsed.phones.len(), 1);
     assert_eq!(parsed.phones[0].number, "+14155550192");
+    Ok(())
+}
+
+#[test]
+fn quoted_colon_param_crlf_sanitization_and_csv_single_phone()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Quoted colon in parameter must not break value splitting.
+    let vcf = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:abc\r\nFN:Quoted Test\r\nN:Test;Quoted;;;\r\nADR;LABEL=\"Home: Apt 4\";TYPE=HOME:;;123 Main St;Austin;TX;78701;USA\r\nEND:VCARD\r\n";
+    let parsed = parse_vcards(vcf)?;
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(
+        parsed[0].addresses[0].street.as_deref(),
+        Some("123 Main St")
+    );
+
+    // Line-injection characters in single-line vCard fields are stripped.
+    let mut dirty = ParsedContact {
+        uid: Some("uid-1\r\nNOTE:injected".to_owned()),
+        first_name: "Safe".to_owned(),
+        last_name: "User".to_owned(),
+        emails: vec![ParsedEmail {
+            label: "Work\r\nX-BAD:1".to_owned(),
+            email: "safe@example.org\r\nFN:Evil".to_owned(),
+        }],
+        phones: vec![ParsedPhone {
+            label: "Work".to_owned(),
+            number: "415-555-0100".to_owned(),
+            country_code: None,
+        }],
+        ..ParsedContact::default()
+    };
+    let serialized = serialize_contact_vcard(&dirty, VcardVersion::V3_0);
+    assert!(!serialized.contains("\nNOTE:injected"));
+    assert!(!serialized.contains("\nFN:Evil"));
+    assert!(!serialized.contains("\nX-BAD:1"));
+
+    // Single non-mobile phone must appear only in Phone, not duplicated into Mobile Phone.
+    dirty.emails.clear();
+    let csv = write_contacts_csv(&[dirty]);
+    let data_line = csv.lines().nth(1).ok_or("missing csv row")?;
+    let cols: Vec<&str> = data_line.split(',').collect();
+    assert_eq!(cols.get(3).copied(), Some("415-555-0100"));
+    assert_eq!(cols.get(4).copied(), Some(""));
     Ok(())
 }

@@ -162,8 +162,36 @@ fn split_unescaped_commas(value: &str) -> Vec<String> {
     parts
 }
 
+fn split_outside_quotes(raw: &str, needle: char) -> Option<(&str, &str)> {
+    let mut in_quotes = false;
+    for (idx, ch) in raw.char_indices() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == needle && !in_quotes {
+            return Some((&raw[..idx], &raw[idx + ch.len_utf8()..]));
+        }
+    }
+    None
+}
+
+fn sanitize_single_line(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '\r' | '\n'))
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn sanitize_param_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | ':' | ';'))
+        .collect::<String>()
+        .trim()
+        .to_ascii_uppercase()
+}
+
 fn parse_content_line(raw: &str) -> Option<VcardLine> {
-    let (lhs, value) = raw.split_once(':')?;
+    let (lhs, value) = split_outside_quotes(raw, ':')?;
     let mut segments = lhs.split(';');
     let raw_name = segments.next()?.trim();
     let stripped_name = raw_name
@@ -652,10 +680,12 @@ pub fn serialize_contact_vcard(contact: &ParsedContact, version: VcardVersion) -
         VcardVersion::V3_0 => "3.0",
         VcardVersion::V4_0 => "4.0",
     };
-    let uid = contact
-        .uid
-        .clone()
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let uid = sanitize_single_line(
+        &contact
+            .uid
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+    );
     let full_name = format!("{} {}", contact.first_name.trim(), contact.last_name.trim())
         .trim()
         .to_owned();
@@ -690,26 +720,29 @@ pub fn serialize_contact_vcard(contact: &ParsedContact, version: VcardVersion) -
         let etype = if email.label.trim().is_empty() {
             "OTHER".to_owned()
         } else {
-            email.label.trim().to_ascii_uppercase()
+            sanitize_param_token(&email.label)
         };
         lines.push(format!(
             "EMAIL;TYPE=INTERNET,{etype}:{}",
-            email.email.trim()
+            sanitize_single_line(&email.email)
         ));
     }
     for phone in &contact.phones {
         let ptype = if phone.label.trim().is_empty() {
             "CELL".to_owned()
         } else {
-            phone.label.trim().to_ascii_uppercase()
+            sanitize_param_token(&phone.label)
         };
-        lines.push(format!("TEL;TYPE={ptype}:{}", phone.number.trim()));
+        lines.push(format!(
+            "TEL;TYPE={ptype}:{}",
+            sanitize_single_line(&phone.number)
+        ));
     }
     for addr in &contact.addresses {
         let atype = if addr.label.trim().is_empty() {
             "HOME".to_owned()
         } else {
-            addr.label.trim().to_ascii_uppercase()
+            sanitize_param_token(&addr.label)
         };
         lines.push(format!(
             "ADR;TYPE={atype}:;;{};{};{};{};{}",
@@ -721,7 +754,7 @@ pub fn serialize_contact_vcard(contact: &ParsedContact, version: VcardVersion) -
         ));
     }
     if let Some(bday) = contact.birthday.as_deref().filter(|s| !s.is_empty()) {
-        lines.push(format!("BDAY:{bday}"));
+        lines.push(format!("BDAY:{}", sanitize_single_line(bday)));
     }
     if let Some(notes) = contact.notes.as_deref().filter(|s| !s.is_empty()) {
         lines.push(format!("NOTE:{}", escape_vcard_text(notes)));

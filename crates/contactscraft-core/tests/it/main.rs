@@ -578,3 +578,59 @@ fn snapshot_filters_contacts_by_link_provider_for_account_ids()
     fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+#[test]
+fn unicode_dedupe_e164_merge_notes_and_fresh_snapshot() -> Result<(), Box<dyn std::error::Error>> {
+    // Unicode international names stay intact during dedup clustering.
+    let u1 = make_contact("Lukas", "Müller", "", "");
+    let u2 = make_contact("Lukas", "Müller", "", "");
+    let clusters = find_duplicates(&[u1, u2], &IgnoredPairs::default());
+    assert_eq!(clusters.len(), 1);
+
+    // 3-way exact bucket: ignoring (A, B) still links (B, C).
+    let a = make_contact("Alpha", "One", "shared@example.org", "");
+    let b = make_contact("Beta", "Two", "shared@example.org", "");
+    let c = make_contact("Gamma", "Three", "shared@example.org", "");
+    let mut ignored = IgnoredPairs::default();
+    ignored.ignore_pair(a.id, b.id);
+    let tri_clusters = find_duplicates(&[a, b.clone(), c.clone()], &ignored);
+    assert_eq!(tri_clusters.len(), 1);
+    assert!(tri_clusters[0].contacts.contains(&b.id));
+    assert!(tri_clusters[0].contacts.contains(&c.id));
+
+    // Phone merge deduplicates equivalent E.164 and local formats.
+    let p1 = make_contact("Pat", "Kim", "", "+1 415-555-0199");
+    let p2 = make_contact("Pat", "Kim", "", "(415) 555-0199");
+    let merged = merge_contacts(&[p1, p2], None, None, fixed_now()?)?;
+    assert_eq!(merged.merged.phones.len(), 1);
+
+    // Notes trimming preserves non-matching Title: line.
+    let kept = normalize_contact_notes(
+        Some("Title: Project Roadmap\nFollow up"),
+        Some("Acme"),
+        Some("VP"),
+    );
+    assert_eq!(kept.as_deref(), Some("Title: Project Roadmap\nFollow up"));
+
+    // Snapshot ignores stale raw_vcard and reflects updated canonical fields.
+    let dir = make_temp_dir("fresh_snap")?;
+    let settings = BackupSettings {
+        retention_count: 5,
+        auto_backup_before_sync: true,
+        backup_dir: dir.clone(),
+    };
+    let mut edited = make_contact("Fresh", "Name", "fresh@example.org", "");
+    edited.raw_vcard = Some("BEGIN:VCARD\nVERSION:3.0\nFN:Stale Name\nEND:VCARD\n".to_owned());
+    let snap = create_snapshot(
+        BackupProvider::Unified,
+        BackupReason::Manual,
+        &[edited],
+        &settings,
+        fixed_now()?,
+    )?;
+    let content = fs::read_to_string(&snap.path)?;
+    assert!(content.contains("Fresh Name"));
+    assert!(!content.contains("Stale Name"));
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}

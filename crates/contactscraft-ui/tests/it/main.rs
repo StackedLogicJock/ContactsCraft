@@ -186,3 +186,47 @@ fn headless_egui_renders_all_views_and_modals() -> Result<(), Box<dyn std::error
     assert!(!app.ui_state().backups.is_empty());
     Ok(())
 }
+
+#[test]
+fn contact_draft_preserves_secondary_addresses_label_and_country_code() {
+    let base = CanonicalContact {
+        id: Uuid::new_v4(),
+        first_name: "Elena".to_owned(),
+        last_name: "Vance".to_owned(),
+        phones: vec![PhoneEntry {
+            label: "Mobile".to_owned(),
+            number: "(415) 555-0142".to_owned(),
+            country_code: Some("US".to_owned()),
+        }],
+        addresses: vec![
+            contactscraft_core::AddressEntry {
+                label: "Home".to_owned(),
+                street: Some("100 Main St".to_owned()),
+                city: Some("Austin".to_owned()),
+                state: Some("TX".to_owned()),
+                zip: Some("78701".to_owned()),
+                country: Some("USA".to_owned()),
+                formatted: None,
+            },
+            contactscraft_core::AddressEntry {
+                label: "Vacation".to_owned(),
+                street: Some("200 Beach Rd".to_owned()),
+                city: Some("Maui".to_owned()),
+                state: Some("HI".to_owned()),
+                zip: Some("96753".to_owned()),
+                country: Some("USA".to_owned()),
+                formatted: None,
+            },
+        ],
+        ..CanonicalContact::default()
+    };
+
+    let mut draft = ContactDraft::from_contact(&base);
+    draft.city = "Dallas".to_owned();
+    let updated = draft.to_contact(Some(&base));
+    assert_eq!(updated.phones[0].country_code.as_deref(), Some("US"));
+    assert_eq!(updated.addresses.len(), 2);
+    assert_eq!(updated.addresses[0].label, "Home");
+    assert_eq!(updated.addresses[0].city.as_deref(), Some("Dallas"));
+    assert_eq!(updated.addresses[1].label, "Vacation");
+}

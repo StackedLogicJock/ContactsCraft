@@ -29,6 +29,22 @@ fn account_provider_badge(provider: ProviderKind, catalog: &Catalog) -> &str {
     }
 }
 
+fn sync_direction_label(dir: SyncDirection, catalog: &Catalog) -> &str {
+    match dir {
+        SyncDirection::TwoWay => catalog.tr("Two-Way Sync"),
+        SyncDirection::PullOnly => catalog.tr("Download Only"),
+        SyncDirection::PushOnly => catalog.tr("Upload Only"),
+    }
+}
+
+fn account_profile_label(profile: AccountProfile) -> &'static str {
+    match profile {
+        AccountProfile::All => "All",
+        AccountProfile::Work => "Work",
+        AccountProfile::Personal => "Personal",
+    }
+}
+
 /// Render Sync Sources account management view.
 pub fn render_sync_sources(
     ui: &mut Ui,
@@ -104,7 +120,7 @@ pub fn render_sync_sources(
                 });
                 ui.horizontal(|ui| {
                     ComboBox::from_id_salt(format!("dir_{}", acc.id))
-                        .selected_text(format!("{:?}", updated.sync_direction))
+                        .selected_text(sync_direction_label(updated.sync_direction, catalog))
                         .show_ui(ui, |ui| {
                             changed |= ui
                                 .selectable_value(
@@ -129,7 +145,10 @@ pub fn render_sync_sources(
                                 .changed();
                         });
                     ComboBox::from_id_salt(format!("prof_{}", acc.id))
-                        .selected_text(format!("Profile: {:?}", updated.account_profile))
+                        .selected_text(format!(
+                            "Profile: {}",
+                            account_profile_label(updated.account_profile)
+                        ))
                         .show_ui(ui, |ui| {
                             changed |= ui
                                 .selectable_value(

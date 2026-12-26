@@ -295,7 +295,7 @@ pub fn write_contacts_csv(contacts: &[ParsedContact]) -> String {
             .phones
             .iter()
             .find(|p| p.label.eq_ignore_ascii_case("mobile"))
-            .or_else(|| c.phones.first())
+            .or_else(|| primary_phone.is_empty().then(|| c.phones.first()).flatten())
             .map(|p| p.number.as_str())
             .unwrap_or("");
         let addr = c.addresses.first();

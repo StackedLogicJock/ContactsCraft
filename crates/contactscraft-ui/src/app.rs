@@ -201,6 +201,13 @@ impl ContactsCraftApp {
         {
             self.state.activity = events;
         }
+        if let NavSection::SmartFilter(ref id) = self.state.nav
+            && let Ok(CommandOutput::FilterMatches { ids }) = self
+                .engine
+                .dispatch(Command::EvaluateSmartFilter { id: id.clone() })
+        {
+            self.state.filter_match_ids = Some(ids.into_iter().collect());
+        }
     }
 
     fn handle_shortcuts(&mut self, ctx: &Context) {
@@ -220,6 +227,11 @@ impl ContactsCraftApp {
                 self.state.focus_search = true;
             } else if !wants_kb && i.key_pressed(Key::N) {
                 self.state.inspector = Some(ContactDraft::new_empty());
+            } else if !wants_kb && i.key_pressed(Key::S) {
+                self.pending_host_actions.push(HostAction::TriggerSync {
+                    provider: None,
+                    force: false,
+                });
             }
         });
     }
@@ -272,6 +284,23 @@ impl ContactsCraftApp {
             match sidebar_action {
                 SidebarAction::Navigate(nav) => self.set_nav(nav),
                 SidebarAction::OpenModal(modal) => self.open_modal(modal),
+                SidebarAction::DeleteGroup(gid) => {
+                    if self.state.nav == NavSection::Group(gid) {
+                        self.state.nav = NavSection::AllContacts;
+                    }
+                    if let Err(err) = self.dispatch(Command::DeleteGroup { id: gid }) {
+                        self.state.live_status = err.to_string();
+                    }
+                }
+                SidebarAction::DeleteSmartFilter(fid) => {
+                    if self.state.nav == NavSection::SmartFilter(fid.clone()) {
+                        self.state.nav = NavSection::AllContacts;
+                        self.state.filter_match_ids = None;
+                    }
+                    if let Err(err) = self.dispatch(Command::DeleteSmartFilter { id: fid }) {
+                        self.state.live_status = err.to_string();
+                    }
+                }
             }
         }
 

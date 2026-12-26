@@ -278,6 +278,89 @@ fn render_smart_fill_modal(
         });
 }
 
+fn sync_direction_label(dir: SyncDirection, catalog: &Catalog) -> &str {
+    match dir {
+        SyncDirection::TwoWay => catalog.tr("Two-Way Sync"),
+        SyncDirection::PullOnly => catalog.tr("Download Only"),
+        SyncDirection::PushOnly => catalog.tr("Upload Only"),
+    }
+}
+
+fn account_profile_label(profile: AccountProfile) -> &'static str {
+    match profile {
+        AccountProfile::All => "All",
+        AccountProfile::Work => "Work",
+        AccountProfile::Personal => "Personal",
+    }
+}
+
+fn contact_profile_opt_label(profile: Option<ContactProfile>) -> &'static str {
+    match profile {
+        None => "Unchanged",
+        Some(ContactProfile::Shared) => "Shared",
+        Some(ContactProfile::Work) => "Work",
+        Some(ContactProfile::Personal) => "Personal",
+    }
+}
+
+fn smart_filter_field_label(field: SmartFilterField) -> &'static str {
+    match field {
+        SmartFilterField::Provider => "Source / Provider",
+        SmartFilterField::Group => "Group",
+        SmartFilterField::Phone => "Phone",
+        SmartFilterField::Email => "Email",
+        SmartFilterField::Company => "Company",
+        SmartFilterField::City => "City",
+        SmartFilterField::Region => "State / Province",
+        SmartFilterField::Country => "Country",
+        SmartFilterField::Address => "Address",
+        SmartFilterField::Notes => "Notes",
+        SmartFilterField::Name => "Name",
+        SmartFilterField::Title => "Job Title",
+        SmartFilterField::Birthday => "Birthday",
+        SmartFilterField::Updated => "Last Updated",
+        SmartFilterField::Pinned => "Pinned",
+    }
+}
+
+fn smart_filter_op_label(op: SmartFilterOperator) -> &'static str {
+    match op {
+        SmartFilterOperator::Contains => "Contains",
+        SmartFilterOperator::NotContains => "Does Not Contain",
+        SmartFilterOperator::Is => "Is",
+        SmartFilterOperator::IsNot => "Is Not",
+        SmartFilterOperator::IsEmpty => "Is Empty",
+        SmartFilterOperator::IsNotEmpty => "Is Present",
+    }
+}
+
+const ALL_SMART_FIELDS: &[SmartFilterField] = &[
+    SmartFilterField::Name,
+    SmartFilterField::Company,
+    SmartFilterField::Title,
+    SmartFilterField::Email,
+    SmartFilterField::Phone,
+    SmartFilterField::Group,
+    SmartFilterField::Provider,
+    SmartFilterField::City,
+    SmartFilterField::Region,
+    SmartFilterField::Country,
+    SmartFilterField::Address,
+    SmartFilterField::Notes,
+    SmartFilterField::Birthday,
+    SmartFilterField::Updated,
+    SmartFilterField::Pinned,
+];
+
+const ALL_SMART_OPS: &[SmartFilterOperator] = &[
+    SmartFilterOperator::Contains,
+    SmartFilterOperator::NotContains,
+    SmartFilterOperator::Is,
+    SmartFilterOperator::IsNot,
+    SmartFilterOperator::IsEmpty,
+    SmartFilterOperator::IsNotEmpty,
+];
+
 fn render_bulk_edit_modal(
     ctx: &Context,
     state: &mut UiState,
@@ -300,7 +383,10 @@ fn render_bulk_edit_modal(
             ui.text_edit_singleline(&mut state.bulk_draft.title);
         }
         ComboBox::from_id_salt("bulk_profile")
-            .selected_text(format!("Profile: {:?}", state.bulk_draft.profile))
+            .selected_text(format!(
+                "Profile: {}",
+                contact_profile_opt_label(state.bulk_draft.profile)
+            ))
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut state.bulk_draft.profile, None, "Unchanged");
                 ui.selectable_value(
@@ -385,65 +471,74 @@ fn render_smart_filter_modal(
 ) {
     Window::new(catalog.tr("+ New Filter"))
         .collapsible(false)
+        .default_width(520.0)
         .show(ctx, |ui| {
             ui.label("Filter Name");
             ui.text_edit_singleline(&mut state.smart_filter_draft.name);
-            ComboBox::from_id_salt("sf_field")
-                .selected_text(format!("Field: {:?}", state.smart_filter_draft.field))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut state.smart_filter_draft.field,
-                        SmartFilterField::Company,
-                        "Company",
-                    );
-                    ui.selectable_value(
-                        &mut state.smart_filter_draft.field,
-                        SmartFilterField::Email,
-                        "Email",
-                    );
-                    ui.selectable_value(
-                        &mut state.smart_filter_draft.field,
-                        SmartFilterField::Phone,
-                        "Phone",
-                    );
-                    ui.selectable_value(
-                        &mut state.smart_filter_draft.field,
-                        SmartFilterField::City,
-                        "City",
-                    );
-                    ui.selectable_value(
-                        &mut state.smart_filter_draft.field,
-                        SmartFilterField::Pinned,
-                        "Pinned",
-                    );
-                });
-            ComboBox::from_id_salt("sf_op")
-                .selected_text(format!("Operator: {:?}", state.smart_filter_draft.operator))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut state.smart_filter_draft.operator,
-                        SmartFilterOperator::Contains,
-                        "Contains",
-                    );
-                    ui.selectable_value(
-                        &mut state.smart_filter_draft.operator,
-                        SmartFilterOperator::Is,
-                        "Is",
-                    );
-                    ui.selectable_value(
-                        &mut state.smart_filter_draft.operator,
-                        SmartFilterOperator::IsEmpty,
-                        "Is Empty",
-                    );
-                    ui.selectable_value(
-                        &mut state.smart_filter_draft.operator,
-                        SmartFilterOperator::IsNotEmpty,
-                        "Is Present",
-                    );
-                });
-            ui.label("Value");
-            ui.text_edit_singleline(&mut state.smart_filter_draft.value);
+            ui.horizontal(|ui| {
+                ui.label("Match");
+                ui.selectable_value(
+                    &mut state.smart_filter_draft.match_mode,
+                    MatchMode::All,
+                    "All rules",
+                );
+                ui.selectable_value(
+                    &mut state.smart_filter_draft.match_mode,
+                    MatchMode::Any,
+                    "Any rule",
+                );
+            });
+            ui.separator();
 
+            let mut remove_idx: Option<usize> = None;
+            let rule_count = state.smart_filter_draft.rules.len();
+            for (idx, rule) in state.smart_filter_draft.rules.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ComboBox::from_id_salt(format!("sf_field_{idx}"))
+                        .selected_text(smart_filter_field_label(rule.field))
+                        .show_ui(ui, |ui| {
+                            for &field in ALL_SMART_FIELDS {
+                                ui.selectable_value(
+                                    &mut rule.field,
+                                    field,
+                                    smart_filter_field_label(field),
+                                );
+                            }
+                        });
+                    ComboBox::from_id_salt(format!("sf_op_{idx}"))
+                        .selected_text(smart_filter_op_label(rule.operator))
+                        .show_ui(ui, |ui| {
+                            for &op in ALL_SMART_OPS {
+                                ui.selectable_value(
+                                    &mut rule.operator,
+                                    op,
+                                    smart_filter_op_label(op),
+                                );
+                            }
+                        });
+                    if !matches!(
+                        rule.operator,
+                        SmartFilterOperator::IsEmpty | SmartFilterOperator::IsNotEmpty
+                    ) {
+                        ui.add(TextEdit::singleline(&mut rule.value).desired_width(130.0));
+                    }
+                    if rule_count > 1 && ui.small_button("×").clicked() {
+                        remove_idx = Some(idx);
+                    }
+                });
+            }
+            if let Some(idx) = remove_idx {
+                state.smart_filter_draft.rules.remove(idx);
+            }
+            if ui.button("+ Add Rule").clicked() {
+                state.smart_filter_draft.rules.push(SmartFilterRule {
+                    field: SmartFilterField::Company,
+                    operator: SmartFilterOperator::Contains,
+                    value: String::new(),
+                });
+            }
+
+            ui.separator();
             ui.horizontal(|ui| {
                 if ui.button(catalog.tr("Save")).clicked()
                     && !state.smart_filter_draft.name.trim().is_empty()
@@ -452,16 +547,11 @@ fn render_smart_filter_modal(
                         filter: SmartFilter {
                             id: Uuid::new_v4().to_string(),
                             name: state.smart_filter_draft.name.trim().to_owned(),
-                            match_mode: MatchMode::All,
-                            rules: vec![SmartFilterRule {
-                                field: state.smart_filter_draft.field,
-                                operator: state.smart_filter_draft.operator,
-                                value: state.smart_filter_draft.value.clone(),
-                            }],
+                            match_mode: state.smart_filter_draft.match_mode,
+                            rules: state.smart_filter_draft.rules.clone(),
                         },
                     });
-                    state.smart_filter_draft.name.clear();
-                    state.smart_filter_draft.value.clear();
+                    state.smart_filter_draft = crate::state::SmartFilterDraft::default();
                     out.close = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -668,8 +758,8 @@ fn render_add_account_modal(
             ui.text_edit_singleline(&mut state.account_draft.name);
             ComboBox::from_id_salt("add_acc_dir")
                 .selected_text(format!(
-                    "Direction: {:?}",
-                    state.account_draft.sync_direction
+                    "Direction: {}",
+                    sync_direction_label(state.account_draft.sync_direction, catalog)
                 ))
                 .show_ui(ui, |ui| {
                     ui.selectable_value(
@@ -690,8 +780,8 @@ fn render_add_account_modal(
                 });
             ComboBox::from_id_salt("add_acc_prof")
                 .selected_text(format!(
-                    "Profile: {:?}",
-                    state.account_draft.account_profile
+                    "Profile: {}",
+                    account_profile_label(state.account_draft.account_profile)
                 ))
                 .show_ui(ui, |ui| {
                     ui.selectable_value(

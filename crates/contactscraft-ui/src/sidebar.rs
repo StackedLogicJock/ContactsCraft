@@ -2,6 +2,8 @@
 
 use egui::{Panel, RichText, ScrollArea, Ui};
 
+use uuid::Uuid;
+
 use crate::i18n::Catalog;
 use crate::state::{ActiveModal, NavSection, UiState};
 use crate::theme::ThemePalette;
@@ -10,6 +12,8 @@ use crate::theme::ThemePalette;
 pub enum SidebarAction {
     Navigate(NavSection),
     OpenModal(ActiveModal),
+    DeleteGroup(Uuid),
+    DeleteSmartFilter(String),
 }
 
 /// Render the left sidebar and return any requested navigation/modal action.
@@ -69,13 +73,22 @@ pub fn render_sidebar(
                     }
                 });
                 for filter in &state.smart_filters {
-                    nav_item(
-                        ui,
-                        &state.nav,
-                        NavSection::SmartFilter(filter.id.clone()),
-                        &filter.name,
-                        &mut action,
-                    );
+                    ui.horizontal(|ui| {
+                        nav_item(
+                            ui,
+                            &state.nav,
+                            NavSection::SmartFilter(filter.id.clone()),
+                            &filter.name,
+                            &mut action,
+                        );
+                        if ui
+                            .small_button("×")
+                            .on_hover_text(format!("Delete filter {}", filter.name))
+                            .clicked()
+                        {
+                            action = Some(SidebarAction::DeleteSmartFilter(filter.id.clone()));
+                        }
+                    });
                 }
 
                 ui.add_space(8.0);
@@ -94,13 +107,22 @@ pub fn render_sidebar(
                     }
                 });
                 for group in &state.groups {
-                    nav_item(
-                        ui,
-                        &state.nav,
-                        NavSection::Group(group.id),
-                        &format!("{} ({})", group.name, group.members.len()),
-                        &mut action,
-                    );
+                    ui.horizontal(|ui| {
+                        nav_item(
+                            ui,
+                            &state.nav,
+                            NavSection::Group(group.id),
+                            &format!("{} ({})", group.name, group.members.len()),
+                            &mut action,
+                        );
+                        if ui
+                            .small_button("×")
+                            .on_hover_text(format!("Delete group {}", group.name))
+                            .clicked()
+                        {
+                            action = Some(SidebarAction::DeleteGroup(group.id));
+                        }
+                    });
                 }
 
                 ui.add_space(8.0);

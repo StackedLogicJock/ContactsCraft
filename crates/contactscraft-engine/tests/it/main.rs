@@ -444,3 +444,78 @@ fn sync_lease_blocks_concurrent_sync_across_engines() -> Result<(), Box<dyn std:
     fs::remove_dir_all(&base)?;
     Ok(())
 }
+
+#[test]
+fn engine_rejects_duplicate_account_syncs_groups_and_bumps_hygiene_timestamp()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut engine = Engine::new();
+    let acc = AccountConfig {
+        id: "dup-acc".to_owned(),
+        name: "First".to_owned(),
+        provider: ProviderKind::Google,
+        enabled: true,
+        sync_direction: contactscraft_core::SyncDirection::TwoWay,
+        auto_sync_minutes: 15,
+        account_profile: contactscraft_core::AccountProfile::All,
+        scoped_groups: Vec::new(),
+        last_error: None,
+    };
+    engine.dispatch(Command::AddAccount {
+        account: acc.clone(),
+    })?;
+    assert!(matches!(
+        engine.dispatch(Command::AddAccount { account: acc }),
+        Err(EngineError::Validation(_))
+    ));
+
+    let CommandOutput::Contact(c) = engine.dispatch(Command::CreateContact {
+        contact: Box::new(CanonicalContact {
+            id: Uuid::new_v4(),
+            first_name: "Group".to_owned(),
+            last_name: "Member".to_owned(),
+            emails: vec![
+                EmailEntry {
+                    label: "Work".to_owned(),
+                    email: "gm@example.org".to_owned(),
+                },
+                EmailEntry {
+                    label: "Other".to_owned(),
+                    email: "GM@example.org".to_owned(),
+                },
+            ],
+            ..CanonicalContact::default()
+        }),
+    })?
+    else {
+        return Err("expected contact".into());
+    };
+    let cid = c.id;
+    let CommandOutput::Group(g) = engine.dispatch(Command::CreateGroup {
+        name: "Friends".to_owned(),
+        provider: contactscraft_core::GroupProviderKind::All,
+        member_ids: vec![cid],
+    })?
+    else {
+        return Err("expected group".into());
+    };
+    assert_eq!(g.members, vec![cid]);
+
+    // Hygiene fix bumps updated_at.
+    engine.dispatch(Command::ApplyHygieneFix {
+        contact_id: cid,
+        issue_type: HygieneIssueType::DuplicateFields,
+    })?;
+    let CommandOutput::Contact(after_hyg) = engine.dispatch(Command::GetContact { id: cid })?
+    else {
+        return Err("expected contact".into());
+    };
+    assert!(after_hyg.updated_at.is_some());
+
+    // Deleting contact keeps group.members synchronized.
+    engine.dispatch(Command::DeleteContact { id: cid })?;
+    let CommandOutput::Groups { groups } = engine.dispatch(Command::ListGroups)? else {
+        return Err("expected groups".into());
+    };
+    assert!(groups[0].members.is_empty());
+    Ok(())
+}

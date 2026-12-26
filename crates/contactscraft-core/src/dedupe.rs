@@ -137,10 +137,10 @@ impl UnionFind {
 }
 
 fn normalize_name_tokens(contact: &CanonicalContact) -> Vec<String> {
-    let raw = format!("{} {}", contact.first_name, contact.last_name).to_ascii_lowercase();
+    let raw = format!("{} {}", contact.first_name, contact.last_name).to_lowercase();
     let cleaned: String = raw
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect();
     let tokens: Vec<String> = cleaned.split_whitespace().map(str::to_owned).collect();
     if tokens.len() == 1 && tokens[0] == "unknown" {
@@ -189,13 +189,27 @@ fn cluster_exact_buckets(
         if indices.len() < 2 {
             continue;
         }
-        let anchor = indices[0];
-        for &other in &indices[1..] {
-            if ignored.contains(contacts[anchor].id, contacts[other].id) {
-                continue;
+        if indices.len() <= 32 {
+            for i in 0..indices.len() {
+                let a = indices[i];
+                for &b in &indices[i + 1..] {
+                    if ignored.contains(contacts[a].id, contacts[b].id) {
+                        continue;
+                    }
+                    if uf.find(a) != uf.find(b) || uf.best_confidence(a) < 1.0 {
+                        uf.link(a, b, 1.0, reason);
+                    }
+                }
             }
-            if uf.find(anchor) != uf.find(other) || uf.best_confidence(anchor) < 1.0 {
-                uf.link(anchor, other, 1.0, reason);
+        } else {
+            let anchor = indices[0];
+            for &other in &indices[1..] {
+                if ignored.contains(contacts[anchor].id, contacts[other].id) {
+                    continue;
+                }
+                if uf.find(anchor) != uf.find(other) || uf.best_confidence(anchor) < 1.0 {
+                    uf.link(anchor, other, 1.0, reason);
+                }
             }
         }
     }
@@ -207,13 +221,14 @@ fn cluster_name_matches(contacts: &[CanonicalContact], ignored: &IgnoredPairs, u
     let mut prefix_buckets: HashMap<String, Vec<usize>> = HashMap::new();
 
     for (idx, toks) in tokens_list.iter().enumerate() {
-        if toks.is_empty() || joined_names[idx].len() < 3 {
+        if toks.is_empty() || joined_names[idx].chars().count() < 2 {
             continue;
         }
         let mut keys = HashSet::new();
         for tok in toks {
-            if tok.len() >= 2 {
-                keys.insert(format!("p:{}", &tok[..2]));
+            let prefix: String = tok.chars().take(2).collect();
+            if tok.chars().count() >= 2 {
+                keys.insert(format!("p:{prefix}"));
             } else {
                 keys.insert(format!("t:{tok}"));
             }
@@ -462,10 +477,17 @@ fn merge_member_into(
         }
     }
     for p in &other.phones {
-        let digits: String = p.number.chars().filter(char::is_ascii_digit).collect();
-        if !digits.is_empty() && seen_phones.insert(digits) {
-            merged.phones.push(p.clone());
+        let keys = phone_match_keys(&p.number, p.country_code.as_deref());
+        if keys.is_empty() {
+            continue;
         }
+        if keys.iter().any(|k| seen_phones.contains(k)) {
+            continue;
+        }
+        for k in keys {
+            seen_phones.insert(k);
+        }
+        merged.phones.push(p.clone());
     }
     for a in &other.addresses {
         let key = address_dedupe_key(a);
@@ -544,8 +566,7 @@ pub fn merge_contacts(
     let mut seen_phones: HashSet<String> = merged
         .phones
         .iter()
-        .map(|p| p.number.chars().filter(char::is_ascii_digit).collect())
-        .filter(|s: &String| !s.is_empty())
+        .flat_map(|p| phone_match_keys(&p.number, p.country_code.as_deref()))
         .collect();
     let mut seen_addrs: HashSet<String> = merged.addresses.iter().map(address_dedupe_key).collect();
     let mut notes_parts: Vec<String> = merged

@@ -153,7 +153,46 @@ fn mcp_stdio_initialize_tools_and_sandbox_enforcement() -> Result<(), Box<dyn st
         tools
             .pointer("/result/tools")
             .and_then(Value::as_array)
-            .is_some_and(|a| a.len() >= 15)
+            .is_some_and(|a| a.len() >= 30)
+    );
+
+    // Non-object JSON-RPC payload returns -32600 Invalid Request.
+    let bad_env = send(&mut stdin, &mut reader, json!([1, 2, 3]))?;
+    assert_eq!(
+        bad_env.pointer("/error/code").and_then(Value::as_i64),
+        Some(-32600)
+    );
+
+    // Empty email/phone strings are ignored on create_contact.
+    let created = send(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "create_contact",
+                "arguments": { "first_name": "Clean", "email": "   ", "phone": "" }
+            }
+        }),
+    )?;
+    let text = created
+        .pointer("/result/content/0/text")
+        .and_then(Value::as_str)
+        .ok_or("missing created text")?;
+    let contact_val: Value = serde_json::from_str(text)?;
+    assert!(
+        contact_val
+            .get("emails")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+    );
+    assert!(
+        contact_val
+            .get("phones")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
     );
 
     // Import inside read root succeeds.

@@ -285,10 +285,27 @@ impl ContactDraft {
             .phones
             .iter()
             .filter(|(_, v)| !v.trim().is_empty())
-            .map(|(l, v)| contactscraft_core::PhoneEntry {
-                label: l.trim().to_owned(),
-                number: v.trim().to_owned(),
-                country_code: None,
+            .map(|(l, v)| {
+                let num = v.trim().to_owned();
+                let country_code = base.and_then(|b| {
+                    let keys = contactscraft_core::phone_match_keys(&num, None);
+                    b.phones
+                        .iter()
+                        .find(|bp| {
+                            contactscraft_core::phone_match_keys(
+                                &bp.number,
+                                bp.country_code.as_deref(),
+                            )
+                            .iter()
+                            .any(|k| keys.contains(k))
+                        })
+                        .and_then(|bp| bp.country_code.clone())
+                });
+                contactscraft_core::PhoneEntry {
+                    label: l.trim().to_owned(),
+                    number: num,
+                    country_code,
+                }
             })
             .collect();
         c.groups = self.groups.iter().copied().collect();
@@ -298,7 +315,15 @@ impl ContactDraft {
             || !self.state.trim().is_empty()
             || !self.zip.trim().is_empty()
             || !self.country.trim().is_empty();
+        let mut remaining_addrs: Vec<_> = base
+            .map(|b| b.addresses.iter().skip(1).cloned().collect())
+            .unwrap_or_default();
         if has_addr {
+            let label = base
+                .and_then(|b| b.addresses.first())
+                .map(|a| a.label.clone())
+                .filter(|l| !l.trim().is_empty())
+                .unwrap_or_else(|| "Work".to_owned());
             let parts: Vec<&str> = [
                 self.street.trim(),
                 self.city.trim(),
@@ -309,8 +334,8 @@ impl ContactDraft {
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect();
-            c.addresses = vec![contactscraft_core::AddressEntry {
-                label: "Work".to_owned(),
+            let mut next = vec![contactscraft_core::AddressEntry {
+                label,
                 street: non_empty(&self.street),
                 city: non_empty(&self.city),
                 state: non_empty(&self.state),
@@ -318,8 +343,10 @@ impl ContactDraft {
                 country: non_empty(&self.country),
                 formatted: Some(parts.join(", ")),
             }];
+            next.append(&mut remaining_addrs);
+            c.addresses = next;
         } else {
-            c.addresses.clear();
+            c.addresses = remaining_addrs;
         }
         c
     }
@@ -344,14 +371,12 @@ pub struct BulkEditDraft {
     pub remove_group_id: Option<Uuid>,
 }
 
-/// Editable draft for creating a Smart Filter.
+/// Editable draft for creating a multi-rule Smart Filter.
 #[derive(Debug, Clone)]
 pub struct SmartFilterDraft {
     pub name: String,
     pub match_mode: MatchMode,
-    pub field: SmartFilterField,
-    pub operator: SmartFilterOperator,
-    pub value: String,
+    pub rules: Vec<contactscraft_core::SmartFilterRule>,
 }
 
 impl Default for SmartFilterDraft {
@@ -359,9 +384,11 @@ impl Default for SmartFilterDraft {
         Self {
             name: String::new(),
             match_mode: MatchMode::All,
-            field: SmartFilterField::Company,
-            operator: SmartFilterOperator::Contains,
-            value: String::new(),
+            rules: vec![contactscraft_core::SmartFilterRule {
+                field: SmartFilterField::Company,
+                operator: SmartFilterOperator::Contains,
+                value: String::new(),
+            }],
         }
     }
 }
